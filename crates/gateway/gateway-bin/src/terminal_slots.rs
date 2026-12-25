@@ -3,6 +3,7 @@
 mod accounting;
 pub(crate) mod linux;
 pub(crate) mod payload;
+mod proxy_guard;
 pub(crate) mod queue;
 mod workers;
 
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vm2_panel::{
     acl::PanelRole,
@@ -397,8 +398,16 @@ fn raw(res: reqwest::Response) -> Response {
 }
 
 fn create_field(key: &str, linux: bool) -> bool {
-    matches!(key, "name" | "mode" | "upstream_key")
+    matches!(key, "name" | "mode" | "upstream_key" | "proxy_id")
         || (linux && matches!(key, "runtime_type" | "node_id" | "machine"))
+}
+
+/// A binding may only name a pool entry, never a path or a credential.
+fn valid_proxy_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn valid_machine(value: &Value) -> bool {
@@ -419,6 +428,7 @@ struct Provision<'a> {
     runtime_type: Option<&'a str>,
     node_id: &'a str,
     machine: Option<&'a Value>,
+    proxy_id: Option<&'a str>,
 }
 
 impl<'a> Provision<'a> {
@@ -467,6 +477,11 @@ impl<'a> Provision<'a> {
             runtime_type,
             node_id,
             machine,
+            proxy_id: match input.get("proxy_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) if valid_proxy_id(id) => Some(id.as_str()),
+                _ => return Err(invalid()),
+            },
         })
     }
 
@@ -526,6 +541,9 @@ impl<'a> Provision<'a> {
                 body["machine"] = machine.clone();
             }
         }
+        if let Some(proxy_id) = self.proxy_id {
+            body["proxy_id"] = json!(proxy_id);
+        }
         body
     }
 
@@ -540,6 +558,12 @@ impl<'a> Provision<'a> {
 async fn provision(state: PanelState, auth: AuthContext, body: Bytes) -> Reply<Response> {
     let config: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
     let request = Provision::parse(&config, vm2_panel::terminal_origin::linux_docker())?;
+    // A slot that names a proxy gets it, or nothing at all: an unavailable
+    // pool entry must never be created as a silently direct slot.
+    let proxy = match request.proxy_id {
+        Some(id) => Some(resolve_proxy(&state, id).await?),
+        None => None,
+    };
     let target = request.worker();
     let worker = target.backend()?;
     let _placement = if target == Worker::Cluster {
@@ -553,7 +577,12 @@ async fn provision(state: PanelState, auth: AuthContext, body: Bytes) -> Reply<R
     // an orphaned key after a crash, partial restore or lost registry write.
     let mut first = target.first();
     let (id, reservation) = loop {
-        let reserve = worker.post("", &request.reservation(first)).await?;
+        let mut entry = request.reservation(first);
+        if let Some(binding) = &proxy {
+            entry["proxy_url"] = json!(binding.url);
+            entry["proxy_expect"] = json!(binding.expect);
+        }
+        let reserve = worker.post("", &entry).await?;
         let id = reserve["id"].as_str().ok_or_else(unavailable)?;
         let ordinal = workers::ordinal(id).ok_or_else(unavailable)?;
         let reservation = reserve["reservation_id"]
@@ -577,6 +606,13 @@ async fn provision(state: PanelState, auth: AuthContext, body: Bytes) -> Reply<R
                 } else {
                     "Docker 终端服务未就绪，未创建槽位。"
                 },
+            ))
+        } else if proxy.is_some() && reserve["proxy_id"] != json!(request.proxy_id) {
+            // A worker that drops the binding would leave the slot direct.
+            Err(failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "terminal_proxy_unsupported",
+                "终端服务不支持绑定出口代理，未创建槽位。",
             ))
         } else {
             match keys::terminal_key_exists(&state, id).await {
@@ -657,6 +693,304 @@ async fn panel_limit(state: &PanelState, key_id: &str) -> Option<u32> {
     Some(row.try_get::<_, i32>(0).ok()?.max(0) as u32)
 }
 
+/// The egress a slot is forced through, resolved from the existing pool.
+struct ProxyBinding {
+    id: String,
+    url: String,
+    /// The pool entry's last known exit address; empty when never probed.
+    expect: String,
+}
+
+fn encode_userinfo(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `socks5h://user:pass@host:port` (or `http://…`), like the legacy pool.
+fn proxy_url(protocol: &str, host: &str, port: i64, user: &str, pass: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '/' | '@' | '?' | '#')
+                || c == ':' && !host.starts_with('[')
+        })
+    {
+        return None;
+    }
+    if !(1..=65535).contains(&port) {
+        return None;
+    }
+    let scheme = if protocol.trim().eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        "socks5h"
+    };
+    let auth = if user.is_empty() && pass.is_empty() {
+        String::new()
+    } else {
+        format!("{}:{}@", encode_userinfo(user), encode_userinfo(pass))
+    };
+    let url = format!("{scheme}://{auth}{host}:{port}");
+    // Exactly the shape the worker and the guest accept, never a shell word.
+    (url.len() <= 2040 && url.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(url)
+}
+
+/// Validate one pool entry and turn it into the egress binding of a slot.
+async fn resolve_proxy(state: &PanelState, id: &str) -> Reply<ProxyBinding> {
+    if !valid_proxy_id(id) {
+        return Err(invalid());
+    }
+    if vm2_slot::naming::is_local_egress_id(id) {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "terminal_proxy_local",
+            "本机出口不是代理，不能绑定到终端槽。",
+        ));
+    }
+    let row = state
+        .data
+        .as_ref()
+        .ok_or_else(offline)?
+        .store
+        .db()
+        .heavy()
+        .await
+        .map_err(|_| unavailable())?
+        .query_opt(
+            "SELECT protocol, host, port, username, password, enabled, deleted_at, geo_ip \
+             FROM proxies WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(row) = row else {
+        return Err(failure(
+            StatusCode::NOT_FOUND,
+            "terminal_proxy_missing",
+            "找不到这个代理，请先在代理池中导入。",
+        ));
+    };
+    let enabled = row
+        .try_get::<_, Option<i32>>("enabled")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let deleted = row
+        .try_get::<_, Option<String>>("deleted_at")
+        .ok()
+        .flatten()
+        .is_some_and(|value| !value.trim().is_empty());
+    if enabled == 0 || deleted {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            "terminal_proxy_disabled",
+            "该代理已停用或已删除，不能绑定到终端槽。",
+        ));
+    }
+    let protocol = row
+        .try_get::<_, Option<String>>("protocol")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let url = proxy_url(
+        &protocol,
+        row.try_get::<_, Option<String>>("host")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .as_str(),
+        i64::from(
+            row.try_get::<_, Option<i32>>("port")
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+        ),
+        row.try_get::<_, Option<String>>("username")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .as_str(),
+        row.try_get::<_, Option<String>>("password")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .as_str(),
+    )
+    .ok_or_else(|| {
+        failure(
+            StatusCode::CONFLICT,
+            "terminal_proxy_invalid",
+            "该代理的地址或端口不完整，请先在代理池中修正。",
+        )
+    })?;
+    Ok(ProxyBinding {
+        id: id.to_owned(),
+        url,
+        expect: row
+            .try_get::<_, Option<String>>("geo_ip")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    })
+}
+
+/// How long one lazy egress probe may take.
+const EGRESS_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long the loopback binding lookup may take.
+const BINDING_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn egress_endpoint() -> String {
+    std::env::var("ORBIT_EGRESS_IP_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+        .unwrap_or_else(|| "https://api.ipify.org".to_owned())
+}
+
+/// Measure the address a request reaches the internet from.
+async fn measure_egress(proxy: Option<&str>) -> Result<String, String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(EGRESS_TIMEOUT);
+    if let Some(url) = proxy {
+        builder =
+            builder.proxy(reqwest::Proxy::all(url).map_err(|_| "出口代理地址无效。".to_owned())?);
+    }
+    let client = builder
+        .build()
+        .map_err(|_| "无法建立出口检查连接。".to_owned())?;
+    let res = client
+        .get(egress_endpoint())
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "出口检查超时。".to_owned()
+            } else {
+                "无法通过代理连接出口检查地址。".to_owned()
+            }
+        })?;
+    if !res.status().is_success() {
+        return Err(format!("出口检查返回 {}。", res.status().as_u16()));
+    }
+    let body = res
+        .text()
+        .await
+        .map_err(|_| "出口检查响应无效。".to_owned())?;
+    let ip = body.trim();
+    ip.parse::<IpAddr>()
+        .map_err(|_| "出口检查未返回 IP 地址。".to_owned())?;
+    Ok(ip.to_owned())
+}
+
+fn proxy_unavailable(message: &str) -> Response {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "terminal_proxy_unavailable",
+        message,
+    )
+}
+
+fn verdict(entry: &proxy_guard::Entry) -> Result<(), Response> {
+    if entry.ok {
+        return Ok(());
+    }
+    Err(proxy_unavailable(entry.error.as_deref().unwrap_or(
+        "出口代理不可用，已拒绝请求（不会改用宿主 IP 发送）",
+    )))
+}
+
+/// The slot's current binding, read from the worker that owns it.
+async fn slot_binding(worker: &Backend, id: &str) -> Result<Option<(String, String)>, Response> {
+    let suffix = format!("/{id}/proxy");
+    let call = worker.send(Method::GET, &suffix, "", None, Bytes::new());
+    let res = match tokio::time::timeout(BINDING_TIMEOUT, call).await {
+        Ok(Ok(res)) => res,
+        _ => {
+            return Err(proxy_unavailable(
+                "无法确认终端槽的出口代理状态，已拒绝请求（不会改用宿主 IP 发送）",
+            ));
+        }
+    };
+    if res.status() == StatusCode::NOT_FOUND {
+        // A worker without a binding route can never hold a binding either.
+        return Ok(None);
+    }
+    let value = res.json::<Value>().await.map_err(|_| {
+        proxy_unavailable("无法确认终端槽的出口代理状态，已拒绝请求（不会改用宿主 IP 发送）")
+    })?;
+    let Some(proxy_id) = value.get("proxy_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let url = value
+        .get("proxy_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !valid_proxy_id(proxy_id) || url.is_empty() || url.len() > 2040 {
+        return Err(proxy_unavailable(
+            "终端槽的出口代理配置无效，已拒绝请求（不会改用宿主 IP 发送）",
+        ));
+    }
+    Ok(Some((
+        url.to_owned(),
+        value
+            .get("proxy_expect")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    )))
+}
+
+/// The lazy guard. One cache lookup per request; a probe only when stale.
+async fn proxy_gate(id: &str, worker: &Backend) -> Result<(), Response> {
+    let guard = proxy_guard::shared();
+    let now = Instant::now();
+    if let Some(entry) = guard.lookup(id, now) {
+        return verdict(&entry);
+    }
+    let Some((url, expect)) = slot_binding(worker, id).await? else {
+        guard.record(id, proxy_guard::Entry::unbound(now));
+        return Ok(());
+    };
+    let outcome = match measure_egress(Some(&url)).await {
+        Ok(egress) => {
+            // A pool entry that was never geo-probed has no expected address.
+            // Then the only proof is that traffic no longer leaves as the host.
+            let host = if expect.trim().is_empty() {
+                match guard.host_addr(now) {
+                    Some(cached) => Some(cached),
+                    None => match measure_egress(None).await {
+                        Ok(direct) => {
+                            guard.remember_host(direct.clone(), now);
+                            Some(direct)
+                        }
+                        Err(_) => None,
+                    },
+                }
+            } else {
+                None
+            };
+            proxy_guard::decide(&egress, &expect, host.as_deref()).map(|()| egress)
+        }
+        Err(error) => Err(error),
+    };
+    verdict(&guard.conclude(id, now, outcome))
+}
+
 pub(crate) async fn panel(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -735,7 +1069,7 @@ pub(crate) async fn panel(
             }
         } else if !matches!(
             (parts.method.as_str(), action),
-            ("GET", "snapshot") | ("POST", "start" | "stop" | "ticket")
+            ("GET", "snapshot") | ("POST", "start" | "stop" | "ticket" | "proxy")
         ) && !(vm2_panel::terminal_origin::linux_docker()
             && parts.method == Method::POST
             && action == "delete")
@@ -744,6 +1078,30 @@ pub(crate) async fn panel(
         }
     }
     let body = to_bytes(body, 4096).await.map_err(|_| invalid())?;
+    let body = if parts.method == Method::POST && suffix.ends_with("/proxy") {
+        // The browser names a pool entry only. The credential never reaches
+        // the page or the log: it is resolved here and handed to the worker.
+        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        let input = value.as_object().ok_or_else(invalid)?;
+        if input.keys().any(|key| key != "proxy_id") {
+            return Err(invalid());
+        }
+        let resolved = match input.get("proxy_id") {
+            None | Some(Value::Null) => json!({"proxy_id": null, "proxy_url": null}),
+            Some(Value::String(proxy)) => {
+                let binding = resolve_proxy(&state, proxy).await?;
+                json!({
+                    "proxy_id": binding.id,
+                    "proxy_url": binding.url,
+                    "proxy_expect": binding.expect,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        Bytes::from(resolved.to_string())
+    } else {
+        body
+    };
     if suffix.ends_with("/delete")
         && serde_json::from_slice::<Value>(&body).ok() != Some(json!({"confirm":true}))
     {
@@ -777,6 +1135,16 @@ pub(crate) async fn panel(
     let res = res?;
     let status = res.status();
     let mut value = checked_json(res).await?;
+    if suffix.ends_with("/proxy") {
+        // A changed binding must be re-probed, not served from the old cache.
+        if let Some(slot) = suffix
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(slot, _)| slot)
+        {
+            proxy_guard::forget(slot);
+        }
+    }
     if suffix.is_empty() {
         value = value.get_mut("data").ok_or_else(unavailable)?.take()
     }
@@ -1004,6 +1372,11 @@ pub(crate) async fn inference(
         Ok(worker) => worker,
         Err(error) => return error,
     };
+    // A slot with a bound proxy is refused here unless its egress still
+    // matches. The cached verdict makes this one map lookup per request.
+    if let Err(response) = proxy_gate(id, &worker).await {
+        return response;
+    }
     let reservation = uuid::Uuid::new_v4().to_string();
     let dp = match dp
         .for_billable_dispatch(key, &reservation, proto, deadline)
@@ -1227,6 +1600,98 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_proxy_binding_is_a_create_field_on_every_platform() {
+        assert!(create_field("proxy_id", false));
+        assert!(create_field("proxy_id", true));
+        for bad in ["proxy_url", "proxy_expect", "provider", "placement", "key"] {
+            assert!(!create_field(bad, true), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_created_slot_accepts_only_a_pool_entry_name_as_its_proxy() {
+        let input = json!({"name":"Orbit","proxy_id":"px-7"});
+        for linux in [false, true] {
+            let request = Provision::parse(&input, linux).unwrap();
+            assert_eq!(request.proxy_id, Some("px-7"));
+            let mut expected = json!({
+                "name":"Orbit","mode":"native","upstream_key":null,"first":1,"proxy_id":"px-7"
+            });
+            if linux {
+                expected["runtime_type"] = json!("docker");
+            }
+            assert_eq!(request.reservation(1), expected);
+            // Absent or null keeps the direct slot exactly as before.
+            for empty in [
+                json!({"name":"Orbit"}),
+                json!({"name":"Orbit","proxy_id":null}),
+            ] {
+                let request = Provision::parse(&empty, linux).unwrap();
+                assert_eq!(request.proxy_id, None);
+                assert!(request.reservation(1).get("proxy_id").is_none());
+            }
+        }
+        for bad in [
+            json!(1),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("px 7"),
+            json!("px/7"),
+            json!("../px"),
+            json!("PX-7\n"),
+            json!("p".repeat(65)),
+        ] {
+            let config = json!({"name":"Orbit","proxy_id":bad});
+            assert!(Provision::parse(&config, true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pool_entry_becomes_one_forced_proxy_url() {
+        assert_eq!(
+            proxy_url("socks5", "203.0.113.9", 1080, "", "").as_deref(),
+            Some("socks5h://203.0.113.9:1080")
+        );
+        assert_eq!(
+            proxy_url("socks5", "203.0.113.9", 1081, "u@x", "p:w").as_deref(),
+            Some("socks5h://u%40x:p%3Aw@203.0.113.9:1081")
+        );
+        assert_eq!(
+            proxy_url("http", "proxy.example", 8080, "a", "").as_deref(),
+            Some("http://a:@proxy.example:8080")
+        );
+        // No credential is ever spliced into the URL unencoded, and a broken
+        // row is refused rather than bound.
+        for (protocol, host, port, user, pass) in [
+            ("socks5", "", 1080, "", ""),
+            ("socks5", "203.0.113.9", 0, "", ""),
+            ("socks5", "203.0.113.9", 65536, "", ""),
+            ("socks5", "203.0.113.9/x", 1080, "", ""),
+            ("socks5", "203.0.113.9:1080", 1080, "", ""),
+        ] {
+            assert!(
+                proxy_url(protocol, host, port, user, pass).is_none(),
+                "{host} {port} {user} {pass}"
+            );
+        }
+        assert_eq!(
+            proxy_url("socks5", "[2001:db8::1]", 1080, "", "").as_deref(),
+            Some("socks5h://[2001:db8::1]:1080")
+        );
+    }
+
+    #[test]
+    fn the_shared_guard_starts_empty_and_forgets_one_slot_at_a_time() {
+        let now = Instant::now();
+        proxy_guard::shared().record("slotX", proxy_guard::Entry::unbound(now));
+        assert!(proxy_guard::shared().lookup("slotX", now).is_some());
+        proxy_guard::forget("slotX");
+        assert!(proxy_guard::shared().lookup("slotX", now).is_none());
     }
 
     #[test]

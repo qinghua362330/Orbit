@@ -2,7 +2,8 @@
 
 The controller alone has Docker access. Only the guest HOME, socket directory
 and read-only signed CLI are mounted. No browser input becomes a command,
-image, network, host path, Docker label or environment variable.
+image, network, host path, Docker label or environment variable, except the
+validated egress proxy binding of this one slot.
 """
 
 import contextlib
@@ -17,8 +18,17 @@ import subprocess
 import time
 from pathlib import Path
 
-from fleet import ID, MODES, Invalid, private_directory, private_text, write_private
+from fleet import (
+    ID,
+    MODES,
+    PROXY_URL,
+    Invalid,
+    private_directory,
+    private_text,
+    write_private,
+)
 from slot.official import CLI_PATH, CLI_SIZE
+from slot.proxyenv import BYPASS, NAMES as PROXY_NAMES
 
 DOCKER = "/usr/bin/docker"
 GUEST = 32271
@@ -78,6 +88,22 @@ def parameter(path):
         and path.resolve() == path
         and re.fullmatch(r"/[A-Za-z0-9._/-]+", str(path))
     )
+
+
+def proxy_env_args(proxy_url):
+    """`docker run --env` pairs that force every guest process through the proxy.
+
+    Only 127.0.0.1 / localhost / ::1 bypass it, so the guest gateway and its
+    Unix socket are never proxied while all upstream egress is.
+    """
+    if proxy_url is None:
+        return []
+    check(PROXY_URL.fullmatch(proxy_url))
+    args = []
+    for name in PROXY_NAMES:
+        args += ["--env", f"{name}={proxy_url}"]
+    args += ["--env", "NO_PROXY=" + BYPASS, "--env", "no_proxy=" + BYPASS]
+    return args
 
 
 class Container:
@@ -179,13 +205,14 @@ class Container:
             and st.st_size == 0
         )
 
-    def run_command(self, mode, cli, image_id, network):
+    def run_command(self, mode, cli, image_id, network, proxy_url=None):
         check(mode in MODES and re.fullmatch(r"sha256:[0-9a-f]{64}", image_id))
         check(
-            parameter(cli)
+            parameter(Path(cli))
             and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", network)
             and network not in ("host", "bridge", "none", "default")
         )
+        check(proxy_url is None or PROXY_URL.fullmatch(proxy_url))
         return [
             DOCKER,
             "run",
@@ -233,11 +260,12 @@ class Container:
             f"type=bind,src={cli},dst={CLI_PATH},readonly",
             "--tmpfs",
             "/tmp:rw,exec,nosuid,nodev,size=768m,mode=1777",
+            *proxy_env_args(proxy_url),
             image_id,
             mode,
         ]
 
-    def launch(self, mode):
+    def launch(self, mode, proxy_url=None):
         cli = Path(os.environ.get("SLOT_CLAUDE_BIN", DEFAULT_CLI))
         network = os.environ.get("SLOT_DOCKER_NETWORK", DEFAULT_NETWORK)
         image = os.environ.get("SLOT_DOCKER_IMAGE", DEFAULT_IMAGE)
@@ -259,7 +287,7 @@ class Container:
             image,
         ).split("|")
         check(marker == "1")
-        command = self.run_command(mode, cli, image_id, network)
+        command = self.run_command(mode, cli, image_id, network, proxy_url)
         if mode != "demo":
             bridge = execution(
                 "network",

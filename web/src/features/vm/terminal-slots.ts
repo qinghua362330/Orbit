@@ -46,6 +46,8 @@ export type TerminalSlot = {
   platform?: TerminalRuntime | 'lima'
   node_id?: string | null
   can_delete?: boolean
+  /** 绑定的出口代理（代理池条目编号）；未绑定为 null。 */
+  proxy_id?: string | null
 }
 
 // The build flag controls creation only. Existing VMs retain their own

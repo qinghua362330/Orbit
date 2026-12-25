@@ -31,6 +31,7 @@ import {
   type ProbeProtocol,
 } from './terminal-probe-protocol'
 import { TerminalSlotUsage } from './terminal-slot-usage'
+import { TerminalProxyBinding } from './terminal-proxy-field'
 import {
   terminalModes,
   terminalPath,
@@ -104,6 +105,7 @@ export function TerminalSlotDetails({
                 : vm.model}
           </SheetDescription>
         </header>
+        <TerminalProxyBinding vm={vm} />
         <Tabs
           value={tab}
           className='min-h-0 flex-1 gap-4 p-4 sm:p-6'

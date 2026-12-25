@@ -63,7 +63,8 @@ gateway.main(managed_listener=lambda g:guest.listener(g,run))
 
 
 class Simulated(engine.Container):
-    def launch(self, mode):
+    def launch(self, mode, proxy_url=None):
+        self.proxy_url = proxy_url
         self.provision()
         self.proc = subprocess.Popen(
             [sys.executable, "-IBu", "-c", FAKE_GUEST, str(BASE), str(self.run), mode],

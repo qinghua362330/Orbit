@@ -23,6 +23,7 @@ import fleet
 import guest_http
 from fleet import Invalid, private_text, write_private
 from linux_docker import CONTAINER, DOCKER, ENV, parameter
+from linux_docker import proxy_env_args as linux_docker_proxy_env
 
 NODE = re.compile(r"[a-z0-9-]{1,64}")
 ENGINE = re.compile(r"[a-zA-Z0-9:-]{8,128}")
@@ -268,6 +269,7 @@ class Guest:
         self.volume = self.name + "-data"
         self.target = "/vm" if self.runtime == "kvm" else "/home/slot"
         self.network = "orbit-" + config["namespace"]
+        self.proxy_url = spec.get("proxy_url")
         self.folder = root / "control"
         self.live = self.folder / f"{i}.live"
         self.active = self.folder / f"{i}.active"
@@ -462,6 +464,7 @@ class Guest:
                 f"{limit}m",
                 "--cpus",
                 str(cpus),
+                *linux_docker_proxy_env(self.proxy_url),
                 image,
                 mode,
             ]

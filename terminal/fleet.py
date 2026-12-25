@@ -26,6 +26,40 @@ from slot.official import CLI_SHA, CLI_VERSION
 MODES = ("demo", "native", "deepseek")
 ID = re.compile(r"slot(?:[1-9][0-9]{0,3})?")
 LOCAL_KEY = re.compile(r"slot-[A-Za-z0-9_-]{43}")
+PROXY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PROXY_URL = re.compile(r"(?:socks5h|socks5|http)://[!-~]{4,2040}")
+PROXY_EXPECT = re.compile(r"[0-9A-Fa-f:.]{0,45}")
+
+
+def proxy_spec(proxy_id, proxy_url, proxy_expect=None):
+    """Validate one optional egress binding for a slot specification."""
+    if proxy_id is None and proxy_url is None:
+        return None, None, None
+    if not isinstance(proxy_id, str) or not PROXY_ID.fullmatch(proxy_id):
+        raise Invalid(400, "无效的出口代理编号。")
+    if not isinstance(proxy_url, str) or not PROXY_URL.fullmatch(proxy_url):
+        raise Invalid(400, "无效的出口代理地址。")
+    if proxy_expect is None:
+        proxy_expect = ""
+    if not isinstance(proxy_expect, str) or not PROXY_EXPECT.fullmatch(proxy_expect):
+        # An unreadable hint only means "unknown"; it is never a reason to
+        # refuse a binding whose real proof is the egress measurement.
+        proxy_expect = ""
+    return proxy_id, proxy_url, proxy_expect
+
+
+def valid_binding(spec):
+    """A persisted slot carries both halves of a binding, or neither."""
+    if "proxy_id" not in spec and "proxy_url" not in spec:
+        return True
+    return (
+        isinstance(spec.get("proxy_id"), str)
+        and PROXY_ID.fullmatch(spec["proxy_id"]) is not None
+        and isinstance(spec.get("proxy_url"), str)
+        and PROXY_URL.fullmatch(spec["proxy_url"]) is not None
+        and isinstance(spec.get("proxy_expect", ""), str)
+        and PROXY_EXPECT.fullmatch(spec.get("proxy_expect", "")) is not None
+    )
 
 
 class Invalid(Exception):
@@ -210,6 +244,7 @@ class Machine:
                 "cli": self.cli,
                 "cli_sha256": self.cli_sha256 if self.state == "ready" else None,
                 "since": self.since,
+                "proxy_id": self.spec.get("proxy_id"),
             }
 
     def _close_guest_pool(self):
@@ -347,6 +382,7 @@ class Machine:
                             {
                                 "client_key": self.spec["key"],
                                 "upstream_key": secret_box.pop(),
+                                "proxy_url": self.spec.get("proxy_url"),
                             }
                         ).encode()
                         + b"\n"
@@ -527,6 +563,7 @@ class Fleet:
                     or spec["mode"] not in MODES
                     or not LOCAL_KEY.fullmatch(spec["key"])
                     or any(m.spec["key"] == spec["key"] for m in self.machines.values())
+                    or not valid_binding(spec)
                 ):
                     raise Invalid(500, "槽位配置有误。")
                 self.machines[spec["id"]] = self._machine(spec)
@@ -547,6 +584,9 @@ class Fleet:
         reserve=False,
         first=1,
         placement=None,
+        proxy_id=None,
+        proxy_url=None,
+        proxy_expect=None,
     ):
         if (
             not isinstance(name, str)
@@ -558,6 +598,7 @@ class Fleet:
         if type(first) is not int or not 1 <= first <= 9999:
             raise Invalid(400, "无效的起始编号。")
         key_for(mode, upstream)
+        proxy_id, proxy_url, proxy_expect = proxy_spec(proxy_id, proxy_url, proxy_expect)
         with self.lock:
             if self.closed:
                 raise Invalid(503, "控制台正在关闭。")
@@ -591,6 +632,10 @@ class Fleet:
             }
             if placement is not None:
                 spec["placement"] = placement
+            if proxy_id is not None:
+                spec["proxy_id"] = proxy_id
+                spec["proxy_url"] = proxy_url
+                spec["proxy_expect"] = proxy_expect
             m = self._machine(spec)
             if reserve:
                 m.reservation_id = secrets.token_urlsafe(32)
@@ -656,6 +701,34 @@ class Fleet:
             if identity not in self.machines:
                 raise Invalid(404, "找不到这个槽位。")
             return self.machines[identity]
+
+    def set_proxy(self, identity, proxy_id=None, proxy_url=None, proxy_expect=None):
+        """Change or clear the egress binding of one idle slot."""
+        proxy_id, proxy_url, proxy_expect = proxy_spec(proxy_id, proxy_url, proxy_expect)
+        with self.lock:
+            if self.closed:
+                raise Invalid(503, "控制台正在关闭。")
+            machine = self.machines.get(identity)
+            if machine is None:
+                raise Invalid(404, "找不到这个槽位。")
+            with machine.lock:
+                if (
+                    machine.state != "stopped"
+                    or machine.active
+                    or machine.process is not None
+                    or getattr(machine, "owns_vm", False)
+                ):
+                    raise Invalid(409, "请先停止槽位再更换出口代理。")
+                if proxy_id is None:
+                    machine.spec.pop("proxy_id", None)
+                    machine.spec.pop("proxy_url", None)
+                    machine.spec.pop("proxy_expect", None)
+                else:
+                    machine.spec["proxy_id"] = proxy_id
+                    machine.spec["proxy_url"] = proxy_url
+                    machine.spec["proxy_expect"] = proxy_expect
+                self._save(machine)
+            return machine
 
     def auth(self, key):
         if isinstance(key, str) and LOCAL_KEY.fullmatch(key):

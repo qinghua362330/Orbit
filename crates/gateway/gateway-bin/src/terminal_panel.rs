@@ -37,6 +37,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Get, "/api/panel/terminal-slots/:id/snapshot"),
     (Method::Post, "/api/panel/terminal-slots/:id/start"),
     (Method::Post, "/api/panel/terminal-slots/:id/stop"),
+    (Method::Post, "/api/panel/terminal-slots/:id/proxy"),
     (Method::Post, "/api/panel/terminal-slots/:id/ticket"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/runtime"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/models"),

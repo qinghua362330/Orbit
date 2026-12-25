@@ -17,6 +17,7 @@ from pathlib import Path
 
 from bridge import publish
 from official import CLI_PATH, IntegrityError
+from proxyenv import apply as apply_proxy
 from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, json_chunks
 from turn_options import PREFIX, bridge_name
 
@@ -186,6 +187,12 @@ class Slot:
             )
         if req.extra and len(req.extra.encode()) <= MAX_LAUNCH_EXTRA:
             env["CLAUDE_CODE_EXTRA_BODY"] = req.extra
+        # A slot with a bound egress proxy must leave only through it. The
+        # binding is checked on every launch, never cached across processes.
+        try:
+            env = apply_proxy(env)
+        except ValueError:
+            raise Failure(503, "出口代理配置无效，已拒绝启动。") from None
         # Only cwd and the CLI profile must survive. Inputs to the transient
         # bridge, prompts in launch options and caches must not enter the index.
         self.folder = self.scratch / uuid.uuid4().hex

@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PasswordInput } from '@/components/password-input'
 import { TerminalPlacementFields } from './terminal-placement'
+import { TerminalProxySelect } from './terminal-proxy-field'
 import {
   terminalModes,
   terminalPath,
@@ -62,6 +63,7 @@ function SlotForm({
   onCancel = onDone,
 }: SlotFormProps & { target?: TerminalPlacement }) {
   const [mode, setMode] = useState<TerminalSlot['mode']>(vm?.mode ?? 'native')
+  const [proxy, setProxy] = useState('')
   const name = useRef<HTMLInputElement>(null)
   const secret = useRef<HTMLInputElement>(null)
   const write = useTerminalWrite(
@@ -75,6 +77,7 @@ function SlotForm({
             name: name.current?.value.trim(),
             mode,
             upstream_key,
+            proxy_id: proxy || undefined,
             ...target?.payload,
           }
       return api<TerminalSlot>(
@@ -142,6 +145,11 @@ function SlotForm({
               </label>
             ))}
           </fieldset>
+          <TerminalProxySelect
+            value={proxy}
+            disabled={write.isPending}
+            onChange={setProxy}
+          />
         </>
       )}
       {mode === 'deepseek' ? (

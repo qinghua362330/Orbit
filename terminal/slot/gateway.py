@@ -22,6 +22,9 @@ from archive import Archive
 from meter import UsageLedger
 from official import CLI_SHA, CLI_VERSION, IntegrityError, OfficialCLI
 from openai_compat import Adapter
+from proxyenv import clear as clear_proxy
+from proxyenv import valid as valid_proxy
+from proxyenv import write as write_proxy
 from runtime import Failure, Slot
 from schema import (
     DEEPSEEK_MODEL,
@@ -1204,7 +1207,7 @@ def main(*, managed_listener=None):
             parser.error("需要专用管理管道。")
         print("@slot:config", flush=True)
         try:
-            config = json.loads(sys.stdin.readline(2048))
+            config = json.loads(sys.stdin.readline(8192))
             client_key = config["client_key"]
             if not isinstance(client_key, str) or not re.fullmatch(
                 r"slot-[A-Za-z0-9_-]{43}", client_key
@@ -1214,6 +1217,13 @@ def main(*, managed_listener=None):
                 upstream_key = config["upstream_key"]
                 if not valid_key(upstream_key):
                     raise ValueError
+            proxy_url = config.get("proxy_url")
+            if proxy_url is not None and not valid_proxy(proxy_url):
+                raise ValueError
+            if proxy_url is None:
+                clear_proxy()
+            else:
+                write_proxy(proxy_url)
             del config
         except (ValueError, KeyError, TypeError):
             parser.error("槽位启动配置无效。")

@@ -249,6 +249,9 @@ class Handler(BaseHTTPRequestHandler):
                     data.get("upstream_key"),
                     reserve=True,
                     first=data.get("first", 1),
+                    proxy_id=data.get("proxy_id"),
+                    proxy_url=data.get("proxy_url"),
+                    proxy_expect=data.get("proxy_expect"),
                 )
             return self.reply({**m.public(), "reservation_id": m.reservation_id}, 202)
         if not match:
@@ -273,6 +276,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.forward(m, action, query, selector)
         if action == "/snapshot" and self.command == "GET":
             return self.reply({"report": m.offline_usage()})
+        if action == "/proxy" and self.command == "GET":
+            # The gateway's lazy egress guard reads the binding here. This is
+            # a control route: it never reaches the browser or the guest.
+            return self.reply(
+                {
+                    "proxy_id": m.spec.get("proxy_id"),
+                    "proxy_url": m.spec.get("proxy_url"),
+                    "proxy_expect": m.spec.get("proxy_expect", ""),
+                }
+            )
         if self.command != "POST":
             raise Invalid(404, "找不到这项操作。")
         data = json.loads(self.body(4096) or b"{}")
@@ -292,6 +305,13 @@ class Handler(BaseHTTPRequestHandler):
             if data.get("confirm") is not True:
                 raise Invalid(400, "关机前需要确认。")
             m.stop()
+        elif action == "/proxy":
+            m = self.server.fleet.set_proxy(
+                match[1],
+                data.get("proxy_id"),
+                data.get("proxy_url"),
+                data.get("proxy_expect"),
+            )
         else:
             raise Invalid(404, "找不到这项操作。")
         return self.reply(m.public(), 202)

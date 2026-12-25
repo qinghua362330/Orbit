@@ -273,6 +273,9 @@ class ClusterFleet(linux_worker.DockerFleet):
             "runtime_type",
             "machine",
             "first",
+            "proxy_id",
+            "proxy_url",
+            "proxy_expect",
         }
         if set(data) - valid or (
             "machine" in data and not isinstance(data["machine"], dict)
@@ -300,6 +303,9 @@ class ClusterFleet(linux_worker.DockerFleet):
             reserve=True,
             first=first,
             placement=dest,
+            proxy_id=data.get("proxy_id"),
+            proxy_url=data.get("proxy_url"),
+            proxy_expect=data.get("proxy_expect"),
         )
 
     def retire(self, machine):

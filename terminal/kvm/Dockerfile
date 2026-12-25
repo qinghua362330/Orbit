@@ -35,8 +35,8 @@ COPY --from=guest-base /etc/debian_version /tmp/guest-debian-version
 FROM guest-base AS guest
 COPY slot/archive.py slot/attach.py slot/bridge.py slot/contracts.py slot/gateway.py \
      slot/media.py slot/meter.py slot/mock_model.py slot/official.py slot/openai_compat.py \
-     slot/openai_input.py slot/openai_web.py slot/runtime.py slot/schema.py slot/terminal.py \
-     slot/turn_options.py slot/kin-terminal-guest /opt/orbit/
+     slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/runtime.py slot/schema.py \
+     slot/terminal.py slot/turn_options.py slot/kin-terminal-guest /opt/orbit/
 COPY kvm/guest-init kvm/guest-command.py kvm/sshd_config /usr/local/lib/orbit/
 COPY kvm/orbit-sshd.service /etc/systemd/system/
 RUN chmod 755 /opt/orbit /opt/orbit/kin-terminal-guest \

@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 
 from official import CLI_PATH, IntegrityError, OfficialCLI
+from proxyenv import apply as apply_proxy
 
 ADDRESS = b"\0slot-local-console-v1"
 
@@ -102,6 +103,12 @@ def main():
         "DISABLE_AUTOUPDATER": "1",
     }
     home = Path.home() if key is None else private_home(key)
+    # `docker exec` does not inherit the guest gateway's environment, so the
+    # binding is read from the private file the gateway wrote at startup.
+    try:
+        env = apply_proxy(env)
+    except ValueError:
+        raise SystemExit("出口代理配置无效，已拒绝启动终端。") from None
     workspace = home / "workspace"
     workspace.mkdir(mode=0o700, exist_ok=True)
     if workspace.is_symlink() or not workspace.is_dir():
