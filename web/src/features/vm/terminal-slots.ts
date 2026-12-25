@@ -1,0 +1,268 @@
+import {
+  skipToken,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
+import { toast } from 'sonner'
+import { ApiError, api } from '@/lib/api'
+import { linuxTerminals, panelPrefix, terminalKvm } from '@/lib/deployment'
+import { apiBase } from '@/lib/session'
+import { meQueryOptions } from '@/features/auth/queries'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
+
+// 终端槽有自己的生命周期；不把它伪装成可批量换核或导入账号的普通 Vm。
+export const terminalModes = {
+  demo: '离线演示',
+  native: '原生 Claude Code',
+  deepseek: 'DeepSeek Flash',
+} as const
+
+export const terminalRuntimes = {
+  kvm: '虚拟机 (KVM)',
+  docker: '容器 (Docker)',
+} as const
+
+export type TerminalRuntime = keyof typeof terminalRuntimes
+
+export const terminalStates = {
+  ready: '运行中',
+  booting: '启动中',
+  stopping: '停止中',
+  stopped: '已停止',
+  error: '异常',
+} as const
+
+export type TerminalSlot = {
+  id: string
+  name: string
+  mode: keyof typeof terminalModes
+  state: keyof typeof terminalStates
+  model: string
+  detail: string
+  active: number
+  cli: string | null
+  cli_sha256?: string | null
+  platform?: TerminalRuntime | 'lima'
+  node_id?: string | null
+  can_delete?: boolean
+}
+
+// The build flag controls creation only. Existing VMs retain their own
+// platform, even if a later build disables new KVM slots.
+export function terminalRuntimeLabel(vm: TerminalSlot) {
+  if (vm.platform === 'kvm') return terminalRuntimes.kvm
+  if (vm.platform === 'docker' && terminalKvm) return terminalRuntimes.docker
+  return ''
+}
+
+export function terminalStatus(vm: TerminalSlot) {
+  return [
+    terminalStates[vm.state],
+    terminalRuntimeLabel(vm),
+    vm.node_id && vm.node_id !== 'local' ? vm.node_id : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+export function terminalIntegrity(vm: TerminalSlot) {
+  // 旧控制面只返回版本号。只有本次启动确实核验过才展示成功。
+  if (
+    vm.state !== 'ready' ||
+    !vm.cli ||
+    !/^\d+\.\d+\.\d+$/.test(vm.cli) ||
+    !vm.cli_sha256 ||
+    !/^[a-f0-9]{64}$/.test(vm.cli_sha256)
+  )
+    return null
+  return {
+    version: vm.cli,
+    sha256: vm.cli_sha256,
+    manifest:
+      'https://downloads.claude.ai/claude-code-releases/' +
+      vm.cli +
+      '/manifest.json',
+  }
+}
+
+export const terminalRoot = '/api/panel/terminal-slots'
+export const terminalListKey = ['panel', 'terminal-slots'] as const
+const clusterUnavailableKey = ['panel', 'terminal-cluster-unavailable'] as const
+export const terminalClusterWarning =
+  '远端终端槽列表暂不可用，当前只显示网关服务器的终端槽。系统会自动重试。'
+
+export function terminalPath(id: string) {
+  return terminalRoot + '/' + encodeURIComponent(id)
+}
+
+export function localTerminalPanel(
+  hostname: string,
+  origin: string,
+  base: string
+) {
+  return (
+    ['127.0.0.1', 'localhost', '[::1]'].includes(hostname) &&
+    (!base || base === origin)
+  )
+}
+
+export function terminalPanelAllowed(
+  hostname: string,
+  origin: string,
+  base: string
+) {
+  if (!linuxTerminals) return localTerminalPanel(hostname, origin, base)
+  // Linux is opt-in at build time. Require exactly the page's mounted origin
+  // and TLS; plain HTTP is permitted only for loopback development.
+  return (
+    base === origin + panelPrefix &&
+    (origin.startsWith('https://') ||
+      (origin.startsWith('http://') &&
+        localTerminalPanel(hostname, origin, '')))
+  )
+}
+
+export function isTerminalPanel() {
+  return (
+    typeof location !== 'undefined' &&
+    typeof localStorage !== 'undefined' &&
+    terminalPanelAllowed(location.hostname, location.origin, apiBase())
+  )
+}
+
+export function useTerminalSlots() {
+  const me = useQuery(meQueryOptions())
+  const admin = me.data?.role === 'admin'
+  const available = isTerminalPanel()
+  const enabled = admin && available
+  // This flag is metadata from the same response, shared by all list consumers.
+  // Keep the slot array unchanged for optimistic updates and existing callers.
+  const partial = useQuery<boolean>({
+    queryKey: clusterUnavailableKey,
+    queryFn: skipToken,
+  })
+  const query = useQuery({
+    queryKey: terminalListKey,
+    enabled,
+    retry: false,
+    staleTime: 5000,
+    queryFn: async ({ signal, client }) => {
+      try {
+        const rows = await api<TerminalSlot[]>(
+          terminalRoot,
+          { signal, cache: 'no-store' },
+          (headers) => {
+            if (!signal.aborted && linuxTerminals) {
+              const unavailable =
+                headers.get('x-terminal-cluster-unavailable') === '1'
+              if (client.getQueryData(clusterUnavailableKey) !== unavailable)
+                client.setQueryData(clusterUnavailableKey, unavailable)
+            }
+          }
+        )
+        return Array.isArray(rows) ? rows : null
+      } catch (error) {
+        // 未安装扩展时停止轮询，已有槽位仍可管理。
+        if (error instanceof ApiError && [403, 404].includes(error.status))
+          return null
+        throw error
+      }
+    },
+    refetchInterval: ({ state }) => {
+      if (state.data === null) return false
+      return state.data?.some(
+        (vm) => vm.state === 'booting' || vm.state === 'stopping'
+      )
+        ? 1500
+        : 5000
+    },
+  })
+  return {
+    slots: enabled ? (query.data ?? undefined) : undefined,
+    updatedAt: query.dataUpdatedAt,
+    clusterUnavailable: enabled && !!query.data && partial.data === true,
+    pending: available && (me.isPending || (enabled && query.isPending)),
+    // 控制服务缺失或不可用时，Claude 槽禁止退回旧内核表单。
+    failed: available && (!admin || (!query.isPending && !query.data)),
+  }
+}
+
+export function recyclableTerminal(vm: TerminalSlot) {
+  return (
+    (vm.platform === 'docker' || vm.platform === 'kvm') &&
+    vm.can_delete === true &&
+    vm.state === 'stopped' &&
+    vm.active === 0
+  )
+}
+
+export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
+  const client = useQueryClient()
+  return useMutation({
+    meta: { vmWrite: true },
+    gcTime: 0,
+    retry: false,
+    mutationFn: async () => {
+      const current = client
+        .getQueryData<TerminalSlot[]>(terminalListKey)
+        ?.find((slot) => slot.id === vm.id)
+      if (!current || !recyclableTerminal(current)) {
+        throw new Error('槽位状态已变更，请刷新后重试。')
+      }
+      await api(terminalPath(vm.id) + '/delete', {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true }),
+        mode: 'same-origin',
+        redirect: 'error',
+      })
+    },
+    onSuccess: async () => {
+      await client.cancelQueries({ queryKey: terminalListKey })
+      client.setQueryData<TerminalSlot[]>(terminalListKey, (rows = []) =>
+        rows.filter((slot) => slot.id !== vm.id)
+      )
+      void client.invalidateQueries({ queryKey: terminalListKey })
+      void client.invalidateQueries({
+        queryKey: apiKeysQueryOptions().queryKey,
+      })
+      toast.success('已将 ' + vm.name + ' 移入回收站')
+      onDone()
+    },
+    onError: (error) => {
+      void client.invalidateQueries({ queryKey: terminalListKey })
+      toast.error(error.message)
+    },
+  })
+}
+
+export function useTerminalWrite(
+  request: () => Promise<TerminalSlot>,
+  onDone: () => void,
+  creating = false
+) {
+  const client = useQueryClient()
+  return useMutation({
+    meta: { vmWrite: true },
+    gcTime: 0,
+    retry: false,
+    mutationFn: request,
+    onSuccess: async (vm) => {
+      await client.cancelQueries({ queryKey: terminalListKey })
+      client.setQueryData<TerminalSlot[]>(terminalListKey, (rows = []) =>
+        rows.some((row) => row.id === vm.id)
+          ? rows.map((row) => (row.id === vm.id ? vm : row))
+          : [...rows, vm]
+      )
+      void client.invalidateQueries({ queryKey: terminalListKey })
+      if (creating) {
+        void client.invalidateQueries({
+          queryKey: apiKeysQueryOptions().queryKey,
+        })
+        toast.success('已创建终端槽位 ' + vm.name)
+      }
+      onDone()
+    },
+    onError: (error) => toast.error(error.message),
+  })
+}

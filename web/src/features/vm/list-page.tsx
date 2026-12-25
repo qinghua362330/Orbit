@@ -23,6 +23,7 @@ import {
   Search,
   X,
 } from 'lucide-react'
+import { linuxTerminals } from '@/lib/deployment'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useBoolFlag } from '@/hooks/use-bool-flag'
@@ -78,6 +79,8 @@ import {
   type ListViewFilters,
   type VmListMode,
 } from './list-view-state'
+import { TerminalSlotList } from './terminal-slot-list'
+import { terminalClusterWarning, useTerminalSlots } from './terminal-slots'
 import { useVmSlots } from './use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from './vm-batch'
 import { VmBriefList, type SlotExtraRender } from './vm-brief-list'
@@ -173,11 +176,13 @@ function ActiveChip({
 
 export function VmListEmptyState({
   hasSlots,
+  hasTerminalSlots,
   canCreate,
   onClearFilters,
   onCreate,
 }: {
   hasSlots: boolean
+  hasTerminalSlots?: boolean
   canCreate: boolean
   onClearFilters: () => void
   onCreate: (e?: { currentTarget?: EventTarget | null }) => void
@@ -191,6 +196,7 @@ export function VmListEmptyState({
       />
     )
   }
+  if (hasTerminalSlots) return <EmptyState reason='暂无其他槽位。' />
   return (
     <EmptyState
       reason='暂无槽位，创建一个开始使用。'
@@ -223,10 +229,18 @@ export function VmListPage({
     slots,
     loaded: vmsLoaded,
   } = useVmSlots()
+  const {
+    slots: allTerminals,
+    updatedAt: terminalUpdated,
+    failed: terminalFailed,
+    clusterUnavailable,
+  } = useTerminalSlots()
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
   // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
   const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
+  const showTerminals = kind === 'all' || kind === 'claude'
+  const terminalSlots = showTerminals ? allTerminals : undefined
   // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
   const mode: VmListMode = detail ? 'detail' : 'brief'
@@ -299,7 +313,7 @@ export function VmListPage({
   }, [vmsLoaded, cards, restoreY])
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.title = `${VIEW_TITLES.vm} · vm2api`
+      document.title = `${VIEW_TITLES.vm} · Orbit`
     }
   }, [])
   const [showSlotCode, setShowSlotCode] = useBoolFlag(
@@ -353,7 +367,7 @@ export function VmListPage({
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [])
-  const dialogs = useVmListDialogs()
+  const dialogs = useVmListDialogs(kind, onPlatformChange)
   const { openCreate, openReset, openDelete } = dialogs
   const poolQueue = readOnly ? undefined : vmsQ.data?.pool_queue
   const canCreate =
@@ -465,6 +479,84 @@ export function VmListPage({
   }, [platform, clearSelection])
   const isTable = !cards
   const manualOrder = isTree && prefs.manual
+  const themeControl = (
+    <div
+      role='group'
+      aria-label='主题'
+      aria-keyshortcuts='T'
+      className='ve-seg'
+    >
+      {VM_THEMES.map(([key, label]) => {
+        const Icon = key === 'tree' ? Network : LayoutList
+        return (
+          <button
+            key={key}
+            type='button'
+            data-vm-theme-option={key}
+            aria-pressed={prefs.theme === key}
+            onClick={() => changeTheme(key)}
+          >
+            <Icon aria-hidden className='size-3.5' />
+            {label}
+          </button>
+        )
+      })}
+    </div>
+  )
+  const platformTabs = (
+    <VmPlatformTabs
+      vms={supplierScoped}
+      terminals={allTerminals}
+      kind={kind}
+      showGoogle={isAdmin}
+      onChange={changeKind}
+    />
+  )
+  if (terminalSlots && !readOnly && !slots.length && !vmsQ.isError) {
+    return (
+      <Main fluid data-vm-mode='brief' className='vm-ed ve-page grow'>
+        <VmWriteGuard />
+        <header className='ve-head'>
+          <h1>{VIEW_TITLES.vm}</h1>
+          <div className='live'>
+            {terminalUpdated ? <SyncNote at={terminalUpdated} /> : null}
+          </div>
+          <div className='mode'>{themeControl}</div>
+          <div className='acts'>
+            {linuxTerminals && isAdmin ? (
+              <Button asChild size='sm' variant='outline'>
+                <Link
+                  to='/import'
+                  search={{ tab: 'gemini' }}
+                  aria-label='导入 Gemini'
+                >
+                  <Import />
+                  <span className='tx'>导入 Gemini</span>
+                </Link>
+              </Button>
+            ) : null}
+            <Button size='sm' aria-label='创建槽位' onClick={openCreate}>
+              <Plus />
+              创建槽位
+            </Button>
+          </div>
+        </header>
+        {linuxTerminals ? platformTabs : null}
+        {clusterUnavailable && (
+          <p role='alert' className='p-3 text-sm text-destructive'>
+            {terminalClusterWarning}
+          </p>
+        )}
+        <TerminalSlotList
+          slots={terminalSlots}
+          grid={isTree}
+          standalone
+          searchRef={searchRef}
+        />
+        {renderVmListDialogs({ dialogs, vms, showSlotCode })}
+      </Main>
+    )
+  }
   const summary = VmSummary ? (
     <VmSummary vms={scoped} list={vmsQ.data} />
   ) : undefined
@@ -498,28 +590,7 @@ export function VmListPage({
           <span aria-hidden className='hint'>
             <kbd>T</kbd> 主题 <kbd>V</kbd> 视图
           </span>
-          <div
-            role='group'
-            aria-label='主题'
-            aria-keyshortcuts='T'
-            className='ve-seg'
-          >
-            {VM_THEMES.map(([key, label]) => {
-              const Icon = key === 'tree' ? Network : LayoutList
-              return (
-                <button
-                  key={key}
-                  type='button'
-                  data-vm-theme-option={key}
-                  aria-pressed={prefs.theme === key}
-                  onClick={() => changeTheme(key)}
-                >
-                  <Icon aria-hidden className='size-3.5' />
-                  {label}
-                </button>
-              )
-            })}
-          </div>
+          {themeControl}
           <div
             role='group'
             aria-label='视图模式'
@@ -541,7 +612,7 @@ export function VmListPage({
         </div>
         {isAdmin || canCreate ? (
           <div className='acts'>
-            {isAdmin ? (
+            {isAdmin && (!allTerminals || linuxTerminals) ? (
               <Button asChild size='sm' variant='outline'>
                 <Link
                   to='/import'
@@ -562,6 +633,23 @@ export function VmListPage({
           </div>
         ) : null}
       </header>
+      {linuxTerminals ? platformTabs : null}
+      {showTerminals && clusterUnavailable && (
+        <p role='alert' className='p-3 text-sm text-destructive'>
+          {terminalClusterWarning}
+        </p>
+      )}
+      {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
+        <p role='alert' className='p-3 text-sm text-destructive'>
+          Claude Code 终端服务暂时不可用。请稍后重试，现有的其他槽位仍可管理。
+        </p>
+      )}
+      {!readOnly && terminalSlots?.length ? (
+        <>
+          <TerminalSlotList slots={terminalSlots} grid={isTree} />
+          <h2 className='mb-2 text-sm font-semibold'>其他槽位</h2>
+        </>
+      ) : null}
       <QueryGate
         loading={
           kind === 'gemini'
@@ -574,12 +662,7 @@ export function VmListPage({
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
-        <VmPlatformTabs
-          vms={supplierScoped}
-          kind={kind}
-          showGoogle={isAdmin}
-          onChange={changeKind}
-        />
+        {!linuxTerminals ? platformTabs : null}
         <GeminiListNotice
           kind={kind}
           isAdmin={isAdmin}
@@ -812,6 +895,7 @@ export function VmListPage({
           {!list.length ? (
             <VmListEmptyState
               hasSlots={slots.length > 0}
+              hasTerminalSlots={!!terminalSlots?.length}
               canCreate={canCreate}
               onClearFilters={() =>
                 changeRange(() => {

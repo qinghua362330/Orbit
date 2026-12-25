@@ -42,6 +42,8 @@ export type TestChatResult = {
   ok: boolean
   log: TestChatLogLine[]
   duration_ms: number
+  /** 终端槽从响应头取得的单笔回执，可在用量里核对。 */
+  request_id?: string
   /** 以下仅主分支（以及部分早退分支）才有。 */
   vm_id?: string
   vm_name?: string | null

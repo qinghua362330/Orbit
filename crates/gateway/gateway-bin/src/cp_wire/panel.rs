@@ -1646,6 +1646,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let mut extra_routes = gemini_axum_routes::handlers();
     extra_routes.extend(gemini_axum_routes::crag_handlers());
     extra_routes.extend(crate::cp_routes::all_extra_routes());
+    crate::terminal_slots::override_creation(&mut extra_routes);
     let gemini_ext = i.gemini_panel.clone();
     let cp_ext = i.cp_routes_state.clone();
     let router = vm2_panel::app::panel_app_with(state.clone(), extra_routes, move |r| {

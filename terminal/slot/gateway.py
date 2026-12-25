@@ -1,0 +1,1333 @@
+"""Local gateway. In native mode only the official CLI deals with upstream authentication."""
+
+import argparse
+import contextlib
+import getpass
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+from archive import Archive
+from meter import UsageLedger
+from official import CLI_SHA, CLI_VERSION, IntegrityError, OfficialCLI
+from openai_compat import Adapter
+from runtime import Failure, Slot
+from schema import (
+    DEEPSEEK_MODEL,
+    MODELS,
+    Request,
+    check,
+    digest,
+    normalize,
+    plain_conversation,
+)
+from turn_options import OPTIONS
+
+MAX_SESSIONS = 128
+# Two idle terminals cover two back-to-back new chats. Only the CLI's
+# initialize handshake is sent, never a user or model turn.
+STANDBY_TARGET = 2
+
+
+def _invalid_number(_):
+    raise ValueError("Invalid JSON number")
+
+
+def selectors(headers, owner):
+    """Distinguish durable internal UUIDs from opaque client routing labels."""
+    values = {}
+    for key in ("x-session-id", "x-conversation-id", "x-claude-code-session-id"):
+        rows = headers.get_all(key, [])
+        check(len(rows) <= 1, "Duplicate session selector")
+        if rows:
+            check(
+                re.fullmatch(r"[A-Za-z0-9._:@+-]{1,128}", rows[0]),
+                "Invalid session selector",
+            )
+            values[key] = rows[0]
+    check(len(set(values.values())) <= 1, "Conflicting session selectors")
+    if not values:
+        return None, None
+    session = values.get("x-session-id")
+    if session and re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", session
+    ):
+        return session, None
+    # A label is for disambiguating matching history, never an instruction
+    # to load the most recent user prompt or a path supplied by a caller.
+    return None, digest(["slot-affinity-v1", owner, next(iter(values.values()))])
+
+
+def history_key(messages, previous=""):
+    # Rolling digest supports both full transcripts and latest response IDs,
+    # without a second in-memory copy of the entire session.
+    for m in messages:
+        # Moving an ephemeral breakpoint cannot change conversation identity.
+        # Exclude only block metadata, never a tool argument named cache_control.
+        blocks = m["content"]
+        if any("cache_control" in block for block in blocks):
+            clean = []
+            for block in blocks:
+                v = {k: x for k, x in block.items() if k != "cache_control"}
+                if v["type"] == "text" and clean and clean[-1]["type"] == "text":
+                    clean[-1]["text"] += v["text"]
+                else:
+                    clean.append(v)
+            m = {"role": m["role"], "content": clean}
+        previous = digest([previous, m])
+    return previous
+
+
+class Gateway(ThreadingHTTPServer):
+    def __init__(
+        self,
+        users,
+        base_url,
+        port,
+        tool_timeout,
+        deepseek_key=None,
+        meter_path=None,
+        history_dir=None,
+        official=None,
+    ):
+        if not users or not all(isinstance(k, str) and k for k in users):
+            raise ValueError("Missing local key")
+        if base_url is not None and not re.fullmatch(
+            r"http://127\.0\.0\.1:[0-9]+", base_url
+        ):
+            raise ValueError("Only a loopback mock is supported")
+        if base_url is None and len(users) != 1:
+            raise ValueError("Live modes are scoped to one local owner")
+        if deepseek_key is not None and (base_url or not valid_key(deepseek_key)):
+            raise ValueError("Invalid or conflicting DeepSeek configuration")
+        # There is no map from gateway keys to upstream secrets.
+        self.users = frozenset(digest(k) for k in users)
+        self.base_url = base_url
+        self.official = official
+        self.deepseek_key = deepseek_key
+        self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
+        self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
+        self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
+        self.timeout_tools = tool_timeout
+        self.lock = threading.Lock()
+        self.saved = {}
+        self.running = set()
+        self.archive = None
+        self.retiring = {}
+        self.closing = False
+        self.resident = None
+        self.refresh_after = 0
+        self.refill = None
+        self.meter = UsageLedger(meter_path)
+        self.meter_errors = 0
+        try:
+            if history_dir is not None:
+                self.archive = Archive(history_dir, self.mode)
+            super().__init__(("127.0.0.1", port), Handler)
+        except BaseException:
+            self.meter.close()
+            if self.archive:
+                self.archive.close()
+            self.reaper.shutdown(wait=True)
+            raise
+
+    def _retire(self, slot, reason=None):
+        # Called under the gateway lock. A new CLI for this exact session must
+        # wait for its former process group to finish, but unrelated calls do not.
+        if self.archive and slot.pending:
+            # A waiting or delivering row cannot be claimed without its live
+            # process. Always reap it after an error, counted by the archive.
+            with contextlib.suppress(Failure):
+                self.archive.interrupt(slot, reason)
+        self.saved.pop(slot.id, None)
+        future = self.reaper.submit(slot.close)
+        if self.archive and slot.version:
+            self.retiring[slot.id] = future
+        return future
+
+    def _make_room(self, owner, standby):
+        if len(self.saved) + len(self.running) < MAX_SESSIONS:
+            return
+        if standby:
+            raise Failure(429, "No capacity for a standby terminal")
+        # Persisted conversations can leave the memory cache without losing
+        # reservations on disk. Never evict live handoffs or another owner.
+        eligible = [
+            s
+            for s in self.saved.values()
+            if s.owner == owner
+            and not s.pending
+            and (
+                s.standby
+                or (self.archive and s.version)
+                or (not s.reserved and not s.name)
+            )
+        ]
+        if not eligible:
+            raise Failure(429, "Session limit reached")
+
+        def priority(s):
+            if self.archive and s.version and (not s.terminal or s.cooling):
+                return 0
+            return 1 if s.standby else 2
+
+        self._retire(min(eligible, key=priority))
+
+    def _find(self, owner, req, identity, now):
+        prefix = history_key(req.messages[:-1])
+        if req.previous_id:
+            check(not identity, "Use one session selector")
+            check(
+                len(req.messages) == 1, "Use only new input with previous_response_id"
+            )
+        if not identity and (req.previous_id or prefix):
+            if self.archive:
+                identity = self.archive.seek(owner, req, prefix)
+            else:
+                matches = [
+                    s.id
+                    for s in self.saved.values()
+                    if s.owner == owner
+                    and s.profile == req.profile
+                    and s.path == req.path
+                    and s.deadline > now
+                    and (not req.affinity or req.affinity == s.affinity)
+                    and (
+                        s.response_id == req.previous_id
+                        if req.previous_id
+                        else s.prefix == prefix
+                    )
+                ]
+                if len(matches) > 1:
+                    raise Failure(
+                        409,
+                        "Multiple sessions match this history. Supply X-Session-ID.",
+                    )
+                identity = matches[0] if matches else None
+            if not identity:
+                raise Failure(
+                    409,
+                    "Unknown, expired or already used history. Send the latest complete history with matching tools and model.",
+                )
+        if not identity:
+            return None, None
+
+        if any(s.id == identity and s.owner == owner for s in self.running):
+            raise Failure(409, "This session already has a turn in progress")
+        prev = self.saved.get(identity)
+        if prev and prev.owner != owner:
+            raise Failure(409, "Session expired, busy or unknown")
+        if prev and (
+            prev.deadline <= now
+            or (
+                self.archive
+                and prev.pending
+                and (not prev.terminal or prev.terminal.process.poll() is not None)
+            )
+        ):
+            if self.archive:
+                self._retire(
+                    prev, "tool_timeout" if prev.deadline <= now else "tool_interrupted"
+                )
+            prev = None
+        if prev:
+            head, profile, path = prev.prefix, prev.profile, prev.path
+            row = None
+        elif self.archive:
+            row = self.archive.lookup(owner, identity)
+            head, profile, path = row["prefix"], row["profile"], row["route"]
+        else:
+            raise Failure(409, "Session expired, busy or unknown")
+        # The CLI receives only the newest input. A matching ID alone must
+        # never import missing messages, change tools or switch protocols.
+        if (prefix and prefix != head) or (
+            head and (profile != req.profile or path != req.path)
+        ):
+            raise Failure(409, "History or settings do not match this session")
+        return prev, row
+
+    def claim(
+        self,
+        owner,
+        req,
+        identity=None,
+        *,
+        preparing=False,
+        standby=False,
+        request_id=None,
+    ):
+        # A replaced installation must not turn an intact conversation into
+        # an interrupted one. Check before reserving a turn or writing intent.
+        # A pending result still belongs to the already verified live process.
+        if self.official is not None and not req.results:
+            try:
+                self.official.check()
+            except IntegrityError:
+                raise Failure(503, "Claude Code integrity check failed") from None
+        with self.lock:
+            if self.closing:
+                raise Failure(503, "Stopping")
+            now = time.monotonic()
+            prev, row = self._find(owner, req, identity, now)
+            if not prev and row is None and not preparing and not req.results:
+                # Match only blank, opted-in workers. A named blank wins over
+                # a standby regardless of the order of their handshakes.
+                prev = min(
+                    (
+                        v
+                        for v in reversed(self.saved.values())
+                        if v.owner == owner
+                        and not v.prefix
+                        and v.profile == req.profile
+                        and v.tokens == req.tokens
+                        and v.deadline > now
+                        and v.auto_claim
+                    ),
+                    default=None,
+                    key=lambda v: v.standby,
+                )
+            if req.results.keys() != (prev.pending.keys() if prev else set()):
+                raise Failure(409, "Missing or mismatched tool results")
+            if req.results and req.tokens != prev.tokens:
+                raise Failure(409, "Keep the same token budget for a pending tool")
+            if not req.results and not standby:
+                busy = [
+                    s.owner
+                    for s in [*self.running, *self.saved.values()]
+                    if not s.standby and (s.pending or s in self.running)
+                ]
+                if len(busy) >= 8 or busy.count(owner) >= 4:
+                    raise Failure(
+                        429, "No free terminal. Finish or cancel pending calls."
+                    )
+            if prev:
+                slot = self.saved.pop(prev.id)
+                if slot.standby:
+                    slot.name = ""
+                    slot.reserved = slot.standby = False
+            else:
+                self._make_room(owner, standby)
+                slot = Slot(
+                    owner, archive=self.archive, row=row, official=self.official
+                )
+                slot.cooling = self.retiring.pop(slot.id, None)
+                slot.reserved = preparing
+                slot.standby = standby
+            slot.started = now
+            if not slot.prefix:
+                slot.affinity = req.affinity
+            slot.tokens = req.tokens
+            slot.model = req.model
+            slot.profile = req.profile
+            slot.path = req.path
+            slot.warming = preparing
+            slot.auto_claim = False
+            slot.can_chat = plain_conversation(req.path, req.model, req.profile)
+            slot.first_ms = None
+            slot.elapsed_ms = None
+            slot.meter_usage = {}
+            slot.reused = bool(req.results)
+            slot.last_request_id = request_id
+            if self.archive and not preparing:
+                # Durable intent precedes stdin / first tool reply. A crash
+                # after this point is never treated as permission to retry.
+                try:
+                    self.archive.write(slot, "delivering" if req.results else "running")
+                except BaseException:
+                    self._retire(slot)
+                    raise
+            self.running.add(slot)
+            return slot
+
+    def keep(self, slot, req, msg=None):
+        if msg:
+            blocks = msg["content"]
+            if req.path != "/v1/messages":
+                # A client can only re-submit its own public text and function
+                # calls. Hosted tool payloads and hidden IDs remain in the CLI.
+                blocks = [v for v in blocks if v["type"] in ("text", "tool_use")]
+            if req.chat:
+                # Chat's typed SDK parses every nonempty 'content' as JSON.
+                # During a structured tool handoff the public reply contains
+                # only calls. Hash exactly that externally visible transcript.
+                if req.contract and any(b["type"] == "tool_use" for b in blocks):
+                    blocks = [b for b in blocks if b["type"] == "tool_use"]
+                blocks = sorted(blocks, key=lambda b: b["type"] == "tool_use")
+            history = [req.messages[-1]]
+            if blocks and any(v["type"] != "text" or v.get("text") for v in blocks):
+                history.append(normalize({"role": "assistant", "content": blocks}))
+            else:
+                # A refusal, a stop before the first token or a hosted-tool
+                # response can lack public text. Keep the explicit continuation ID.
+                history.append({"role": "assistant", "content": []})
+            next_prefix = history_key(history, slot.prefix)
+        with self.lock:
+            if self.closing:
+                raise Failure(503, "Stopping")
+            if msg:
+                if slot.prefix and not slot.reused:
+                    slot.resume_count += 1
+                slot.prefix = next_prefix
+                slot.response_id = req.response_id
+                slot.turns += 1
+                slot.last_use = int(time.time() * 1000)
+                if self.archive:
+                    self.archive.write(
+                        slot, "waiting_tool" if slot.pending else "ready"
+                    )
+            self.running.discard(slot)
+            slot.warming = False
+            slot.deadline = time.monotonic() + (
+                self.timeout_tools if slot.pending else 1800
+            )
+            self.saved[slot.id] = slot
+            self.trim_warm()
+            if msg:
+                self._schedule_standby()
+
+    def record(self, slot, request_id, status):
+        slot.elapsed_ms = round((time.monotonic() - slot.started) * 1000, 2)
+        try:
+            self.meter.record(
+                owner=slot.owner,
+                session=slot.id,
+                model=slot.model,
+                route=slot.path,
+                request_id=request_id,
+                status=status,
+                usage=slot.meter_usage,
+                first_ms=slot.first_ms,
+                elapsed_ms=slot.elapsed_ms,
+                reused=slot.reused,
+            )
+        except Exception:  # noqa: BLE001 - never repeat inference to repair accounting
+            # A statistics failure must never cause a second paid inference.
+            with self.lock:
+                self.meter_errors += 1
+
+    def prepare_session(self, owner, body, *, standby=False):
+        check(
+            set(body)
+            <= OPTIONS | {"name", "model", "max_tokens", "system", "auto_claim"},
+            "Invalid session options",
+        )
+        check(isinstance(body.get("name", ""), str), "Invalid session name")
+        name = body.get("name", "").strip()
+        check(
+            len(name) <= 48 and all(c.isprintable() for c in name),
+            "Invalid session name",
+        )
+        check(isinstance(body.get("auto_claim", False), bool), "Invalid auto_claim")
+        options = {k: v for k, v in body.items() if k not in ("name", "auto_claim")}
+        options.setdefault("max_tokens", 4096)
+        options.setdefault("model", self.models[0])
+        # Build exactly the launch settings of a normal call, without a model turn.
+        req = Request(options, deepseek=bool(self.deepseek_key), prepare=True)
+        req.path = "/v1/messages"
+        req.previous_id = None
+        slot = self.claim(owner, req, preparing=True, standby=standby)
+        try:
+            slot.name = "预热终端 " + slot.id[:6] if standby else name
+            slot.auto_claim = body.get("auto_claim", False)
+            slot.launch(req, self.base_url, self.timeout_tools, self.deepseek_key)
+            self.keep(slot, req)
+            return self.describe(slot)
+        except BaseException:
+            self.drop(slot)
+            raise
+
+    def enable_resident(self, owner):
+        if self.users != {owner}:
+            raise ValueError("A managed VM must have a single owner")
+        self._prepare_standby(owner)
+        with self.lock:
+            self.resident = owner
+            self._schedule_standby()
+
+    def _prepare_standby(self, owner):
+        self.prepare_session(owner, {"auto_claim": True}, standby=True)
+
+    def _standby_needed(self):
+        return (
+            self.resident is not None
+            and not self.closing
+            and self.refresh_after <= time.monotonic()
+            and len(self.running) + len(self.saved) < MAX_SESSIONS
+            and sum(s.standby for s in (*self.saved.values(), *self.running))
+            < STANDBY_TARGET
+        )
+
+    def _schedule_standby(self):
+        # Called under self.lock. Never copy prompts or tools to the next CLI.
+        if self._standby_needed() and (self.refill is None or self.refill.done()):
+            self.refill = self.reaper.submit(self.refill_terminal)
+
+    def refill_terminal(self):
+        # This only performs the CLI initialization handshake. No user messages,
+        # model calls, or automatic retries of failed requests are allowed here.
+        try:
+            for _ in range(STANDBY_TARGET):
+                with self.lock:
+                    if not self._standby_needed():
+                        return
+                self._prepare_standby(self.resident)
+        except (Failure, OSError, ValueError, StopIteration):
+            with self.lock:
+                self.refresh_after = time.monotonic() + 60
+
+    def trim_warm(self):
+        # Run under the gateway lock. A returning session waits for its own
+        # retirement only. Slow process shutdown cannot block other requests.
+        now = time.monotonic()
+        warm = {}
+        for s in reversed(list(self.saved.values())):
+            if s.pending or not s.terminal or s.cooling:
+                continue
+            if s.standby:
+                if s.terminal.process.poll() is None:
+                    s.warm_until = now + 120
+                    s.deadline = now + 1800
+                else:
+                    # A broken CLI must not trigger an unbounded spawn loop.
+                    s.deadline = now
+                    self.refresh_after = now + 60
+                continue
+            if (
+                s.owner == self.resident
+                and not warm.get(s.owner)
+                and s.deadline > now
+                and s.terminal.process.poll() is None
+            ):
+                # Preserve the newest managed worker for its session lifetime.
+                # Only a blank, unclaimed terminal may wait indefinitely.
+                s.warm_until = now + 120
+                if s.auto_claim and not s.prefix:
+                    s.deadline = now + 1800
+            if (
+                s.warm_until <= now
+                or warm.get(s.owner, 0) >= 2
+                or sum(warm.values()) >= 4
+            ):
+                if self.archive and s.version:
+                    self._retire(s)
+                else:
+                    s.cooling = self.reaper.submit(s.end_process)
+            else:
+                warm[s.owner] = warm.get(s.owner, 0) + 1
+
+    def drop(self, slot):
+        with self.lock:
+            self.running.discard(slot)
+            self.saved.pop(slot.id, None)
+            if self.archive:
+                # A failed write leaves a non-idle record. Startup will mark
+                # it interrupted before making the history available again.
+                with contextlib.suppress(Failure):
+                    self.archive.interrupt(slot, slot.interruption)
+        slot.close()
+
+    def describe(self, s):
+        t = s.terminal
+        now = time.monotonic()
+        live = t is not None and not s.cooling and t.process.poll() is None
+        running = s in self.running
+        return {
+            "id": s.id,
+            "name": s.name or ("cc-" + s.id[:8]),
+            "model": s.model,
+            "max_tokens": s.tokens,
+            "pid": t.process.pid if live else None,
+            "standby": s.standby,
+            "warm": bool(live and not s.pending and s.warm_until > now),
+            "state": "starting"
+            if s.warming
+            else "running"
+            if running
+            else "waiting_tool"
+            if s.pending
+            else "idle",
+            "created_ms": s.created,
+            "last_use_ms": s.last_use,
+            "first_ms": s.first_ms,
+            "elapsed_ms": s.elapsed_ms,
+            "can_chat": s.can_chat,
+            "can_resume_probe": bool(
+                not running and not s.pending and s.turns and s.can_chat
+            ),
+            "resume_count": s.resume_count,
+            "last_request_id": s.last_request_id,
+            "saved": s.phase == "ready",
+            "reason": None,
+            "turns": s.turns,
+            "path": s.path,
+            "expires_in": None if running else max(0, round(s.deadline - now)),
+        }
+
+    def _rows(self, owner):
+        return [
+            self.describe(s)
+            for s in [*self.running, *self.saved.values()]
+            if s.owner == owner
+        ]
+
+    def _page(self, owner, live, *, history=False, limit=128, offset=0, search=""):
+        needle = search.strip().casefold()
+        active = [
+            r
+            for r in live
+            if not (history and r["standby"])
+            and (not needle or needle in r["id"] or needle in r["name"].casefold())
+        ]
+        # At most MAX_SESSIONS live rows can precede an archived row. This
+        # gives an exact merged page even for a far offset, with bounded RAM.
+        skip = max(0, offset - len(active)) if self.archive else 0
+        cold, cold_count = (
+            self.archive.cold_page(
+                owner,
+                [r["id"] for r in live],
+                needle,
+                skip,
+                offset - skip + limit if limit else 0,
+            )
+            if self.archive
+            else ([], 0)
+        )
+        n = len(active) + cold_count
+        data = sorted(
+            active + cold, key=lambda r: (r["last_use_ms"], r["id"]), reverse=True
+        )
+        return {
+            "data": data[offset - skip : offset - skip + limit],
+            "total": n,
+            "has_more": offset + limit < n,
+        }
+
+    def page(self, owner, **options):
+        with self.lock:
+            return self._page(owner, self._rows(owner), **options)
+
+    def sessions(self, owner):
+        return self.page(owner)["data"]
+
+    def overview(self, owner):
+        with self.lock:
+            live = self._rows(owner)
+            listing = self._page(owner, live, history=True, limit=50)
+            # Keep active and standby workers visible even with a large archive.
+            rows = {s["id"]: s for s in listing["data"]}
+            for s in live:
+                if s["standby"] or s["pid"] or s["state"] != "idle":
+                    rows[s["id"]] = s
+            totals = (
+                self.archive.counts(owner)
+                if self.archive
+                else {
+                    "interrupted": 0,
+                    "saved": 0,
+                    "resumed": sum(r["resume_count"] for r in live),
+                }
+            )
+            totals.update(
+                total=listing["total"],
+                archived=max(
+                    0, totals["saved"] - sum(1 for r in live if r["saved"] and r["pid"])
+                ),
+                waiting_tool=sum(r["state"] == "waiting_tool" for r in live),
+                errors=self.archive.errors if self.archive else 0,
+                enabled=bool(self.archive),
+            )
+            return {"sessions": list(rows.values()), "history": totals}
+
+    def release(self, owner, identity):
+        with self.lock:
+            if any(s.id == identity and s.owner == owner for s in self.running):
+                raise Failure(
+                    409,
+                    "A request is running. Wait until the current turn is complete.",
+                )
+            slot = self.saved.get(identity)
+            if slot and slot.owner != owner:
+                raise Failure(404, "Unknown slot")
+            forgotten = bool(self.archive and self.archive.forget(owner, identity))
+            if not slot and not forgotten:
+                raise Failure(404, "Unknown slot")
+            self.saved.pop(identity, None)
+            retirement = self.retiring.pop(identity, None)
+        if retirement:
+            retirement.result()
+        if slot:
+            slot.close()
+        if forgotten:
+            self.archive.remove_workspace(owner, identity)
+
+    def service_actions(self):
+        with self.lock:
+            if self.closing:
+                return
+            now = time.monotonic()
+            self.retiring = {k: v for k, v in self.retiring.items() if not v.done()}
+            stale = []
+            for s in list(self.saved.values()):
+                expired = s.deadline <= now
+                broken = (
+                    self.archive
+                    and s.pending
+                    and (not s.terminal or s.terminal.process.poll() is not None)
+                )
+                if expired or broken:
+                    if self.archive:
+                        self._retire(
+                            s, "tool_timeout" if expired else "tool_interrupted"
+                        )
+                    else:
+                        stale.append(self.saved.pop(s.id))
+            self.trim_warm()
+            self._schedule_standby()
+        for s in stale:
+            s.close()
+
+    def server_close(self):
+        with self.lock:
+            self.closing = True
+            slots = list(self.saved.values()) + list(self.running)
+            self.saved.clear()
+        for s in slots:
+            s.close()
+        self.reaper.shutdown(wait=True)
+        self.deepseek_key = None
+        if self.official is not None:
+            self.official.close()
+        self.meter.close()
+        with self.lock:
+            if self.archive:
+                self.archive.close()
+        super().server_close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Slot/0.1"
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def handle_one_request(self):
+        # A pooled tunnel can carry unrelated sessions sequentially. No
+        # authorization, receipt, adapter or stream state belongs to the socket.
+        self.session_id = self.request_id = self.adapter = None
+        self.streaming = self.chunked = False
+        super().handle_one_request()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.request_version != "HTTP/1.1":
+            self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            "Transfer-Encoding" in self.headers
+            or len(lengths) > 1
+            or (lengths and not re.fullmatch(r"[0-9]{1,12}", lengths[0]))
+            or (self.command != "POST" and lengths not in ([], ["0"]))
+        ):
+            self.error(400, "Invalid request framing")
+            return False
+        return True
+
+    def auth(self):
+        keys = self.headers.get_all("x-api-key", [])
+        auth = self.headers.get_all("Authorization", [])
+        if len(keys) + len(auth) != 1 or (auth and not auth[0].startswith("Bearer ")):
+            raise Failure(401, "Use one local API key")
+        k = keys[0] if keys else auth[0][7:]
+        h = digest(k)
+        if h not in self.server.users:
+            raise Failure(401, "Invalid gateway key")
+        return h
+
+    def end_headers(self):
+        if self.session_id:
+            self.send_header("X-Session-ID", self.session_id)
+            self.send_header("X-Request-ID", self.request_id)
+        super().end_headers()
+
+    def send_data(self, p, status=200):
+        data = json.dumps(p, ensure_ascii=False).encode()
+        self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def sse(self, name, data):
+        if not self.streaming:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.chunked = self.request_version == "HTTP/1.1"
+            if self.chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.streaming = True
+        payload = (
+            data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        )
+        packet = (
+            (f"event: {name}\n" if name else "") + "data: " + payload + "\n\n"
+        ).encode()
+        if self.chunked:
+            packet = b"%x\r\n" % len(packet) + packet + b"\r\n"
+        self.wfile.write(packet)
+        self.wfile.flush()
+
+    def finish_stream(self):
+        if self.chunked:
+            self.chunked = False
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    def error(self, status, msg):
+        # Authentication, framing or parsing may fail before the complete body
+        # is consumed. Never interpret its remaining bytes as another request.
+        self.close_connection = True
+        kind = {
+            400: "invalid_request_error",
+            401: "authentication_error",
+            404: "not_found_error",
+            409: "invalid_request_error",
+            429: "rate_limit_error",
+        }.get(status, "api_error")
+        payload = {
+            "type": "error",
+            "error": {"type": kind, "message": msg, "code": str(status)},
+        }
+        try:
+            if self.streaming:
+                if getattr(self, "adapter", None):
+                    for name, data in self.adapter.events(payload):
+                        self.sse(name, data)
+                else:
+                    self.sse("error", payload)
+                self.finish_stream()
+            else:
+                self.send_data(payload, status)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        try:
+            path = self.path.partition("?")[0]
+            if path == "/health":
+                return self.send_data({"status": "ok", "mode": self.server.mode})
+            owner = self.auth()
+            if path in ("/v1/usage", "/v1/overview"):
+                params = parse_qs(self.path.partition("?")[2])
+                try:
+                    since = int(params["since_ms"][0]) if "since_ms" in params else None
+                    limit = int(params.get("limit", ["50"])[0])
+                    if (
+                        not 0 <= limit <= 500
+                        or since is not None
+                        and not 0 <= since <= 2**53
+                    ):
+                        raise ValueError
+                    report = self.server.meter.report(
+                        owner,
+                        limit=limit,
+                        session=params.get("session", [None])[0],
+                        since_ms=since,
+                        request_id=params.get("request_id", [None])[0],
+                    )
+                    report["record_errors"] = self.server.meter_errors
+                    if path == "/v1/overview":
+                        report.update(self.server.overview(owner))
+                    return self.send_data(report)
+                except (TypeError, ValueError):
+                    raise Failure(400, "Invalid usage filter")
+            if path in ("/v1/slots", "/v1/sessions"):
+                params = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                if set(params) - {"limit", "offset", "view", "q"} or any(
+                    len(v) != 1 for v in params.values()
+                ):
+                    raise Failure(400, "Invalid session query")
+                history = params.get("view", [""])[0]
+                query = params.get("q", [""])[0]
+                try:
+                    limit = int(params.get("limit", ["128"])[0])
+                    offset = int(params.get("offset", ["0"])[0])
+                except ValueError:
+                    raise Failure(400, "Invalid session page")
+                if (
+                    history not in ("", "history")
+                    or not 0 <= limit <= 500
+                    or not 0 <= offset <= 2**53
+                    or len(query) > 64
+                    or not query.isprintable()
+                ):
+                    raise Failure(400, "Invalid session page")
+                return self.send_data(
+                    self.server.page(
+                        owner,
+                        history=bool(history),
+                        limit=limit,
+                        offset=offset,
+                        search=query,
+                    )
+                )
+            if path == "/v1/models":
+                return self.send_data(
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": m,
+                                "object": "model",
+                                "owned_by": "deepseek"
+                                if self.server.deepseek_key
+                                else "anthropic",
+                                "type": "model",
+                                "display_name": m.title(),
+                            }
+                            for m in self.server.models
+                        ],
+                        "has_more": False,
+                        "first_id": self.server.models[0],
+                        "last_id": self.server.models[-1],
+                    }
+                )
+            self.error(404, "Unknown path")
+        except Failure as e:
+            self.error(e.code, str(e))
+
+    def do_DELETE(self):
+        try:
+            owner = self.auth()
+            url = self.path.partition("?")[0]
+            if not re.fullmatch(r"/v1/(?:slots|sessions)/[a-f0-9-]{36}", url):
+                raise Failure(404, "Unknown slot")
+            self.server.release(owner, url.rsplit("/", 1)[-1])
+            self.send_data({"released": True})
+        except Failure as e:
+            self.error(e.code, str(e))
+
+    def do_POST(self):
+        slot = None
+        request_id = "req_" + secrets.token_hex(16)
+        recorded = False
+        try:
+            owner = self.auth()
+            path = self.path.partition("?")[0]
+            if path not in (
+                "/v1/messages",
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/sessions",
+                "/v1/slots",
+            ):
+                raise Failure(404, "Unknown path")
+            check(
+                not self.headers.get("Transfer-Encoding")
+                and len(self.headers.get_all("Content-Length", [])) == 1,
+                "Single Content-Length required",
+            )
+            identity, affinity = selectors(self.headers, owner)
+            size = int(self.headers.get("Content-Length", "0"))
+            limit = 4 if path in ("/v1/sessions", "/v1/slots") else 32
+            if size > limit * 1024 * 1024:
+                raise Failure(413, f"Request exceeds {limit} MiB")
+            check(size > 0, "Missing body")
+            body = json.loads(self.rfile.read(size), parse_constant=_invalid_number)
+            check(isinstance(body, dict), "Expected object")
+            if path in ("/v1/sessions", "/v1/slots"):
+                check(not affinity, "A conversation label is only valid for inference")
+                return self.send_data(self.server.prepare_session(owner, body), 201)
+            previous_id = (
+                body.pop("previous_response_id", None)
+                if path == "/v1/responses"
+                else None
+            )
+            if previous_id is not None:
+                check(
+                    isinstance(previous_id, str) and previous_id.startswith("resp_"),
+                    "Invalid previous_response_id",
+                )
+            adapter = Adapter(path, body) if path != "/v1/messages" else None
+            self.adapter = adapter
+            req = Request(
+                adapter.body if adapter else body,
+                deepseek=bool(self.server.deepseek_key),
+                declared_tools=adapter.declared_tools if adapter else None,
+            )
+            if adapter:
+                adapter.model = req.model
+            req.chat = path == "/v1/chat/completions"
+            req.previous_id = previous_id
+            req.response_id = adapter.id if path == "/v1/responses" else None
+            req.path = path
+            req.affinity = affinity
+
+            held = []
+
+            def emit(evt, *, committed=False):
+                # Tool arguments are actionable. Publish only after the entire
+                # pending handoff and its receipt have been recorded.
+                if not committed and (current.pending or req.contract):
+                    if req.stream:
+                        held.append(evt)
+                    return
+                if (
+                    evt["type"] == "content_block_delta"
+                    and evt["delta"].get("text")
+                    and current.first_ms is None
+                ):
+                    current.first_ms = round(
+                        (time.monotonic() - current.started) * 1000, 2
+                    )
+                if not req.stream:
+                    return
+                if adapter:
+                    for name, data in adapter.events(evt):
+                        self.sse(name, data)
+                else:
+                    self.sse(evt["type"], evt)
+
+            slot = current = self.server.claim(
+                owner, req, identity, request_id=request_id
+            )
+            self.session_id = slot.id
+            self.request_id = request_id
+            if not req.results:
+                slot.launch(
+                    req,
+                    self.server.base_url,
+                    self.server.timeout_tools,
+                    self.server.deepseek_key,
+                )
+            msg = slot.turn(req, emit)
+            self.server.record(slot, request_id, "tool" if slot.pending else "ok")
+            recorded = True
+            self.server.keep(slot, req, msg)
+            # A broken client after a complete response cannot revoke a new turn.
+            slot = None
+            if req.stream:
+                for event in held:
+                    emit(event, committed=True)
+                emit(
+                    {
+                        "type": "message_delta",
+                        "delta": {
+                            **{
+                                k: msg[k]
+                                for k in ("container", "stop_details")
+                                if k in msg
+                            },
+                            "stop_reason": msg["stop_reason"],
+                            "stop_sequence": msg["stop_sequence"],
+                        },
+                        **{
+                            k: msg[k]
+                            for k in ("context_management", "diagnostics")
+                            if k in msg
+                        },
+                        "usage": msg["usage"],
+                    },
+                    committed=True,
+                )
+                emit({"type": "message_stop"}, committed=True)
+                self.finish_stream()
+            else:
+                self.send_data(adapter.response(msg) if adapter else msg)
+            slot = None
+        except Failure as e:
+            self.error(e.code, str(e))
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            if slot and not recorded:
+                self.server.record(slot, request_id, "cancelled")
+                recorded = True
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            IndexError,
+            RecursionError,
+        ) as e:
+            if slot is None:
+                self.error(
+                    400, str(e)[:180] if type(e) == ValueError else "Malformed request"
+                )
+            else:
+                self.error(502, "Unexpected CLI or adapter response")
+        except Exception as e:  # noqa: BLE001 - keep private CLI errors out of HTTP replies
+            self.error(500, "Gateway failure: " + type(e).__name__)
+        finally:
+            if slot:
+                if not recorded:
+                    self.server.record(slot, request_id, "error")
+                self.server.drop(slot)
+
+
+def valid_key(key):
+    return isinstance(key, str) and re.fullmatch(r"[!-~]{12,512}", key) is not None
+
+
+def start_gateway(
+    users,
+    *,
+    base_url=None,
+    port=8787,
+    tool_timeout=120,
+    deepseek_key=None,
+    meter_path=None,
+    history_dir=None,
+    official=None,
+):
+    server = Gateway(
+        users,
+        base_url,
+        port,
+        tool_timeout,
+        deepseek_key,
+        meter_path,
+        history_dir,
+        official=official,
+    )
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
+    ).start()
+    return server
+
+
+def local_key(folder):
+    # Local HTTP access only. Never read a Claude profile or pass this to the CLI.
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state = folder.lstat()
+    if (
+        not stat.S_ISDIR(state.st_mode)
+        or state.st_uid != os.getuid()
+        or state.st_mode & 0o077
+    ):
+        raise SystemExit("本机接口密钥目录必须是当前用户私有目录。")
+    target = folder / "client-key"
+    try:
+        fd = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+    except FileExistsError:
+        st = target.lstat()
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.getuid()
+            or st.st_mode & 0o077
+        ):
+            raise SystemExit("本机接口密钥文件权限异常。")
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+            k = stream.read(256).strip()
+        if not re.fullmatch(r"slot-[a-zA-Z0-9_-]{43}", k):
+            raise SystemExit("本机接口密钥文件格式异常。")
+        return k
+    with os.fdopen(fd, "w") as stream:
+        k = "slot-" + secrets.token_urlsafe(32)
+        stream.write(k + "\n")
+    return k
+
+
+def main(*, managed_listener=None):
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--demo", action="store_true", help="real CLI with a local simulated provider"
+    )
+    mode.add_argument(
+        "--native",
+        action="store_true",
+        help="let the current official CLI handle authentication",
+    )
+    mode.add_argument(
+        "--deepseek", action="store_true", help="official CLI with DeepSeek Flash"
+    )
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pinned", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--keep-client-key",
+        action="store_true",
+        help="keep only the local gateway key between VM restarts",
+    )
+    args = parser.parse_args()
+    official = None
+    if args.managed or args.pinned:
+        official = OfficialCLI()
+        try:
+            official.check()
+        except IntegrityError as exc:
+            print("@slot:integrity-failed", flush=True)
+            parser.error(str(exc))
+        if args.managed:
+            if managed_listener is not None:
+                # Docker runs the managed guest directly, with no Lima preamble.
+                print(f"{CLI_VERSION} (Claude Code)", flush=True)
+            print("@slot:verified " + CLI_SHA, flush=True)
+    elif not shutil.which("claude"):
+        parser.error("未找到官方 claude 命令。")
+    if not 0 <= args.port <= 65535:
+        parser.error("Invalid port")
+    mock = None
+    base_url = None
+    upstream_key = None
+    run_check = False
+    os.umask(0o077)
+    client_key = None
+    if args.managed:
+        if sys.stdin.isatty():
+            parser.error("需要专用管理管道。")
+        print("@slot:config", flush=True)
+        try:
+            config = json.loads(sys.stdin.readline(2048))
+            client_key = config["client_key"]
+            if not isinstance(client_key, str) or not re.fullmatch(
+                r"slot-[A-Za-z0-9_-]{43}", client_key
+            ):
+                raise ValueError
+            if args.deepseek:
+                upstream_key = config["upstream_key"]
+                if not valid_key(upstream_key):
+                    raise ValueError
+            del config
+        except (ValueError, KeyError, TypeError):
+            parser.error("槽位启动配置无效。")
+    if args.deepseek:
+        if not args.managed:
+            upstream_key = os.environ.pop("DEEPSEEK_API_KEY", None)
+        if upstream_key is None:
+            if not sys.stdin.isatty():
+                parser.error("请在本机交互终端内启动，以隐藏输入 DeepSeek Key。")
+            print("原版 Claude Code  →  DeepSeek Flash  ·  仅本机")
+            try:
+                upstream_key = getpass.getpass(
+                    "粘贴 DeepSeek API Key（输入隐藏，回车确认） "
+                ).strip()
+            except (KeyboardInterrupt, EOFError):
+                return
+            if valid_key(upstream_key):
+                try:
+                    run_check = input(
+                        "运行续聊和工具自检？向本机发送三次请求，会消耗 DeepSeek 额度 [y/N] "
+                    ).strip().lower() in ("y", "yes")
+                except (KeyboardInterrupt, EOFError):
+                    return
+        if not valid_key(upstream_key):
+            parser.error("DeepSeek Key 为空或格式无效。")
+    if args.demo:
+        from mock_model import start_mock
+
+        mock = start_mock(simulate_cache=args.managed)
+        base_url = f"http://127.0.0.1:{mock.server_port}"
+        keys = ["demo-local-a", "demo-local-b"]
+    else:
+        keys = [
+            local_key(
+                Path.home()
+                / ".local"
+                / "state"
+                / ("slot-deepseek" if args.deepseek else "slot-gateway")
+            )
+            if args.keep_client_key
+            else "slot-" + secrets.token_urlsafe(32)
+        ]
+    if client_key:
+        keys = [client_key]
+    meter_path = None
+    if args.managed or args.keep_client_key:
+        mode_id = "demo" if args.demo else "deepseek" if args.deepseek else "native"
+        meter_path = (
+            Path.home() / ".local" / "state" / "slot-usage" / (mode_id + ".sqlite3")
+        )
+    try:
+        g = start_gateway(
+            keys,
+            base_url=base_url,
+            port=args.port,
+            deepseek_key=upstream_key,
+            meter_path=meter_path,
+            history_dir=(Path.home() / ".local" / "state" / "slot-history")
+            if args.managed
+            else None,
+            official=official,
+        )
+    except OSError:
+        if mock:
+            mock.shutdown()
+            mock.server_close()
+        parser.error("本地端口不可用。")
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop.set())
+    try:
+        if args.managed:
+
+            def watch_parent():
+                try:
+                    sys.stdin.readline()
+                finally:
+                    stop.set()
+
+            threading.Thread(target=watch_parent, daemon=True).start()
+            g.enable_resident(digest(keys[0]))
+            from attach import share_local_access
+
+            with (
+                share_local_access(keys[0], g.server_port, native=args.native),
+                managed_listener(g) if managed_listener else contextlib.nullcontext(),
+            ):
+                print("@slot:ready", flush=True)
+                stop.wait()
+            return
+        else:
+            print(
+                "本机演示 · 上游回显"
+                if mock
+                else "DeepSeek Flash · 经原版 Claude Code 调用，使用 DeepSeek 额度"
+                if args.deepseek
+                else "本机自用 · 直接启动当前用户的原版 CLI，调用会使用你的额度"
+            )
+            print(f"OpenAI Base URL   http://127.0.0.1:{g.server_port}/v1")
+            print(f"Anthropic Base URL   http://127.0.0.1:{g.server_port}")
+            print("本地 API Key   " + keys[0])
+            print(f"模型   {g.models[0]}     按 Ctrl+C 停止。", flush=True)
+        if run_check:
+            from deepseek_check import run
+
+            run(g.server_port, keys[0])
+        stop.wait()
+    finally:
+        g.shutdown()
+        g.server_close()
+        if mock:
+            mock.shutdown()
+            mock.server_close()
+
+
+if __name__ == "__main__":
+    main()

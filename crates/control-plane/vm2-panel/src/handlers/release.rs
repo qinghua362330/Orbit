@@ -456,6 +456,27 @@ fn no_release() -> Response {
     )
 }
 
+// A terminal deployment pins the gateway, PTY and guest images as one set.
+// The upstream installer replaces only part of it and cannot update Orbit.
+fn orbit_deployment() -> bool {
+    crate::terminal_origin::linux_docker()
+        || std::env::var_os("VM2API_TERMINAL_PORT").is_some()
+        || std::env::var_os("VM2API_TERMINAL_CLUSTER_PORT").is_some()
+}
+
+fn orbit_version(current: &str) -> Value {
+    json!({
+        "current": current, "current_tag": normalize_tag(current),
+        "latest": null, "latest_tag": null, "update_available": null,
+        "check_status": "ok", "update_mode": "manual",
+        "repo": "qinghua362330/Orbit",
+        "html_url": "https://github.com/qinghua362330/Orbit/tree/orbit",
+        "published_at": null, "name": "Orbit", "notes": "请使用 Orbit 配套的网关与终端镜像。",
+        "changelog": [], "needs_wrap_cli_sync": false, "upgrade_command": "",
+        "check_command": "", "source_error": null
+    })
+}
+
 async fn version(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -463,6 +484,9 @@ async fn version(
     let Some(r) = release_deps(&state) else {
         return no_release();
     };
+    if orbit_deployment() {
+        return json(StatusCode::OK, &ok(orbit_version(&r.running_version)));
+    }
     let q = crate::usage::Query::from_meta(&meta);
     let refresh = matches!(
         q.get("refresh").unwrap_or("").to_lowercase().as_str(),
@@ -488,6 +512,19 @@ async fn changelog(State(state): State<PanelState>) -> Response {
 
 /// `startHostUpgrade({ confirm, version })` (arch is the control plane's; PostgreSQL only).
 async fn update(State(state): State<PanelState>, body: Body) -> Response {
+    if orbit_deployment() {
+        return json(
+            StatusCode::CONFLICT,
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": "orbit_update_managed",
+                    "message": "Orbit 终端部署需配套更新网关与镜像，请按仓库的部署说明操作。"
+                },
+                "data": null
+            }),
+        );
+    }
     let Some(r) = release_deps(&state) else {
         return no_release();
     };
@@ -620,4 +657,18 @@ async fn cli_removed_update() -> Response {
         StatusCode::GONE,
         &json!({ "error": { "code": "claude_cli_removed", "message": "Build and roll out the Go slot worker instead" } }),
     )
+}
+
+#[cfg(test)]
+mod orbit_tests {
+    #[test]
+    fn terminal_release_has_no_upstream_installer() {
+        let data = super::orbit_version("2.0.238");
+        assert_eq!(data["current_tag"], "v2.0.238");
+        assert_eq!(data["repo"], "qinghua362330/Orbit");
+        assert_eq!(data["update_mode"], "manual");
+        assert_eq!(data["upgrade_command"], "");
+        assert_eq!(data["check_command"], "");
+        assert!(!data.to_string().contains("dofastted"));
+    }
 }

@@ -1,0 +1,34 @@
+[Unit]
+Description=Orbit - official Claude Code and Rust PTY
+After=docker.service network.target
+Requires=docker.service
+RequiresMountsFor=/data/vm2api-fork-cc
+[Service]
+WorkingDirectory=/data/vm2api-fork-cc/release/terminal
+Type=simple
+UMask=0077
+Environment=VM2API_TERMINAL_PORT=25775
+Environment=VM2API_TERMINAL_SECRET_FILE=/data/vm2api-fork-cc/config/worker/key
+Environment=SLOT_VM_HOME=/data/vm2api-fork-cc/state/slots
+Environment=SLOT_RESERVE_NATIVE=0
+Environment=SLOT_DOCKER_IMAGE=vm2api/terminal-slot:va5
+Environment=SLOT_CLAUDE_BIN=/data/vm2api-fork-cc/release/bin/claude
+Environment=SLOT_DOCKER_NETWORK=vm2api-orbit-guests
+ExecStart=/usr/bin/python3 -IB /data/vm2api-fork-cc/release/terminal/linux_worker.py
+Restart=on-failure
+RestartSec=4s
+TimeoutStopSec=100s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data/vm2api-fork-cc/state/slots
+InaccessiblePaths=-/opt/vm2api
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+LimitCORE=0
+LimitNOFILE=16384
+TasksMax=512
+[Install]
+WantedBy=multi-user.target

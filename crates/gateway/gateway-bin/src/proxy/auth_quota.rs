@@ -480,26 +480,19 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn authenticate_and_gate_quota_inner(
+async fn preflight(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
     headers: &http::HeaderMap,
     uri: &Uri,
     proto: WireProtocol,
     consume_rpm: bool,
-    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
+    bound: &Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
     ingress: Option<&str>,
-) -> Result<
-    (
-        ApiKeyAuthRecord,
-        Option<RpmReservation>,
-        Option<ConcurrencyPermit>,
-    ),
-    Response,
-> {
-    if let Some((_, deadline, timeout_msg)) = &bound {
+) -> Result<(ApiKeyAuthRecord, u64, bool), Response> {
+    if let Some((_, deadline, timeout_msg)) = bound {
         if tokio::time::Instant::now() >= *deadline {
             return Err(localized_error_response(
                 proto,
@@ -521,7 +514,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
             ));
         };
 
-        let auth_res = match &bound {
+        let auth_res = match bound {
             Some((_, deadline, timeout_msg)) => {
                 if tokio::time::Instant::now() >= *deadline {
                     return Err(localized_error_response(
@@ -579,7 +572,19 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     if !authorize_key_operation(&api_key, operation) {
         return Err(image_forbidden());
     }
-    if api_key.has_resource_scope() {
+    // A terminal key names one isolated VM, never a normal scheduling pool.
+    // It still passes the rate, status, expiry, quota and concurrency checks below.
+    let terminal_key = vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str());
+    if terminal_key {
+        if !crate::terminal_slots::authorized_resource(&api_key, headers, uri) {
+            return Err(localized_error_response(
+                proto,
+                403,
+                "terminal_scope_forbidden",
+                "This key only authorizes its local terminal slot",
+            ));
+        }
+    } else if api_key.has_resource_scope() {
         let mut requested = headers.get_all("x-vm2api-pool").iter();
         let pool = requested
             .next()
@@ -614,6 +619,13 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     }
 
     let now_ms = current_time_ms();
+    // A scoped local key at its limit may still read its final receipt and
+    // close the session. Preserve expiry, disabled keys, and gateway rate limits.
+    let maintenance = terminal_key
+        && !consume_rpm
+        && ingress.is_none()
+        && !api_key.is_expired(now_ms)
+        && crate::terminal_slots::accounting_or_cleanup(uri.path());
     match check_api_key_quota(&api_key, now_ms) {
         QuotaCheckVerdict::Allowed => {}
         QuotaCheckVerdict::StatusDisabled { status } => {
@@ -632,6 +644,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 format!("API key expired at {expires_at}"),
             ));
         }
+        QuotaCheckVerdict::RequestsQuotaExhausted { .. } if maintenance => {}
         QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
             return Err(localized_error_response(
                 proto,
@@ -667,13 +680,68 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     }
 
+    Ok((api_key, now_ms, maintenance))
+}
+
+pub(super) struct IngressPermits {
+    pub store: Option<ConcurrencyPermit>,
+    pub terminal: Option<crate::terminal_slots::queue::Permit>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn authenticate_and_gate_quota_inner(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
+    pre_verified_api_key: Option<ApiKeyAuthRecord>,
+    operation: KeyOperation,
+    ingress: Option<(&str, &http::request::Parts)>,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>, IngressPermits), Response> {
+    let request_id = ingress.map(|(id, _)| id);
+    let verify = |preverified| {
+        preflight(
+            dp,
+            rate_limiter,
+            headers,
+            uri,
+            proto,
+            consume_rpm,
+            &bound,
+            preverified,
+            operation,
+            request_id,
+        )
+    };
+    let (mut api_key, mut now_ms, maintenance) = verify(pre_verified_api_key).await?;
+    // The store can atomically charge RPM and claim a concurrency lease. Queue
+    // before either, and refresh the original credential after any wait.
+    let mut terminal = None;
+    if consume_rpm
+        && let Some((_, parts)) = ingress
+        && vm2_panel::handlers::keys::is_terminal_key_id(&api_key.id)
+    {
+        let deadline = bound.as_ref().map(|(_, deadline, _)| *deadline);
+        let (current, permit) =
+            crate::terminal_slots::queue::admit(api_key, parts, proto, deadline, || async {
+                verify(None).await.map(|(key, _, _)| key)
+            })
+            .await?;
+        api_key = current;
+        now_ms = current_time_ms();
+        terminal = Some(permit);
+    }
+    let ingress = request_id;
     if let Some(request_id) = ingress {
         tracing::debug!(target: "gateway_dispatch::rpm_start", %request_id);
     }
     let rpm_limit = api_key.effective_rpm();
     let mut rpm_reservation = None;
     let mut ingress_permit = None;
-    if rpm_limit > 0 {
+    if rpm_limit > 0 && !maintenance {
         let rpm_check = if consume_rpm {
             if let Some((handover, deadline, timeout_msg)) = bound {
                 if tokio::time::Instant::now() >= deadline {
@@ -820,7 +888,14 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     }
 
-    Ok((api_key, rpm_reservation, ingress_permit))
+    Ok((
+        api_key,
+        rpm_reservation,
+        IngressPermits {
+            store: ingress_permit,
+            terminal,
+        },
+    ))
 }
 
 /// The 429 for a full key or user scope. Any other store error is not a refusal.
@@ -922,3 +997,6 @@ mod tests {
         assert!(concurrency_refusal(WireProtocol::OpenAiChat, &outage).is_none());
     }
 }
+
+#[cfg(test)]
+mod terminal_tests;

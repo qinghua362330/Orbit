@@ -49,6 +49,7 @@ export function VmOptions({
   slots,
   isAfoMode,
   isAdmin,
+  terminalMode,
   readOnly,
   canCreate,
   canBatch,
@@ -66,6 +67,7 @@ export function VmOptions({
   slots: Vm[]
   isAfoMode: boolean
   isAdmin: boolean
+  terminalMode?: boolean
   readOnly: boolean
   canCreate: boolean
   canBatch: boolean
@@ -92,7 +94,7 @@ export function VmOptions({
               </button>
             </li>
           ) : null}
-          {isAdmin ? (
+          {isAdmin && !terminalMode ? (
             <li>
               <Link to='/import' search={{ tab: 'gemini' }}>
                 <Import aria-hidden />

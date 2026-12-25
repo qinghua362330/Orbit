@@ -1,0 +1,33 @@
+[Unit]
+Description=Orbit - registered Docker nodes and hardware KVM
+After=docker.service network.target
+Requires=docker.service
+RequiresMountsFor=/data/vm2api-fork-cc
+
+[Service]
+WorkingDirectory=/data/vm2api-fork-cc/release/terminal
+Type=simple
+UMask=0077
+Environment=VM2API_TERMINAL_PORT=25778
+Environment=VM2API_TERMINAL_SECRET_FILE=/data/vm2api-fork-cc/config/worker/cluster-key
+Environment=SLOT_VM_HOME=/data/vm2api-fork-cc/state/cluster-slots
+ExecStart=/usr/bin/python3 -IB /data/vm2api-fork-cc/release/terminal/cluster_worker.py
+Restart=on-failure
+RestartSec=4s
+KillMode=mixed
+TimeoutStopSec=30min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data/vm2api-fork-cc/state/cluster-slots
+InaccessiblePaths=-/opt/vm2api
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+LimitCORE=0
+LimitNOFILE=16384
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

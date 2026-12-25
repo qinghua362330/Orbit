@@ -1,23 +1,20 @@
 # When dev's ci goes from red back to green, re-run open PRs whose latest ci
 # failed: they may have failed only because dev itself was broken. test.yml
 # merges the current base first, so the re-run tests against the fixed dev.
-name: pr-rerun
+# Orbit has no dependency on upstream dev. Keep the recipe inert.
+name: Upstream vm2api PR reruns (disabled)
 
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [dev]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
-  actions: write
+  actions: read
   contents: read
   pull-requests: read
 
 jobs:
   rerun:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

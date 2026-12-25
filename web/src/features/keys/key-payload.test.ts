@@ -173,6 +173,70 @@ function legacy(equivalent: boolean): ApiKeyItem {
 }
 
 describe('API key payload', () => {
+  it('keeps terminal keys bound to their slot and only submits supported limits', () => {
+    const initial: ApiKeyItem = {
+      id: 'key_terminal_slot2',
+      name: 'ops',
+      scope_summary: summary({ platforms: [], pool_ids: [], pools: [] }),
+    }
+    expect(keyScopeView(initial)).toEqual({ kind: 'terminal', slot: 'slot2' })
+    expect(keyScopeOf(initial)).toBeNull()
+    const draft = keyDraftOf(initial)
+    expect(keyPayload(draft, { ...admin, initial })).toEqual({})
+    expect(
+      keyPayload(
+        {
+          ...draft,
+          name: 'dev',
+          scope: keyDraftOf().scope,
+          group_id: 9,
+          allowed_models: 'other',
+          quota_usd: 1,
+          rate_limit_5h: 2,
+          rate_limit_1d: 3,
+          rate_limit_7d: 4,
+          rpm: 30,
+          quota_requests: 1000,
+          max_concurrency: 2,
+          expires_in_days: 0,
+        },
+        { ...admin, initial }
+      )
+    ).toEqual({
+      name: 'dev',
+      rpm: 30,
+      quota_requests: 1000,
+      max_concurrency: 2,
+      expires_at: null,
+    })
+    const html = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(KeyLimitsDialog, {
+          open: true,
+          onOpenChange: () => {},
+          initial,
+          isAdmin: true,
+          pending: false,
+          onSubmit: () => {},
+          onReissue: () => {},
+        })
+      )
+    )
+    for (const text of ['slot2', '总请求次数', '每分钟请求', '并发', '有效期'])
+      expect(html).toContain(text)
+    for (const text of [
+      '金额上限',
+      '分组池',
+      '计费分组',
+      '更换用途',
+      '全部可用',
+      '只允许这些模型',
+    ])
+      expect(html).not.toContain(text)
+  })
+
   it('creates an all-accounts key and leaves concurrency to the system default', () => {
     const draft = { ...keyDraftOf(), name: ' ops ' }
     expect(keyPayload(draft, admin)).toEqual({

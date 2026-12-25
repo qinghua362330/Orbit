@@ -1,0 +1,707 @@
+"""Normalize one OpenAI-compatible request without reading any external source."""
+
+import hashlib
+import json
+import math
+import re
+
+from media import openai_block
+from openai_web import web_name, web_tool
+
+_TEXT = ("text", "input_text", "output_text")
+_MEDIA = ("image_url", "input_image", "file", "input_file")
+_NAME = re.compile(r"[\w-]{1,64}", re.ASCII)
+
+
+def _sequence(value, field):
+    if not isinstance(value, list) or any(not isinstance(v, dict) for v in value):
+        raise ValueError(f"{field} must be an array of objects")
+    return value
+
+
+def _text(value):
+    if isinstance(value, str):
+        return value
+    parts = []
+    for block in _sequence(value, "content"):
+        if block.get("type") not in _TEXT or not isinstance(block.get("text"), str):
+            raise ValueError("Expected text content")
+        parts.append(block["text"])
+    return "".join(parts)
+
+
+def _content(value, *, media):
+    """Keep media interleaved with text. Never concatenate across a file."""
+    if isinstance(value, str):
+        return [{"type": "text", "text": value}] if value else []
+    parts = []
+    for block in _sequence(value, "content"):
+        kind = block.get("type")
+        if media and kind in _MEDIA:
+            parts.append(openai_block(block))
+        elif kind in _TEXT:
+            text = _text([block])
+            if text:
+                item = {"type": "text", "text": text}
+                if block.get("cache_control") is not None:
+                    item["cache_control"] = block["cache_control"]
+                parts.append(item)
+        else:
+            raise ValueError("Only user inputs and tool results accept inline media")
+    return parts
+
+
+def _tool_result(item, chat):
+    value = item.get("content" if chat else "output")
+    parts = _content(value, media=True)
+    if any(p["type"] not in ("text", "image") or "cache_control" in p for p in parts):
+        raise ValueError(
+            "Tool results support only text and inline images without cache_control"
+        )
+    # Keep the string representation of old text-only tool histories.
+    if all(part["type"] == "text" for part in parts):
+        parts = _text(parts)
+    result = {
+        "type": "tool_result",
+        "tool_use_id": item.get("tool_call_id" if chat else "call_id"),
+        "content": parts,
+    }
+    if "is_error" in item:
+        result["is_error"] = item["is_error"]
+    return result
+
+
+def _function(item, chat):
+    if item.get("type") != "function":
+        raise ValueError("Only function tools are supported")
+    fn = item.get("function") if chat else item
+    if (
+        not isinstance(fn, dict)
+        or not isinstance(fn.get("name"), str)
+        or not _NAME.fullmatch(fn["name"])
+    ):
+        raise ValueError("Missing function name")
+    return fn
+
+
+def _finite(value):
+    # Function arguments are themselves encoded JSON. Apply the same checks
+    # here that the HTTP decoder applies to the enclosing request.
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+def _call(item, chat):
+    fn = _function(item, True) if chat else item
+    if not isinstance(fn.get("name"), str) or not _NAME.fullmatch(fn["name"]):
+        raise ValueError("Invalid function name")
+    call_id = item.get("id" if chat else "call_id")
+    if not isinstance(call_id, str) or not call_id:
+        raise ValueError("Expected a nonempty function call ID")
+    arguments = fn.get("arguments")
+    if not isinstance(arguments, str) or not arguments:
+        raise ValueError("Expected JSON string for function arguments")
+    try:
+        args = json.loads(arguments, parse_constant=_finite, parse_float=_finite)
+    except (ValueError, RecursionError):
+        raise ValueError("Malformed JSON in function arguments") from None
+    if not isinstance(args, dict):
+        raise TypeError("Expected JSON object for function arguments")
+    return {
+        "type": "tool_use",
+        "id": call_id,
+        "name": fn.get("name"),
+        "input": args,
+    }
+
+
+def _messages(body, chat):
+    key = "messages" if chat or body.get("input") is None else "input"
+    if key == "input" and body.get("messages") is not None:
+        raise ValueError("Use input or messages, not both")
+    items = body.get(key)
+    if key == "input" and isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    system, messages = [], []
+    if not chat and body.get("instructions") is not None:
+        system.append(_text(body["instructions"]))
+    needs_assistant = False
+
+    def add(role, block):
+        if not messages or messages[-1]["role"] != role:
+            messages.append({"role": role, "content": []})
+        messages[-1]["content"].append(block)
+
+    for index, item in enumerate(_sequence(items, key)):
+        role = item.get("role")
+        kind = item.get("type", "message")
+        if needs_assistant and kind != "web_search_call":
+            if kind != "function_call" and (kind != "message" or role != "assistant"):
+                raise ValueError("Web-only history requires previous_response_id")
+            needs_assistant = False
+        if role == "function" or item.get("function_call") is not None:
+            raise ValueError("Use tool_calls and tool_call_id for function history")
+        if kind == "function_call":
+            add("assistant", _call(item, False))
+        elif kind == "function_call_output" or role == "tool":
+            add("user", _tool_result(item, kind != "function_call_output"))
+        elif not chat and kind == "web_search_call":
+            # This is a read-only record in an echoed Responses history. The
+            # same CLI session owns the actual search and encrypted results.
+            if (
+                not messages
+                or index == len(items) - 1
+                or not isinstance(item.get("id"), str)
+                or not re.fullmatch("ws_[a-f0-9]{32}", item["id"])
+                or item.get("status") not in ("completed", "failed", "incomplete")
+            ):
+                raise ValueError("Only past web_search_call items can be echoed")
+            # A display record must not collapse two user turns together.
+            needs_assistant = messages[-1]["role"] != "assistant"
+        elif key == "input" and kind in ("input_text", "input_image", "input_file"):
+            for block in _content([item], media=True):
+                add("user", block)
+        elif kind != "message":
+            raise ValueError("Unsupported input item type")
+        elif role in ("system", "developer"):
+            if messages:
+                raise ValueError(
+                    "System and developer messages must precede the conversation"
+                )
+            system.append(_text(item.get("content")))
+        elif role in ("assistant", "user"):
+            calls = item.get("tool_calls")
+            if calls is not None and role != "assistant":
+                raise ValueError("Only assistant messages accept tool_calls")
+            calls = _sequence(calls if calls is not None else [], "tool_calls")
+            content = item.get("content")
+            if (
+                role == "assistant"
+                and content is None
+                and isinstance(item.get("refusal"), str)
+            ):
+                content = item["refusal"]
+            parts = (
+                _content(content, media=role == "user") if content is not None else []
+            )
+            if not parts and not calls:
+                raise ValueError("Missing message content")
+            for block in parts:
+                add(role, block)
+            for call in calls:
+                add("assistant", _call(call, True))
+        else:
+            raise ValueError("Unsupported message role")
+    return messages, "\n\n".join(system)
+
+
+def _reasoning_effort(body):
+    # The existing Messages request profile controls CLI reuse and --effort.
+    # Never pick one spelling over a conflicting value or infer a backend.
+    fields = {
+        "reasoning_effort": body.get("reasoning_effort"),
+        "effort": body.get("effort"),
+    }
+    for name in ("reasoning", "output_config"):
+        config = body.get(name)
+        if config is not None:
+            if not isinstance(config, dict):
+                raise ValueError(f"{name} must be an object")
+            fields[name + ".effort"] = config.get("effort")
+    effort = None
+    for field, value in fields.items():
+        if value is None:
+            continue
+        if value not in ("low", "medium", "high", "xhigh", "max"):
+            raise ValueError(f"{field} must be low, medium, high, xhigh or max")
+        if effort is not None and effort != value:
+            raise ValueError("Conflicting reasoning effort settings")
+        effort = value
+    return effort
+
+
+# Transport and storage hints never identify a session, change the upstream,
+# or become part of a prompt. Generation settings must be mapped or refused.
+_COMMON = {
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "top_p",
+    "top_k",
+    "temperature",
+    "stop",
+    "stop_sequences",
+    "reasoning",
+    "reasoning_effort",
+    "effort",
+    "output_config",
+    "thinking",
+    "response_format",
+    "output_format",
+    "text",
+    "metadata",
+    "cache_control",
+    "service_tier",
+    "inference_geo",
+    "speed",
+    "context_management",
+    "diagnostics",
+    "store",
+    "background",
+    "user",
+    "safety_identifier",
+    "prompt_cache_key",
+    "client_metadata",
+    "n",
+    "modalities",
+    "frequency_penalty",
+    "presence_penalty",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "verbosity",
+}
+_RESPONSES = {"input", "instructions", "include", "truncation"}
+_PASSTHROUGH = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "thinking",
+    "cache_control",
+    "service_tier",
+    "inference_geo",
+    "speed",
+    "context_management",
+    "diagnostics",
+)
+
+
+def _check_keys(options, allowed, prefix=""):
+    for key in options:
+        if key not in allowed and options[key] is not None:
+            label = key if re.fullmatch("[a-z][a-z_]{0,47}", key) else "(unknown)"
+            raise ValueError(f"Unsupported option: {prefix}{label}")
+
+
+def _dict(value, name):
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    return value or {}
+
+
+def _check_options(body, chat):
+    if (
+        body.get("previous_response_id") is not None
+        or body.get("conversation") is not None
+    ):
+        raise ValueError("Use only the new input when resuming a response")
+    if body.get("functions") is not None or body.get("function_call") is not None:
+        raise ValueError(
+            "Use tools and tool_choice instead of functions and function_call"
+        )
+    _check_keys(body, _COMMON | ({"web_search_options"} if chat else _RESPONSES))
+    if body.get("n") is not None and (type(body["n"]) is not int or body["n"] != 1):
+        raise ValueError("Only n=1 is supported")
+    for name in ("store", "background", "logprobs"):
+        if body.get(name) is not None and body[name] is not False:
+            raise ValueError(f"Only {name}=false is supported")
+    for name in ("frequency_penalty", "presence_penalty", "top_logprobs"):
+        if body.get(name) not in (None, 0):
+            raise ValueError(f"Nonzero {name} is not supported")
+    if body.get("logit_bias") not in (None, {}):
+        raise ValueError("Nonempty logit_bias is not supported")
+    if body.get("modalities") not in (None, ["text"]):
+        raise ValueError("Only text output modalities are supported")
+    if body.get("service_tier") not in (None, "auto", "standard_only"):
+        raise ValueError("Expected service_tier=auto or standard_only")
+    if body.get("speed") not in (None, "standard", "fast"):
+        raise ValueError("Expected speed=standard or fast")
+    if body.get("truncation") not in (None, "disabled"):
+        raise ValueError("Only truncation=disabled is supported")
+    # Codex can ask for an optional encrypted field on reasoning items. This
+    # adapter emits no such items and never invents encrypted content.
+    include = body.get("include")
+    if include is not None and (
+        not isinstance(include, list)
+        or any(
+            v
+            not in (
+                "reasoning.encrypted_content",
+                "web_search_call.results",
+                "web_search_call.action.sources",
+            )
+            for v in include
+        )
+    ):
+        raise ValueError("Unsupported Responses include selection")
+    _dict(body.get("metadata"), "metadata")
+    opts = _dict(body.get("stream_options"), "stream_options")
+    _check_keys(opts, {"include_usage", "include_obfuscation"}, "stream_options.")
+    if opts.get("include_usage") is not None and not isinstance(
+        opts["include_usage"], bool
+    ):
+        raise ValueError("stream_options.include_usage must be a boolean")
+    if (
+        opts.get("include_obfuscation") is not None
+        and opts["include_obfuscation"] is not False
+    ):
+        raise ValueError("stream_options.include_obfuscation is not supported")
+    reasoning = _dict(body.get("reasoning"), "reasoning")
+    _check_keys(reasoning, {"effort", "summary"}, "reasoning.")
+    if reasoning.get("summary") not in (None, "auto"):
+        raise ValueError("Explicit reasoning.summary is not supported")
+    if body.get("verbosity") not in (None, "medium"):
+        raise ValueError("Unsupported verbosity")
+
+
+def normalize_schema(node, depth=0):
+    """Copy schema nodes, closing objects with properties as in vm2api."""
+    # Match vm2api cc_native. Restrict objects with named fields, not a bare
+    # object from json_object (closing that schema would allow only {}).
+    if not isinstance(node, dict):
+        return node
+    if depth > 32:
+        raise ValueError("JSON schema is too deeply nested")
+    result = node.copy()
+    if node.get("type") == "object" and isinstance(node.get("properties"), dict):
+        result.setdefault("additionalProperties", False)
+    for k in ("properties", "$defs", "definitions"):
+        if isinstance(node.get(k), dict):
+            result[k] = {
+                name: normalize_schema(v, depth + 1) for name, v in node[k].items()
+            }
+    if "items" in node:
+        result["items"] = normalize_schema(node["items"], depth + 1)
+    for k in ("anyOf", "oneOf", "allOf"):
+        if isinstance(node.get(k), list):
+            result[k] = [normalize_schema(v, depth + 1) for v in node[k]]
+    return result
+
+
+def normalize_format(fmt):
+    """Translate either API's format to Messages output_config.format."""
+    fmt = _dict(fmt, "response format")
+    kind = fmt.get("type")
+    if kind in ("text", "json_object"):
+        _check_keys(fmt, {"type"}, "response_format.")
+        if kind == "text":
+            return None
+        return {"type": "json_schema", "schema": {"type": "object"}}
+    if kind != "json_schema":
+        raise ValueError("Expected text, json_object or json_schema format")
+    spec = fmt
+    if "json_schema" in fmt:
+        _check_keys(fmt, {"type", "json_schema"}, "response_format.")
+        spec = _dict(fmt["json_schema"], "json_schema")
+        # vm2api also accepts the schema itself as json_schema. Preserve the
+        # normal nested OpenAI wrapper and reject empty or name-only objects.
+        if "schema" not in spec and any(
+            key in spec
+            for key in ("type", "properties", "$ref", "anyOf", "oneOf", "allOf")
+        ):
+            spec = {"schema": spec}
+    _check_keys(
+        spec, {"type", "schema", "name", "description", "strict"}, "json_schema."
+    )
+    if spec.get("strict") is not None and not isinstance(spec["strict"], bool):
+        raise ValueError("json_schema.strict must be a boolean")
+    for key in ("name", "description"):
+        if spec.get(key) is not None and not isinstance(spec[key], str):
+            raise ValueError(f"json_schema.{key} must be a string")
+    if "schema" not in spec or not isinstance(spec["schema"], dict):
+        raise ValueError("json_schema requires a schema object")
+    return {"type": "json_schema", "schema": normalize_schema(spec["schema"])}
+
+
+def _output_config(body):
+    config = _dict(body.get("output_config"), "output_config")
+    _check_keys(config, {"effort", "format", "task_budget"}, "output_config.")
+    text = _dict(body.get("text"), "text")
+    _check_keys(text, {"format", "verbosity"}, "text.")
+    if text.get("verbosity") not in (None, "medium"):
+        raise ValueError("Unsupported text.verbosity")
+    formats = [
+        normalize_format(f)
+        for f in (
+            config.get("format"),
+            body.get("response_format"),
+            text.get("format"),
+            body.get("output_format"),
+        )
+        if f is not None
+    ]
+    if any(f != formats[0] for f in formats):
+        raise ValueError("Conflicting response formats")
+    converted = {}
+    if formats and formats[0]:
+        converted["format"] = formats[0]
+    effort = _reasoning_effort(body)
+    if effort is not None:
+        converted["effort"] = effort
+    if config.get("task_budget") is not None:
+        converted["task_budget"] = config["task_budget"]
+    return converted
+
+
+def _tools(body, chat):
+    raw = body.get("tools")
+    entries = _sequence(raw if raw is not None else [], "tools")
+    if chat and body.get("web_search_options") is not None:
+        opts = _dict(body["web_search_options"], "web_search_options")
+        _check_keys(
+            opts, {"user_location", "search_context_size"}, "web_search_options."
+        )
+        entries = [*entries, {"type": "web_search", **opts}]
+    if len(entries) > 64:
+        raise ValueError("Invalid tools (limit 64)")
+    tools = {}
+    extensions = {
+        "strict",
+        "cache_control",
+        "input_examples",
+        "allowed_callers",
+        "defer_loading",
+        "eager_input_streaming",
+    }
+    for item in entries:
+        if item.get("type") != "function":
+            tool = web_tool(item)
+            if tool["name"] in tools:
+                raise ValueError("Duplicate web tool name")
+            tools[tool["name"]] = tool
+            continue
+        fn = _function(item, chat)
+        if chat:
+            _check_keys(item, {"type", "function"} | extensions, "tools[].")
+        _check_keys(
+            fn, {"name", "description", "parameters", "type"} | extensions, "function."
+        )
+        name = fn["name"]
+        if name in tools:
+            raise ValueError("Duplicate function name")
+        params = fn.get("parameters")
+        description = fn.get("description")
+        if params is None or params == {}:
+            params = {"type": "object", "properties": {}}
+        tool = {
+            "name": name,
+            "description": description if description is not None else "",
+            "input_schema": params,
+        }
+        for key in sorted(extensions):
+            if (
+                fn.get(key) is not None
+                and item.get(key) is not None
+                and fn[key] != item[key]
+            ):
+                raise ValueError(f"Conflicting tool {key}")
+            value = fn.get(key) if fn.get(key) is not None else item.get(key)
+            if value is not None:
+                tool[key] = value
+        if "strict" in tool and not isinstance(tool["strict"], bool):
+            raise ValueError("Tool strict must be a boolean")
+        tools[name] = tool
+    return tools
+
+
+def _selection(choice, tools):
+    name = web_name(choice.get("type"))
+    if name:
+        _check_keys(choice, {"type"}, "tool_choice.")
+        if name not in tools or "type" not in tools[name]:
+            raise ValueError("tool_choice requires a declared web tool")
+        return name
+    if choice.get("type") not in ("tool", "function"):
+        raise ValueError("Only declared function and web tools can be selected")
+    if "function" in choice:
+        _check_keys(choice, {"type", "function"}, "tool_choice.")
+    else:
+        _check_keys(choice, {"type", "name"}, "tool_choice.")
+    target = choice.get("function", choice)
+    if (
+        not isinstance(target, dict)
+        or not isinstance(target.get("name"), str)
+        or not target["name"]
+    ):
+        raise ValueError("tool_choice requires a function name")
+    if target is not choice:
+        _check_keys(target, {"name"}, "tool_choice.function.")
+    if choice["type"] == "function" and "type" in tools.get(target["name"], {}):
+        raise ValueError("A function selector cannot select a hosted web tool")
+    return target["name"]
+
+
+def _apply_tools(request, body, chat):
+    tools = _tools(body, chat)
+    declared = None
+    choice = body.get("tool_choice")
+    parallel = body.get("parallel_tool_calls")
+    if parallel is not None and not isinstance(parallel, bool):
+        raise ValueError("parallel_tool_calls must be a boolean")
+    if isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+        if chat:
+            _check_keys(choice, {"type", "allowed_tools"}, "tool_choice.")
+            choice = _dict(choice.get("allowed_tools"), "allowed_tools")
+        _check_keys(choice, {"type", "mode", "tools"}, "allowed_tools.")
+        mode = choice.get("mode", "auto")
+        if mode not in ("auto", "required", "any"):
+            raise ValueError("allowed_tools.mode must be auto or required")
+        names = [
+            _selection(c, tools)
+            for c in _sequence(choice.get("tools"), "allowed_tools.tools")
+        ]
+        if not names or len(set(names)) != len(names) or not set(names) <= tools.keys():
+            raise ValueError("allowed_tools must name distinct declared tools")
+        if len(names) < len(tools):
+            # Session identity uses the complete declared catalog. Only the
+            # selected subset may be published to the model for this turn.
+            declared = list(tools.values())
+            tools = {key: t for key, t in tools.items() if key in names}
+        choice = mode
+    if isinstance(choice, dict) and choice.get("type") in (
+        "none",
+        "auto",
+        "any",
+        "required",
+    ):
+        _check_keys(choice, {"type"}, "tool_choice.")
+        choice = choice["type"]
+    if choice is not None and not isinstance(choice, (dict, str)):
+        raise ValueError("Invalid tool_choice")
+    if choice is None:
+        kind = "auto"
+    elif choice in ("auto", "none", "any", "required"):
+        kind = "any" if choice == "required" else choice
+    else:
+        # An explicitly named function can itself be called 'auto' or 'none'.
+        if isinstance(choice, dict):
+            choice = _selection(choice, tools)
+        if choice not in tools:
+            raise ValueError("tool_choice must name a declared tool")
+        kind = "tool"
+    if kind == "any" and not tools:
+        raise ValueError("tool_choice=required needs at least one tool")
+    if tools:
+        request["tools"] = list(tools.values())
+    if choice is not None or (parallel is False and tools):
+        spec = {"type": kind}
+        if kind == "tool":
+            spec["name"] = choice
+        if parallel is False and kind != "none":
+            spec["disable_parallel_tool_use"] = True
+        request["tool_choice"] = spec
+    return declared
+
+
+def normalize_request(body, chat):
+    _check_options(body, chat)
+    messages, system = _messages(body, chat)
+    limits = [
+        body[k]
+        for k in ("max_completion_tokens", "max_output_tokens", "max_tokens")
+        if body.get(k) is not None
+    ]
+    if any(type(n) is not int or n != limits[0] for n in limits):
+        raise ValueError("Use a single integer output token limit")
+    request = {
+        "model": body.get("model", "sonnet"),
+        "max_tokens": limits[0] if limits else 4096,
+        "messages": messages,
+        "stream": body.get("stream") if body.get("stream") is not None else False,
+    }
+    if system:
+        request["system"] = system
+    # The Messages validator uses this only to scope local session lookup.
+    metadata = body.get("metadata") or {}
+    if metadata.get("user_id") is not None:
+        request["metadata"] = {"user_id": metadata["user_id"]}
+    for name in _PASSTHROUGH:
+        if body.get(name) is not None:
+            request[name] = body[name]
+    for field in ("stop", "stop_sequences"):
+        value = body.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list) or not all(
+            isinstance(s, str) and s for s in value
+        ):
+            raise ValueError(f"{field} must be a string or list of nonempty strings")
+        if request.get("stop_sequences", value) != value:
+            raise ValueError("Conflicting stop sequences")
+        request["stop_sequences"] = value
+    output = _output_config(body)
+    if output:
+        request["output_config"] = output
+    declared = _apply_tools(request, body, chat)
+    return request, declared
+
+
+def expand_namespaces(body):
+    # Local aliasing keeps the MCP identifier unambiguous and within 64 chars.
+    tools = body.get("tools")
+    flat = []
+    aliases = {}
+    names = {}
+    for t in _sequence(tools if tools is not None else [], "tools"):
+        if t.get("type") != "namespace":
+            flat.append(t)
+            continue
+        _check_keys(t, {"type", "name", "tools", "description"}, "namespace.")
+        group = t.get("name")
+        if not isinstance(group, str) or not _NAME.fullmatch(group):
+            raise ValueError("Invalid namespace")
+        members = _sequence(t.get("tools"), "tools")
+        if not members:
+            raise ValueError("Empty namespace")
+        for fn in members:
+            name = _function(fn, False)["name"]
+            alias = group + "__" + name
+            if len(alias) > 64:
+                alias = (
+                    alias[:47] + "_" + hashlib.sha256(alias.encode()).hexdigest()[:16]
+                )
+            names[group, name] = alias
+            aliases[alias] = (group, name)
+            flat.append({**fn, "name": alias})
+
+    def resolve(item):
+        group, name = item.get("namespace"), item.get("name")
+        if group is None:
+            return item
+        match = (
+            names.get((group, name))
+            if isinstance(group, str) and isinstance(name, str)
+            else None
+        )
+        if not match:
+            raise ValueError("Unknown namespaced function")
+        converted = {**item, "name": match}
+        del converted["namespace"]
+        return converted
+
+    b = {**body, "tools": flat}
+    key = "input" if body.get("input") is not None else "messages"
+    if isinstance(body.get(key), list):
+        b[key] = [
+            resolve(item) if item.get("type") == "function_call" else item
+            for item in _sequence(body[key], key)
+        ]
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict):
+        if choice.get("type") == "allowed_tools":
+            allowed = _sequence(choice.get("tools"), "allowed_tools.tools")
+            b["tool_choice"] = {**choice, "tools": [resolve(c) for c in allowed]}
+        else:
+            b["tool_choice"] = resolve(choice)
+    return b, aliases

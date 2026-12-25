@@ -567,6 +567,26 @@ fn kvm_sizes_are_whole_fit_the_host_and_never_shrink_the_disk() {
 }
 
 #[tokio::test]
+async fn orbit_terminal_preflight_is_read_only_and_never_substitutes_local() {
+    let d = daemon(|method, path, _| {
+        assert_eq!((method, path), ("GET", "/info"));
+        Some((200, json!({"OSType":"linux","Architecture":"x86_64"})))
+    });
+    let missing = d
+        .machines
+        .terminal_preflight("node-0123abcd", true)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, "node_not_found");
+    assert!(d.calls.lock().is_empty());
+    let local = d.machines.terminal_preflight(LOCAL, false).await.unwrap();
+    assert_eq!(local["node_id"], "local");
+    assert_eq!(local["ok"], true);
+    assert_eq!(*d.calls.lock(), vec!["GET /info".to_owned()]);
+    assert!(d.writes().is_empty());
+}
+
+#[tokio::test]
 async fn kvm_is_refused_unless_a_container_can_open_the_device() {
     // (architecture, answer to the probe's start, its exit code)
     let missing = json!({ "message": "error gathering device information while adding custom device \"/dev/kvm\": no such file or directory" });

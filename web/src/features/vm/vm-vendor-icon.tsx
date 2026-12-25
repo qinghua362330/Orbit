@@ -5,7 +5,13 @@ import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 export function VendorIcon({ pool }: { pool: MainPoolKind }) {
   const size = 'size-4 shrink-0'
   if (pool === 'google')
-    return <img src='/model-icons/google-color.svg' alt='' className={size} />
+    return (
+      <img
+        src={`${import.meta.env.BASE_URL}model-icons/google-color.svg`}
+        alt=''
+        className={size}
+      />
+    )
   if (pool === 'openai')
     return (
       <OpenAI aria-hidden className={`${size} text-[color:var(--status-ok)]`} />

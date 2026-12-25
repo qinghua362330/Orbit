@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
-import { KeysPage, type KeysView } from './index'
+import { KeysPage, ScopeTags, type KeysView } from './index'
 import { apiKeysQueryOptions } from './queries'
 
 const keysLoadingState = vi.hoisted(() => ({
@@ -361,6 +361,20 @@ describe('keys page with another view', () => {
     const view = seen as unknown as KeysView
     expect(view.isAdmin).toBe(true)
     expect(view.shown.map((item) => item.name)).toEqual(['Tenant Key'])
+    expect(view.actionsFor(view.shown[0]).onDelete).toBeTypeOf('function')
+    const terminal = { ...view.shown[0], id: 'key_terminal_slot2' }
+    const actions = view.actionsFor(terminal)
+    expect(actions.onDelete).toBeUndefined()
+    for (const action of [
+      actions.onCopy,
+      actions.onToggle,
+      actions.onRotate,
+      actions.onEdit,
+    ])
+      expect(action).toBeTypeOf('function')
+    expect(
+      renderToStaticMarkup(<ScopeTags item={terminal} isAdmin />)
+    ).toContain('终端槽位 · slot2')
     // 停用要先确认，不能直接发请求。
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)

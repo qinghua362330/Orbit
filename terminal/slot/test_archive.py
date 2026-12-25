@@ -1,0 +1,414 @@
+"""Local, network-free session lifecycle tests. No CLI or model is used."""
+
+import copy
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from archive import Archive
+from gateway import MAX_SESSIONS, Gateway, selectors
+from runtime import Failure
+from schema import Request, digest
+from test_gateway import TOOL, A, B, assistant, result, user
+
+REPLY = {"content": [{"type": "text", "text": "answer-should-not-be-indexed"}]}
+OWNER = digest(A)
+OTHER = digest(B)
+
+
+def request(text, *, history=(), **kwargs):
+    req = Request(
+        {
+            "model": "sonnet",
+            "max_tokens": 512,
+            "messages": [*history, user(text)],
+            **kwargs,
+        }
+    )
+    req.path = "/v1/messages"
+    req.previous_id = req.response_id = None
+    req.chat = False
+    return req
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.object(ThreadingHTTPServer, "__init__", return_value=None)
+        )
+        self.enterContext(patch.object(ThreadingHTTPServer, "server_close"))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history"
+        self.db = self.root / "demo" / "index.sqlite3"
+        self.g = None
+        self.restart()
+        self.addCleanup(lambda: self.g.server_close())
+
+    def restart(self):
+        if self.g:
+            self.g.server_close()
+        self.g = Gateway([A, B], "http://127.0.0.1:1", 0, 60, history_dir=self.root)
+
+    def finish(self, text, owner=OWNER, sid=None, name="", **opts):
+        req = request(text, **opts)
+        if name:
+            with patch("runtime.Slot.launch"):
+                sid = self.g.prepare_session(owner, {"name": name})["id"]
+        slot = self.g.claim(owner, req, sid, request_id="req_" + "d" * 32)
+        self.g.keep(slot, req, REPLY)
+        return slot
+
+    def blocked(self, req, sid=None, owner=OWNER, code=409):
+        with self.assertRaises(Failure) as error:
+            self.g.claim(owner, req, sid)
+        self.assertEqual(error.exception.code, code)
+        return str(error.exception)
+
+    def test_affinity_disambiguates_matching_histories_after_restart(self):
+        names = ("x-session-id", "x-conversation-id", "x-claude-code-session-id")
+        label_text = "external-label-must-not-be-stored"
+
+        def affinity(name, value, owner=OWNER):
+            headers = Message()
+            headers[name] = value
+            identity, tag = selectors(headers, owner)
+            self.assertIsNone(identity)
+            return tag
+
+        keys = [affinity(n, label_text) for n in names]
+        self.assertEqual(len(set(keys)), 1)
+        self.assertNotEqual(keys[0], affinity(names[0], label_text, OTHER))
+        matching = []
+        for label in (label_text, "conv-2"):
+            req = request("same input")
+            req.affinity = affinity(names[1], label)
+            slot = self.g.claim(OWNER, req)
+            self.g.keep(slot, req, REPLY)
+            matching.append(slot.id)
+        self.assertNotEqual(*matching)
+        self.restart()
+        for item in self.db.parent.glob("index.sqlite3*"):
+            self.assertNotIn(label_text.encode(), item.read_bytes())
+        history = [user("same input"), assistant(REPLY)]
+        req = request("return", history=history)
+        self.blocked(req)
+        req.affinity = affinity(names[0], "not-my-label")
+        self.blocked(req)
+        req.affinity = keys[0]
+        self.blocked(req, owner=OTHER)
+        restored = self.g.claim(OWNER, req)
+        self.assertEqual(restored.id, matching[0])
+        self.g.keep(restored, req, REPLY)
+        # A new stateless request must not inherit an old transcript.
+        fresh = request("no history")
+        fresh.affinity = keys[0]
+        clean = self.g.claim(OWNER, fresh)
+        self.assertNotIn(clean.id, matching)
+        self.g.keep(clean, fresh, REPLY)
+
+    def test_label_validation_and_internal_selector(self):
+        identity = self.finish("original").id
+        for name, value, valid in (
+            ("x-session-id", identity, True),
+            ("x-session-id", "x" * 129, False),
+            ("x-claude-code-session-id", "a/b", False),
+            ("x-conversation-id", "", False),
+            ("x-session-id", "a b", False),
+        ):
+            headers = Message()
+            headers[name] = value
+            if valid:
+                self.assertEqual(selectors(headers, OWNER), (identity, None))
+            else:
+                with self.assertRaises(ValueError):
+                    selectors(headers, OWNER)
+        for key in ("x-session-id", "x-conversation-id"):
+            headers = Message()
+            headers["x-session-id"] = "a"
+            headers[key] = "b"
+            with self.assertRaises(ValueError):
+                selectors(headers, OWNER)
+
+    def test_existing_v1_row_can_resume_after_affinity_column_added(self):
+        old = self.finish("migrated")
+        self.g.archive.conn.execute("ALTER TABLE conversations DROP COLUMN affinity")
+        self.restart()
+        restored = self.finish("kept", sid=old.id)
+        self.assertIsNone(restored.affinity)
+        self.assertEqual(restored.turns, 2)
+
+    def test_digest_only_index_private_mount_and_stable_workspace(self):
+        user_text = "prompt-should-not-be-indexed"
+        previous = self.finish(
+            user_text, system="system-should-not-be-indexed", tools=[TOOL]
+        )
+        self.assertEqual(stat.S_IMODE(previous.root.stat().st_mode), 0o700)
+        for item in self.db.parent.glob("index.sqlite3*"):
+            self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o600)
+            raw = item.read_bytes()
+            for sensitive in (
+                A,
+                OWNER,
+                user_text,
+                "system-should-not-be-indexed",
+                TOOL["description"],
+                REPLY["content"][0]["text"],
+            ):
+                self.assertNotIn(sensitive.encode(), raw)
+        self.restart()
+        self.assertTrue(previous.root.is_dir())
+        self.assertFalse(previous.scratch.exists())
+        (row,) = self.g.sessions(OWNER)
+        self.assertEqual(
+            (row["state"], row["last_request_id"]), ("archived", "req_" + "d" * 32)
+        )
+        self.assertFalse(row["can_resume_probe"])
+        self.blocked(request("next"), previous.id)
+        restored = self.finish(
+            "next", sid=previous.id, system="system-should-not-be-indexed", tools=[TOOL]
+        )
+        self.assertEqual(
+            (restored.root, restored.id, restored.turns),
+            (previous.root, previous.id, 2),
+        )
+        self.assertNotEqual(restored.scratch, previous.scratch)
+
+    def test_duplicate_histories_require_id_no_owner_or_model_fallback(self):
+        first = self.finish("same")
+        other = self.finish("same", OTHER)
+        follow = request("new", history=[user("same"), assistant(REPLY)])
+        self.restart()
+        self.blocked(follow, other.id)
+        self.blocked(request("new", model="opus"), first.id)
+        self.blocked(
+            request("new", history=[user("wrong"), assistant(REPLY)]), first.id
+        )
+        self.assertEqual(self.g.claim(OTHER, follow).id, other.id)
+        second = self.finish("same")
+        self.assertIn("Multiple", self.blocked(follow))
+        self.assertEqual(self.g.claim(OWNER, follow, second.id).id, second.id)
+        self.blocked(follow, second.id)
+        self.assertEqual(self.g.claim(OWNER, follow, first.id).id, first.id)
+
+    def test_concurrent_turn_has_one_writer_and_no_automatic_retry_after_crash(self):
+        sid = self.finish("start").id
+        self.restart()
+
+        def take(_):
+            try:
+                return self.g.claim(OWNER, request("next"), sid).id
+            except Failure as err:
+                return err.code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(take, range(24)))
+        self.assertEqual(outcomes.count(sid), 1)
+        self.assertEqual(outcomes.count(409), 23)
+        self.restart()
+        self.blocked(request("next"), sid)
+        (row,) = self.g.sessions(OWNER)
+        self.assertEqual(row["reason"], "turn_interrupted")
+        self.assertFalse(row["can_resume_probe"])
+        self.assertEqual(self.g.overview(OWNER)["history"]["interrupted"], 1)
+
+    def test_idle_expiry_is_not_deletion_and_a_release_cannot_be_resurrected(self):
+        first = self.finish("persist")
+        stale = copy.copy(first)
+        first.deadline = 0
+        self.g.service_actions()
+        self.assertNotIn(first.id, self.g.saved)
+        self.assertTrue(self.g.sessions(OWNER)[0]["can_resume_probe"])
+        row = self.finish("again", sid=first.id)
+        self.assertEqual(row.turns, 2)
+        with self.assertRaises(Failure):
+            self.g.archive.write(stale, "running")
+        with self.assertRaises(Failure):
+            self.g.release(OTHER, row.id)
+        self.g.release(OWNER, row.id)
+        with self.assertRaises(Failure):
+            self.g.archive.write(row, "running")
+        self.restart()
+        self.assertEqual(self.g.sessions(OWNER), [])
+        self.assertFalse(row.root.exists())
+        self.blocked(request("oops"), row.id)
+
+    def test_wrong_workspace_is_blocked_and_symlink_target_untouched(self):
+        slot = self.finish("start")
+        self.restart()
+        target = slot.root.with_name("renamed")
+        slot.root.rename(target)
+        slot.root.symlink_to(target, target_is_directory=True)
+        self.blocked(request("next"), slot.id)
+        self.assertEqual(self.g.sessions(OWNER)[0]["reason"], "history_unavailable")
+        self.g.release(OWNER, slot.id)
+        self.assertTrue(target.exists())
+
+    def test_non_private_directory_or_unknown_version_is_refused(self):
+        other = self.root / "bad"
+        other.mkdir(mode=0o700)
+        os.chmod(other, 0o755)
+        with self.assertRaises(ValueError):
+            Archive(other, "demo")
+        self.g.server_close()
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("PRAGMA user_version=17")
+        finally:
+            conn.close()
+        with self.assertRaises(ValueError):
+            Archive(self.root, "demo")
+
+    def test_single_writer_is_per_guest_mode(self):
+        self.finish("hello")
+        with self.assertRaises(BlockingIOError):
+            Archive(self.root, "demo")
+        for mode in ("live", "deepseek"):
+            store = Archive(self.root, mode)
+            try:
+                self.assertEqual(store.counts(OWNER)["total"], 0)
+            finally:
+                store.close()
+        self.assertEqual(self.g.archive.counts(OWNER)["total"], 1)
+
+    def test_abrupt_exit_keeps_receipts_and_never_reopens_an_unfinished_turn(self):
+        # Do not close SQLite or hand the gateway a shutdown callback. Both the
+        # archive and the ledger have to recover their own committed WAL records.
+        self.g.server_close()
+        fixture = """
+import os, sys, tempfile
+from pathlib import Path
+from test_archive import A, OWNER, REPLY, Gateway, request
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root.parent)
+g = Gateway([A], "http://127.0.0.1:1", 0, 60,
+            meter_path=root.parent / "usage.db", history_dir=root)
+req = request("already finished")
+receipt = "req_" + "e" * 32
+slot = g.claim(OWNER,req,request_id=receipt)
+slot.meter_usage = {"input_tokens":27, "output_tokens":9,
+                    "cache_read_input_tokens":25,"cache_creation_input_tokens":3}
+g.record(slot,receipt,"ok")
+g.keep(slot,req,REPLY)
+g.claim(OWNER,request("unfinished"),request_id="req_" + "f" * 32)
+os._exit(0)
+"""
+        subprocess.run(
+            [sys.executable, "-B", "-c", fixture, str(self.root)],
+            cwd=Path(__file__).parent,
+            check=True,
+            timeout=10,
+        )
+        self.g = Gateway(
+            [A],
+            "http://127.0.0.1:1",
+            0,
+            60,
+            meter_path=self.root.parent / "usage.db",
+            history_dir=self.root,
+        )
+        saved, interrupted = sorted(self.g.sessions(OWNER), key=lambda s: s["state"])
+        self.assertEqual(saved["state"], "archived")
+        self.assertEqual(interrupted["reason"], "turn_interrupted")
+        self.blocked(request("resume"), interrupted["id"])
+        self.assertEqual(self.finish("next", sid=saved["id"]).turns, 2)
+        totals = self.g.meter.report(OWNER, request_id=saved["last_request_id"])[
+            "totals"
+        ]
+        self.assertEqual((totals["requests"], totals["total_tokens"]), (1, 64))
+
+    def test_no_blank_history_records_are_created_by_repeated_prewarm(self):
+        for _ in range(3):
+            with patch("runtime.Slot.launch"):
+                standby = self.g.prepare_session(
+                    OWNER, {"auto_claim": True}, standby=True
+                )
+                self.g.prepare_session(OWNER, {"name": "待命"})
+            self.assertTrue(standby["standby"])
+            self.assertEqual(self.g.archive.counts(OWNER)["total"], 0)
+            self.restart()
+            self.assertFalse(list(self.g.archive.workspaces.glob("*/*")))
+            self.assertEqual(self.g.page(OWNER)["total"], 0)
+
+    def test_capacity_and_mixed_pagination_keep_earliest_cold_conversations(self):
+        size = MAX_SESSIONS + 19
+        self.finish("invisible", OTHER)
+        records = [
+            self.finish(str(i), name="测试 Straße " + str(i)) for i in range(size)
+        ]
+        self.assertLessEqual(len(self.g.saved), MAX_SESSIONS)
+        self.assertEqual(self.g.page(OWNER, limit=0)["total"], size)
+        self.assertEqual(self.g.page(OWNER, search="STRASSE", limit=0)["total"], size)
+        self.assertEqual(self.g.page(OWNER, search="测试", limit=0)["total"], size)
+        full = sorted(records, key=lambda s: (s.last_use, s.id), reverse=True)
+        for start in range(0, size + 9, 7):
+            page = self.g.page(OWNER, history=True, offset=start, limit=7)
+            self.assertEqual(
+                [r["id"] for r in page["data"]], [s.id for s in full[start : start + 7]]
+            )
+            self.assertEqual(page["has_more"], start + 7 < size)
+        self.restart()
+        self.assertEqual(len(self.g.overview(OWNER)["sessions"]), 50)
+        self.assertEqual(self.g.page(OWNER, offset=2**53)["data"], [])
+        self.assertEqual(self.finish("earliest", sid=records[0].id).turns, 2)
+        self.assertEqual(len(self.g.saved), 1)
+
+    def test_partially_delivered_tool_results_are_not_resumed(self):
+        req = request("two calls", tools=[TOOL])
+        slot = self.g.claim(OWNER, req)
+        slot.pending = {"toolu_1": object(), "toolu_2": object()}
+        calls = [
+            {
+                "type": "tool_use",
+                "name": TOOL["name"],
+                "id": i,
+                "input": {"id": "sensitive-order"},
+            }
+            for i in slot.pending
+        ]
+        self.g.keep(slot, req, {"content": calls})
+        self.assertEqual(slot.phase, "waiting_tool")
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        other = request("unused", tools=[TOOL], messages=[result("toolu_1", "one")])
+        self.blocked(other, slot.id)
+        answer = user(
+            [result(x, "external-result")["content"][0] for x in slot.pending]
+        )
+        reply = request("unused", tools=[TOOL], messages=[answer])
+        # This regression exercises a crash after one of two replies was sent.
+        self.assertIs(self.g.claim(OWNER, reply, slot.id), slot)
+        self.assertEqual(slot.phase, "delivering")
+        slot.pending.pop("toolu_1")
+        self.restart()
+        self.assertIn("Do not replay", self.blocked(reply, slot.id))
+        self.assertEqual(self.g.sessions(OWNER)[0]["reason"], "tool_interrupted")
+        for item in self.db.parent.glob("index.sqlite3*"):
+            data = item.read_bytes()
+            self.assertNotIn(b"sensitive-order", data)
+            self.assertNotIn(b"external-result", data)
+
+    def test_index_error_before_a_turn_does_not_mutate_ready_history(self):
+        first = self.finish("hello")
+        self.g.archive.conn.execute("PRAGMA query_only=ON")
+        self.blocked(request("fail"), first.id, code=503)
+        self.assertFalse(self.g.running)
+        self.g.archive.conn.execute("PRAGMA query_only=OFF")
+        self.assertEqual(self.g.overview(OWNER)["history"]["errors"], 1)
+        self.assertEqual(self.finish("again", sid=first.id).turns, 2)
+
+    def test_invalid_stored_selector_fails_closed(self):
+        previous = self.finish("secret")
+        self.restart()
+        self.g.archive.conn.execute("UPDATE conversations SET model='--invalid'")
+        self.blocked(request("never delivered"), previous.id, code=503)
+        with self.assertRaises(Failure):
+            self.g.sessions(OWNER)

@@ -47,6 +47,7 @@ pub mod shop_route;
 pub mod slot_usage;
 pub mod sse;
 pub mod state;
+pub mod terminal_origin;
 pub mod store;
 pub mod streams;
 pub mod swr;

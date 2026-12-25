@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { Check, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
@@ -13,7 +13,6 @@ import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
-import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -22,12 +21,10 @@ import {
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
+import { CreateVmBody } from '@/features/vm/create-vm-dialog'
 import {
-  CreateVmForm,
   SpecSheet,
-  draftSpecRows,
   machineLine,
-  useCreateVmDraft,
   type SpecRow,
 } from '@/features/vm/create-vm-form'
 import {
@@ -44,10 +41,10 @@ import {
 } from '@/features/vm/official-cc-card'
 import { officialCcBootstrapQueryOptions } from '@/features/vm/queries'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
+import { useWriteBusy } from '@/features/vm/vm-write-guard'
 import { ImportProxyStep } from './import-proxy-step'
 
 type Bootstrap = { scheduled?: boolean; reason?: string } | null
-type Source = 'new' | 'existing'
 
 const STEPS = [
   { n: 1, label: '槽位' },
@@ -344,25 +341,49 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
 }
 
 export function OnboardFlow() {
+  const busy = useWriteBusy()
+  const navigate = useNavigate()
+  const [existing, setExisting] = useState(false)
+  return (
+    <div className='space-y-5'>
+      <Segmented
+        label='槽位来源'
+        value={existing ? 'existing' : 'new'}
+        onChange={(value) => {
+          if (!busy('切换槽位来源')) setExisting(value === 'existing')
+        }}
+        options={[
+          { value: 'new', label: '新建终端槽位' },
+          { value: 'existing', label: '已有空槽' },
+        ]}
+      />
+      {existing ? (
+        <ExistingOnboardFlow onNew={() => setExisting(false)} />
+      ) : (
+        <div className='max-w-2xl'>
+          <CreateVmBody
+            onDone={(created) => {
+              if (created)
+                void navigate({ to: '/vm', search: { platform: created } })
+            }}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ExistingOnboardFlow({ onNew }: { onNew: () => void }) {
   const dash = useQuery(dashboardQueryOptions())
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
 
-  const [source, setSource] = useState<Source>('new')
   const [vmId, setVmId] = useState('')
   /** 换票成功后钉住的槽：留在本页看初装与开机。 */
   const [pinnedId, setPinnedId] = useState('')
   const [backTo, setBackTo] = useState<number | null>(null)
   const [pendingBootstrap, setPendingBootstrap] = useState('')
   const bootSeen = useRef('')
-
-  const draft = useCreateVmDraft({
-    pinnedAfter: 'idle',
-    onCreated: (id) => {
-      setVmId(id)
-      setBackTo(null)
-    },
-  })
 
   const vms: Vm[] = dash.data?.vms || []
   const empty = vms.filter((v) => !v.has_token)
@@ -522,11 +543,7 @@ export function OnboardFlow() {
       : { key: 'bootstrap', text: '初装进行中', cls: 'warn' }
 
   const captions: Record<number, ReactNode> = {
-    1: current
-      ? current.name || current.id
-      : source === 'new'
-        ? '新建一台'
-        : '从空槽里选',
+    1: current ? current.name || current.id : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
     3: pinned || current?.has_token ? current?.email || '已导入' : null,
     4: pinned
@@ -538,11 +555,7 @@ export function OnboardFlow() {
       : null,
   }
 
-  const sheetRows = current
-    ? slotSpecRows(current)
-    : source === 'new'
-      ? draftSpecRows(draft)
-      : null
+  const sheetRows = current ? slotSpecRows(current) : null
 
   return (
     <div className='grid items-start gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_17rem]'>
@@ -562,13 +575,7 @@ export function OnboardFlow() {
           step={step}
           done={!!current}
           title='槽位'
-          lead={
-            current
-              ? undefined
-              : source === 'new'
-                ? '新建一台空槽：定平台与运行形态（GPT 默认宿主机服务，无需容器 / KVM）。账号在后面两步再接。'
-                : '只列出还没有账号的槽。'
-          }
+          lead={current ? undefined : '只列出还没有账号的槽。'}
         >
           {current ? (
             <SlotReceipt
@@ -577,44 +584,7 @@ export function OnboardFlow() {
             />
           ) : (
             <div className='space-y-5'>
-              <Segmented
-                label='槽位来源'
-                value={source}
-                onChange={setSource}
-                options={[
-                  { value: 'new', label: '新建' },
-                  {
-                    value: 'existing',
-                    label: (
-                      <span className='inline-flex items-center gap-1.5'>
-                        已有空槽
-                        <span className='text-xs text-muted-foreground tabular-nums'>
-                          {empty.length}
-                        </span>
-                      </span>
-                    ),
-                  },
-                ]}
-              />
-              {source === 'new' ? (
-                <>
-                  <JumpBar
-                    items={[
-                      { id: 'jump-slot-platform', label: '平台' },
-                      ...(draft.platform === 'anthropic' ||
-                      draft.runtimeType !== 'host'
-                        ? [
-                            { id: 'jump-slot-os', label: '系统' },
-                            { id: 'jump-slot-size', label: '规格' },
-                          ]
-                        : []),
-                      { id: 'jump-slot-env', label: '环境' },
-                      { id: 'jump-slot-name', label: '名称和创建' },
-                    ]}
-                  />
-                  <CreateVmForm draft={draft} variant='flow' />
-                </>
-              ) : empty.length ? (
+              {empty.length ? (
                 <ChoiceTiles
                   label='待导入的空槽'
                   layout='list'
@@ -658,13 +628,13 @@ export function OnboardFlow() {
                 <div className='rounded-lg border border-dashed px-4 py-6 text-center'>
                   <p className='text-sm'>没有空槽</p>
                   <p className='mt-1 text-xs text-muted-foreground'>
-                    每台槽都已有账号。新建一台，或在虚拟机页卸下某台的凭证。
+                    当前没有可导入的旧槽位。可直接新建 Claude Code 终端。
                   </p>
                   <Button
                     size='sm'
                     variant='outline'
                     className='mt-3'
-                    onClick={() => setSource('new')}
+                    onClick={onNew}
                   >
                     新建一台
                   </Button>

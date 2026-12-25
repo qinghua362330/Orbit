@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>一台虚拟机如何处理多段对话 · Orbit 本机版</title>
+<style>
+:root{--bg:#101214;--surface:#181b1e;--line:#32363a;--mint:#60e2a6;--muted:#abb3bc;--text:#f2f5f6;--code:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1060px;width:90%;margin:0 auto;padding:40px 0 56px}.brand,header,.controls,.stage,nav,.state,.heading{display:flex;align-items:center}.brand{font-weight:700;gap:9px;font-size:17px}.mark{font:700 16px var(--code);color:var(--mint);background:#112620;border:1px solid #275d48;padding:5px 6px;border-radius:8px}
+header,.heading,.controls,.state{justify-content:space-between;gap:16px}header{border-bottom:1px solid var(--line);padding-bottom:18px}small,.fine{font-size:13px;color:var(--muted)}.tag{font:12px var(--code);color:var(--mint);letter-spacing:.09em}
+h1,h2,h3,p{margin:0}h1{text-wrap:balance;font-size:clamp(27px,4.5vw,43px);line-height:1.35;letter-spacing:-.035em;margin:34px 0 9px}h2{font-size:21px;line-height:1.4}h3{font-size:16px;margin-bottom:6px}
+.lead{font-size:16px;color:#cbd1d5;max-width:870px}.flow{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr;align-items:center;gap:12px;margin:26px 0 36px}
+.node{border:1px solid var(--line);border-radius:11px;padding:14px 16px;background:var(--surface)}.node strong,.node small{display:block}.node em{font:12px var(--code);font-style:normal;color:var(--muted)}.node.accent{border-color:#3b8569;background:#13261f}.arrow{color:var(--mint);font-size:19px}.node small{margin-top:3px}
+button{font:inherit;font-size:14px;cursor:pointer;color:var(--text);background:transparent;border:1px solid #3b4146;padding:8px 15px;border-radius:9px;min-height:42px}button:hover{background:#282f31}button:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:3px}button:disabled{opacity:.4;cursor:default}button.primary,button[aria-pressed=true]{background:var(--mint);border-color:var(--mint);color:#0d271c;font-weight:600}
+.lab{border:1px solid var(--line);border-radius:16px;background:var(--surface);padding:clamp(15px,3vw,26px)}.heading{margin-bottom:18px}.heading small{text-align:right}
+button.primary:hover{background:#91f2c5;color:#10251b}nav{gap:8px;display:grid;grid-template-columns:repeat(6,1fr)}nav button{display:flex;gap:10px;align-items:center;justify-content:center;font-size:15px;padding:10px 4px}nav span{font:12px var(--code);opacity:.75}
+.stage{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:18px 0}.chat{border:1px solid var(--line);border-radius:10px;padding:15px;background:var(--bg);min-height:123px}.chat.current{border-color:#4cc98f;background:#101f1b}.chat:not(.live):not(.cold){opacity:.57}.id{font:600 19px var(--code)}
+.status{font-size:13px;color:var(--muted)}.live .status{color:var(--mint)}.cold .status{color:#e7be88}.pid{font:13px/1.5 var(--code);color:#ced5da;margin-top:10px}.detail{color:var(--muted);font-size:13px;margin-top:4px}.result{min-height:88px;padding:4px 0;color:#ccd4db}.result strong{font-size:18px;display:block;margin:0 0 5px;color:var(--text)}
+.controls{margin-top:12px;padding-top:16px;border-top:1px solid var(--line)}.controls .buttons{display:flex;gap:8px}.track{font:13px var(--code);color:var(--muted)}.fine{margin:13px 0 0}.text{display:grid;grid-template-columns:1fr 1fr;gap:18px 32px;margin:32px 0 25px}.text p,details p{font-size:14px;color:#c6cdd3}article{border-top:1px solid var(--line);padding-top:16px}code{font:13px var(--code);color:#a8ebcb;overflow-wrap:anywhere}details{border-top:1px solid var(--line);padding:14px 0}summary{cursor:pointer;font-weight:600}details p{margin-top:10px}
+a{color:var(--mint);text-decoration-thickness:1px;text-underline-offset:3px}footer{border-top:1px solid var(--line);padding:17px 0 0;color:var(--muted);font-size:13px}
+@media(max-width:760px){main{padding-top:20px}.flow{grid-template-columns:1fr 1fr;gap:9px}.arrow{display:none}.node{padding:11px}.node strong{font-size:14px}.node small{font-size:12px}.text{grid-template-columns:1fr}.heading{align-items:start;flex-direction:column;gap:5px}.heading small{text-align:left}.stage{grid-template-columns:1fr;gap:7px}.chat{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:3px;padding:9px 11px;min-height:0}.state{justify-content:flex-start;gap:9px}.pid{margin:0;text-align:right}.detail{grid-column:1/-1;margin:0}.result{min-height:130px}.controls{gap:6px}nav{grid-template-columns:repeat(3,1fr);gap:6px}nav button{padding:6px 3px}button{padding:8px 11px}.tag{font-size:10px}.brand{font-size:16px}.id{font-size:16px}}
+@media print{body,.node,.lab,.chat{background:white!important;color:#111}*{color:black!important;opacity:1!important}main{width:100%;padding:0}button[aria-pressed=true]{outline:2px solid #111}details>p{display:block!important}.lab{break-inside:avoid}}
+</style>
+<main>
+<header><div class="brand"><span class="mark">&gt;_</span>Orbit</div><span class="tag">CLAUDE CODE / RUST PTY</span></header>
+<h1>新开一段对话，会再开一个终端吗？</h1>
+<p class="lead">以 Apple Silicon Mac 本机版为例，新对话会分配独立的后台终端。虚拟机还是原来那一台，桌面不会弹窗。继续聊时，优先复用这段对话自己的 Claude Code 进程。</p>
+<div class="flow" aria-label="一条请求的四个步骤">
+<div class="node"><em>01</em><strong>客户端发消息</strong><small>带槽位 Key</small></div>
+<span class="arrow" aria-hidden="true">→</span><div class="node"><em>02</em><strong>Orbit 网关</strong><small>鉴权、选槽、排队</small></div>
+<span class="arrow" aria-hidden="true">→</span><div class="node accent"><em>03</em><strong>虚拟机里的终端</strong><small>按会话找进程</small></div>
+<span class="arrow" aria-hidden="true">→</span><div class="node"><em>04</em><strong>官方 Claude Code</strong><small>调用上游，逐段返回</small></div>
+</div>
+<section class="lab" aria-label="会话切换示意">
+<div class="heading"><h2>一个槽，三段对话</h2><small>点选任意一步，查看进程变化</small></div>
+<nav id="steps" aria-label="切换到指定请求">
+<button data-i="0"><span>01</span>新建 A</button>
+<button data-i="1"><span>02</span>新建 B</button>
+<button data-i="2"><span>03</span>继续 A</button>
+<button data-i="3"><span>04</span>继续 B</button>
+<button data-i="4"><span>05</span>新建 C</button>
+<button data-i="5"><span>06</span>恢复 A</button>
+</nav>
+<div class="stage" id="cards"></div>
+<div class="result" aria-live="polite"><strong id="title"></strong><p id="desc"></p></div>
+<div class="controls"><span class="track" id="counter"></span><div class="buttons"><button id="prev">上一步</button><button id="next" class="primary">下一步 →</button></div></div>
+<noscript>第 1、2 步分别给 A 和 B 分配独立进程。第 3、4 步各自续聊。第 5 步使用 C，回收 A 的空闲进程。第 6 步启动另一个进程恢复 A。</noscript>
+</section>
+<p class="fine">根据本机离线实测的六次调用绘制。P1 至 P4 是进程代号。此图只演示会话切换，不连接面板、不读取密钥、不发送请求。</p>
+<div class="text">
+<article><h3>客户端怎样区分新聊和续聊？</h3><p>只发一条新的用户消息，且不带会话标识，就会新建对话。续聊可带上次返回的 <code>X-Session-ID</code> 和新消息。Responses 可使用 <code>previous_response_id</code>。完整历史也能匹配，明确指定会话最稳妥。</p></article>
+<article><h3>在网页终端能看到 API 打字吗？</h3><p>看不到。原生槽的网页终端直接启动 <code>claude</code>。API 单独运行同一份官方程序，读取 <a href="https://code.claude.com/docs/en/headless">stream-json 事件</a>。在「接口」可核对原版启动校验结果。三种接口的普通文本对话，都能在「用量 → 最近会话」点「继续对话」，按发送才会调用模型。</p></article>
+<article><h3>工具调用如何传出来？</h3><p>客户端声明工具，虚拟机通过 MCP 交给 Claude Code。模型选用工具时，接口返回工具名、参数和调用 ID。客户端执行后把结果连同 ID 发回来，原会话继续。等待工具结果的窗口默认 120 秒。此时需要原进程。超时或中断后，先核对工具究竟有没有执行，系统不会重发。</p></article>
+<article><h3>为什么会更快？</h3><p>每槽提前准备两个默认配置的空白终端，只做初始化。领取后后台补位。最近两段已完成的对话优先保留进程，其余已保存的对话需要时再恢复。模型、工具或参数与预热配置不匹配时，仍要启动新进程。</p></article>
+</div>
+<details open><summary>会话、缓存和用量怎么算？</summary>
+<p>会话 ID 决定接着哪段聊。进程能复用就省去启动时间。模型的提示缓存由上游决定，网关按每次回执分别记录未缓存输入、输出、缓存读取和缓存写入。复用进程不保证缓存命中。</p>
+<p>已完成的对话保存在原槽内。进程通常保温约 120 秒，最近会话可更久。原虚拟机重启后，带上同一个 ID，系统通过官方 <code>--resume</code> 接回历史。此功能只适用于新版已保存的接口对话。官方历史缺失、工具已中断或历史有歧义时返回 409。</p></details>
+<details><summary>同时来了几条消息，怎么分配？</summary><p>默认每槽同时推理 1 次，可在「密钥」页调整，最多 4 次。带同一会话 ID 的请求按顺序写入，其他会话可使用空闲名额。队列最多容纳 32 个等待请求，最长等待 8 秒。队满或超时返回 429，在「用量」中可以查看排队状态。</p></details>
+<details><summary>原版 vm2api、Claude-Cage 和本机版有何区别？</summary>
+<p><a href="https://github.com/dofastted/vm2api/blob/ec1514589a2db2d43128387c9d80837b908b2d30/docs/INFERENCE.md#L9-L13">vm2api 推理说明</a>记录了两条路径。wrap 使用改过的 Claude Code。按项目描述，CRAG 可以启动或复用独立的官方进程。以上为上游文档说明。</p>
+<p><a href="https://github.com/Lee-xeo/Claude-Cage/blob/e0e95a1392456a3f531d6dfeaf77f24d950d78e4/README.md#L23-L41">Claude-Cage</a>把官方客户端放在独立 Debian 环境中，借助 MCP 提供受控工具。本机版沿用 vm2api 的面板、Rust 网关和密钥管理，为每个新槽单独创建 Debian VM。原有旧槽保持原状。</p>
+<p>本机和虚拟机都由 Rust 管理伪终端。Python 仍负责虚拟机生命周期、会话和协议适配。<a href="https://github.com/anthropics/claude-code/blob/main/LICENSE.md">Claude Code 自身保留所有权利</a>。本机版启动经校验的官方程序，不改动它。</p></details>
+<footer>Orbit 本机版 · 一把 Key 绑定一个槽，默认同时处理一个推理请求。多段会话不增加上游额度。虚拟机各有独立磁盘和用户环境，公网出口仍可能相同。</footer>
+</main>
+<script>
+const rows=[
+ ["领取第一个空白终端","A 的第一条消息交给已经启动的 P1。这个进程从此只服务于 A。","A",[[1,1],[0,0],[0,0]]],
+ ["同一台虚拟机，第二个进程","B 使用另一个空白终端 P2。P2 没有收到 A 的历史。系统会在后台准备下一次新对话。","B",[[1,1],[2,1],[0,0]]],
+ ["带上 A 的会话 ID","第二条消息回到 P1。进程没变，A 可以继续刚才的话题。","A",[[1,2],[2,1],[0,0]]],
+ ["切回 B","B 的第二条消息仍然交给 P2。现在 B 是最近使用的会话。","B",[[1,2],[2,2],[0,0]]],
+ ["为 C 分配 P3，释放 P1","在这次测试中，C 拿到了刚补好的空白进程。已完成的对话优先保留最近两个进程，所以先释放 A 的 P1，保留 A 的可恢复记录。","C",[[-1,2],[2,2],[3,1]]],
+ ["用新进程接着聊 A","P4 在原工作目录执行 claude --resume，接回 A 的两轮历史，再接收第三条消息。进程号变了，会话 ID 没变。B 的进程也随之释放。","A",[[4,3],[-1,2],[3,1]]]
+];
+let index=0;
+const el=id=>document.getElementById(id);
+const steps=[...document.querySelectorAll("#steps button")];
+function show(i){
+ index=i; const [title,desc,current,data]=rows[i];
+ el("title").textContent=title;el("desc").textContent=desc;
+ el("cards").innerHTML=data.map(([proc,turns],n)=>{
+  const name="ABC"[n],label=proc>0?(name===current?"本次使用":"保留进程"):proc<0?"可恢复":"未创建";
+  return '<div class="chat '+(name===current?'current ':'')+(proc>0?'live':proc<0?'cold':'')+'"><div class="state"><span class="id">'+name+'</span><span class="status">'+label+'</span></div><div class="pid">'+(proc>0?'Claude Code · P'+proc:'—')+'</div><div class="detail">'+(turns?'已对话 '+turns+' 轮':"暂无消息")+'</div></div>'
+ }).join("");
+ steps.forEach((b,j)=>b.setAttribute("aria-pressed",String(j===i)));
+ el("counter").textContent="0"+(i+1)+" / 06";el("prev").disabled=!i;
+ el("next").textContent=i===5?"从头看 ↺":"下一步 →";
+}
+steps.forEach((b,i)=>b.onclick=()=>show(i));
+el("prev").onclick=()=>show(Math.max(0,index-1));
+el("next").onclick=()=>show((index+1)%6);
+show(0);
+</script>
+</html>

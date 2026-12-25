@@ -317,10 +317,12 @@ export function resolveCreateVmRuntime(input: {
  * pinnedAfter：传入即固定「之后」档位（导入流程用 idle，出口在下一步手选）。
  */
 export function useCreateVmDraft({
+  codexOnly = false,
   pinnedAfter,
   onCreated,
   nodeId,
 }: {
+  codexOnly?: boolean
   pinnedAfter?: CreateVmAfter
   onCreated?: (id: string) => void
   /** 预选的目标机器；空 = 本机。 */
@@ -328,9 +330,8 @@ export function useCreateVmDraft({
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const [platformOverride, setPlatformOverride] = useState<Platform | null>(
-    null
-  )
+  const [choice, setPlatformOverride] = useState<Platform | null>(null)
+  const platformOverride = codexOnly ? 'openai' : choice
   const [dataplaneOverride, setDataplaneOverride] =
     useState<CreateVmDataplane | null>(null)
   const [kernelOverride, setKernelOverride] = useState<string | null>(null)
@@ -868,10 +869,12 @@ function kvmDetail(avail: KvmAvailability, remote: boolean): ReactNode {
  * variant=dialog：槽位页快捷创建，多一节「创建后」，带取消。
  */
 export function CreateVmForm({
+  hidePlatform = false,
   draft: d,
   variant,
   onCancel,
 }: {
+  hidePlatform?: boolean
   draft: CreateVmDraft
   variant: 'flow' | 'dialog'
   onCancel?: () => void
@@ -898,30 +901,32 @@ export function CreateVmForm({
         if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
-      <Section
-        id='jump-slot-platform'
-        title='平台'
-        hint='决定槽里跑哪种账号，创建后不能改。'
-      >
-        <ChoiceTiles
-          label='槽位平台'
-          value={d.platform}
-          onChange={d.setPlatform}
-          choices={[
-            {
-              value: 'anthropic',
-              title: <PlatformChip kind='claude' />,
-              detail: 'OAuth、Setup Token 或 Console Key，可跑官方初装。',
-            },
-            {
-              value: 'openai',
-              title: <PlatformChip kind='codex' />,
-              detail:
-                '支持宿主机服务直跑（默认，不使用容器 / KVM），也可按需选择 Docker 或 KVM。',
-            },
-          ]}
-        />
-      </Section>
+      {!hidePlatform && (
+        <Section
+          id='jump-slot-platform'
+          title='平台'
+          hint='决定槽里跑哪种账号，创建后不能改。'
+        >
+          <ChoiceTiles
+            label='槽位平台'
+            value={d.platform}
+            onChange={d.setPlatform}
+            choices={[
+              {
+                value: 'anthropic',
+                title: <PlatformChip kind='claude' />,
+                detail: 'OAuth、Setup Token 或 Console Key，可跑官方初装。',
+              },
+              {
+                value: 'openai',
+                title: <PlatformChip kind='codex' />,
+                detail:
+                  '支持宿主机服务直跑（默认，不使用容器 / KVM），也可按需选择 Docker 或 KVM。',
+              },
+            ]}
+          />
+        </Section>
+      )}
 
       {d.platform === 'openai' ? (
         <Section

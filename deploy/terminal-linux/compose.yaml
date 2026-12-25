@@ -1,0 +1,64 @@
+name: vm2api-orbit
+services:
+  database:
+    image: postgres:18-alpine
+    pull_policy: never
+    restart: unless-stopped
+    container_name: vm2api-orbit-pg
+    env_file: ./config/pg.env
+    volumes:
+      - ./state/pg:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:25777:5432"
+    networks: [postgres_net]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orbit", "-d", "orbit"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+  gateway:
+    image: ghcr.io/dofastted/vm2api:v2.0.238
+    pull_policy: never
+    container_name: vm2api-orbit
+    init: true
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      database:
+        condition: service_healthy
+    working_dir: /opt/vm2api
+    entrypoint: ["/opt/vm2api/bin/kin-gateway"]
+    command: []
+    env_file:
+      - path: ./config/gateway.env
+        format: raw
+    volumes:
+      - ./config/worker:/run/cc-private:ro
+      - ./release/bin/kin-gateway:/opt/vm2api/bin/kin-gateway:ro
+      - ./release/VERSION:/opt/vm2api/VERSION:ro
+      - ./release/migrations:/opt/vm2api/migrations:ro
+      - ./release/web/dist:/opt/vm2api/web/dist:ro
+      - ./state/data:/opt/vm2api/data
+      - ./state/store:/opt/vm2api/store
+      - ./state/vms:/opt/vm2api/vms
+    ulimits:
+      core: 0
+      nofile: 65536
+    security_opt: ["no-new-privileges:true"]
+    cpus: 2.0
+    mem_limit: 1600m
+    pids_limit: 256
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+networks:
+  postgres_net:
+    name: vm2api-orbit-db
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"

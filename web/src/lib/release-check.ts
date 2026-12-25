@@ -1,5 +1,5 @@
 export const RELEASE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000
-export const LS_DISMISSED_RELEASE = 'vm2api:dismissed-release'
+export const LS_DISMISSED_RELEASE = 'orbit:dismissed-release'
 
 export interface LatestRelease {
   version: string

@@ -1,0 +1,384 @@
+import { lazy, Suspense, useRef, useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import { Copy } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
+import { linuxTerminals, publicApiBase } from '@/lib/deployment'
+import { Button } from '@/components/ui/button'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from '@/components/ui/sheet'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton, CopyChip } from '@/components/copy-chip'
+import { WsTerminal } from '@/components/ws-terminal-lazy'
+import { Field } from './detail-section-primitives'
+import {
+  updateSelection,
+  type ProbeSelections,
+  type ProbeTarget,
+} from './terminal-history'
+import { TerminalIntegrity } from './terminal-integrity'
+import {
+  isProbeProtocol,
+  probeBody,
+  probeProtocols,
+  protocolByPath,
+  type ProbeProtocol,
+} from './terminal-probe-protocol'
+import { TerminalSlotUsage } from './terminal-slot-usage'
+import {
+  terminalModes,
+  terminalPath,
+  terminalStates,
+  terminalStatus,
+  type TerminalSlot,
+} from './terminal-slots'
+
+export type TerminalSection = 'terminal' | 'api' | 'usage'
+
+const TerminalProbeCard = lazy(() =>
+  import('./terminal-probe-card').then((m) => ({
+    default: m.TerminalProbeCard,
+  }))
+)
+
+export function TerminalSlotDetails({
+  vm,
+  section,
+  close,
+}: {
+  vm: TerminalSlot
+  section: TerminalSection
+  close: () => void
+}) {
+  const [visited, setVisited] = useState(section === 'terminal')
+  const [openedApi, setOpenedApi] = useState(section === 'api')
+  const [openedUsage, setOpenedUsage] = useState(section === 'usage')
+  const [tab, setTab] = useState<TerminalSection>(section)
+  const [sending, setSending] = useState(false)
+  const [route, setRoute] = useState<ProbeProtocol>('messages')
+  // 只在选择历史时读取草稿标记。消息正文始终留在各自的输入组件。
+  const drafts = useRef<Partial<Record<ProbeProtocol, boolean>>>({})
+  const [pending, setPending] = useState<ProbeTarget>()
+  const pendingLabel = protocolByPath(pending?.path)?.[1]
+  const [selections, setSelections] = useState<ProbeSelections>({})
+  const root = terminalPath(vm.id)
+  function resume(target: ProbeTarget, discard = false) {
+    const protocol = protocolByPath(target.path)?.[0]
+    if (!protocol || sending || vm.state !== 'ready') return
+    if (drafts.current[protocol] && !discard) {
+      setPending(target)
+      return
+    }
+    setPending(undefined)
+    drafts.current[protocol] = false
+    setRoute(protocol)
+    setSelections((current) => updateSelection(current, protocol, target))
+    setOpenedApi(true)
+    setTab('api')
+  }
+  return (
+    <Sheet open onOpenChange={(open) => !open && close()}>
+      <SheetContent
+        className='vm-ed ve-drawer sm:max-w-none'
+        style={{ width: 'min(920px, 100vw)' }}
+        onEscapeKeyDown={(e) => {
+          if ((e.target as Element)?.closest?.('.xterm')) e.preventDefault()
+        }}
+      >
+        <header>
+          <SheetTitle className='ve-ell text-lg'>{vm.name}</SheetTitle>
+          <SheetDescription className='mt-1 text-xs'>
+            {terminalStatus(vm)} · {terminalModes[vm.mode]} ·{' '}
+            {vm.platform === 'kvm' && vm.state === 'booting'
+              ? '虚拟机启动可能需要几分钟。'
+              : vm.mode === 'native' && tab === 'terminal'
+                ? linuxTerminals
+                  ? '首次使用请在终端登录，必要时输入 /login。登录后若接口未生效，请关闭终端再重启此槽。'
+                  : '工具权限由官方客户端管理'
+                : vm.model}
+          </SheetDescription>
+        </header>
+        <Tabs
+          value={tab}
+          className='min-h-0 flex-1 gap-4 p-4 sm:p-6'
+          onValueChange={(value) => {
+            setTab(value as TerminalSection)
+            if (value === 'terminal') setVisited(true)
+            if (value === 'api') setOpenedApi(true)
+            if (value === 'usage') setOpenedUsage(true)
+          }}
+        >
+          <TabsList aria-label='终端槽位详情'>
+            <TabsTrigger value='terminal'>终端</TabsTrigger>
+            <TabsTrigger value='usage'>用量</TabsTrigger>
+            <TabsTrigger value='api'>接口</TabsTrigger>
+          </TabsList>
+          {/* 查看用量和接口时保留已经打开的 PTY；单独查用量不启动 CLI。 */}
+          <TabsContent
+            value='terminal'
+            forceMount={visited || undefined}
+            className='min-h-0 data-[state=inactive]:hidden'
+          >
+            {vm.state === 'ready' ? (
+              <WsTerminal
+                ticketPath={root + '/ticket'}
+                socketPath={root + '/ws'}
+              />
+            ) : (
+              <p className='text-sm text-muted-foreground'>
+                {vm.detail || terminalStates[vm.state]}，启动完成后可使用终端。
+              </p>
+            )}
+          </TabsContent>
+          <TabsContent
+            value='usage'
+            forceMount={openedUsage || undefined}
+            className='min-h-0 overflow-y-auto data-[state=inactive]:hidden'
+          >
+            <TerminalSlotUsage
+              vm={vm}
+              onResume={resume}
+              busy={sending}
+              active={tab === 'usage'}
+            />
+          </TabsContent>
+          <TabsContent
+            value='api'
+            forceMount={openedApi || undefined}
+            className='min-h-0 overflow-y-auto data-[state=inactive]:hidden'
+          >
+            <TerminalApi
+              vm={vm}
+              route={route}
+              onRoute={setRoute}
+              sending={sending}
+              onDraft={(protocol, dirty) => {
+                drafts.current[protocol] = dirty
+              }}
+              selections={selections}
+              onSending={setSending}
+              onReset={(protocol) =>
+                setSelections((current) => updateSelection(current, protocol))
+              }
+            />
+          </TabsContent>
+        </Tabs>
+        <ConfirmDialog
+          open={!!pending}
+          onOpenChange={(open) => {
+            if (!open) setPending(undefined)
+          }}
+          title={'切换 ' + pendingLabel + ' 会话？'}
+          desc='切换会清空该协议未发送的草稿和附件。其他协议的草稿会保留。'
+          confirmText='清空并切换'
+          disabled={sending || vm.state !== 'ready'}
+          handleConfirm={() => {
+            if (pending) resume(pending, true)
+          }}
+        />
+      </SheetContent>
+    </Sheet>
+  )
+}
+
+export function TerminalApi({
+  vm,
+  route,
+  onRoute,
+  sending,
+  onDraft,
+  selections,
+  onSending,
+  onReset,
+}: {
+  vm: TerminalSlot
+  route: ProbeProtocol
+  onRoute: (route: ProbeProtocol) => void
+  sending: boolean
+  onDraft: (protocol: ProbeProtocol, dirty: boolean) => void
+  selections: ProbeSelections
+  onSending: (busy: boolean) => void
+  onReset: (protocol: ProbeProtocol) => void
+}) {
+  const [copying, setCopying] = useState(false)
+  const base = publicApiBase()
+  const endpoint = base + '/v1/' + route
+  const anthropic = route === 'messages'
+  const port = location.port || (location.protocol === 'https:' ? '443' : '80')
+  const localClient = linuxTerminals
+    ? [
+        'env -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN',
+        '  -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY',
+        '  ANTHROPIC_BASE_URL="' + base + '"',
+        '  ANTHROPIC_AUTH_TOKEN="${SLOT_API_KEY:?请先设置 SLOT_API_KEY}"',
+        '  CLAUDE_CODE_MAX_RETRIES=0 ENABLE_TOOL_SEARCH=false claude --model sonnet',
+      ].join(' ' + String.fromCharCode(92) + '\n')
+    : [
+        'python3 -B terminal/local_client.py --port ' + port,
+        vm.mode === 'demo' ? '--check' : '--project .',
+      ].join(' ')
+  const body = probeBody(route, vm.model, '你好')
+  const curl = [
+    'curl -N ' + endpoint,
+    '  -H "' +
+      (anthropic ? 'x-api-key: ' : 'Authorization: Bearer ') +
+      '$SLOT_API_KEY"',
+    ...(anthropic ? ["  -H 'anthropic-version: 2023-06-01'"] : []),
+    "  -H 'Content-Type: application/json'",
+    "  -d '" + JSON.stringify(body).replace(/'/g, "'\\''") + "'",
+  ].join(' ' + String.fromCharCode(92) + '\n')
+
+  async function copyKey() {
+    setCopying(true)
+    try {
+      // 始终按点击取值，不写入 DOM、React 状态、查询缓存或示例命令。
+      const value = api<{ key: string }>(terminalPath(vm.id) + '/key', {
+        cache: 'no-store',
+        mode: 'same-origin',
+        redirect: 'error',
+      }).then(({ key }) => {
+        if (!key) throw new Error('未分配密钥')
+        return key
+      })
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/plain': value.then(
+              (key) => new Blob([key], { type: 'text/plain' })
+            ),
+          }),
+        ])
+      } else if (!(await copyText(await value))) {
+        throw new Error('无法写入剪贴板')
+      }
+      toast.success('已复制 API Key')
+    } catch {
+      toast.error('复制失败，请检查密钥状态和剪贴板权限。')
+    } finally {
+      setCopying(false)
+    }
+  }
+  const probe =
+    vm.state === 'ready' ? (
+      <Suspense
+        fallback={
+          <p role='status' className='text-sm'>
+            正在打开测试对话…
+          </p>
+        }
+      >
+        <TerminalProbeCard
+          vm={vm}
+          protocol={route}
+          selections={selections}
+          onDraft={onDraft}
+          onSending={onSending}
+          onReset={onReset}
+        />
+      </Suspense>
+    ) : null
+  return (
+    <div className='space-y-4'>
+      <Tabs
+        value={route}
+        onValueChange={(value) => {
+          if (!sending && isProbeProtocol(value)) onRoute(value)
+        }}
+      >
+        <TabsList aria-label='接口协议'>
+          {probeProtocols.map(([path, label]) => (
+            <TabsTrigger
+              key={path}
+              value={path}
+              disabled={sending}
+              className='flex-none max-[360px]:px-1.5 max-[360px]:text-xs'
+            >
+              {label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
+      {probe}
+      <TerminalIntegrity vm={vm} />
+      {vm.mode !== 'deepseek' && (!linuxTerminals || vm.mode === 'native') && (
+        <details className='rounded-lg border px-3 py-2 text-xs'>
+          <summary className='cursor-pointer leading-6 font-medium'>
+            {linuxTerminals
+              ? '接入本地项目的 MCP 和 Skill'
+              : vm.mode === 'demo'
+                ? '在 Mac 上自测 MCP 和 Skill'
+                : '接入 Mac 上的 MCP 和 Skill'}
+          </summary>
+          <div className='mt-2 space-y-2 leading-5 text-muted-foreground'>
+            <p>
+              {linuxTerminals
+                ? '在本地安装 Claude Code，把本槽 Key 设为 SLOT_API_KEY，再到受信任的项目目录运行下方命令。'
+                : '在 Mac 的 Orbit 项目目录运行下面的命令，按提示粘贴本槽 Key。需要已安装本机 Claude Code。'}
+            </p>
+            <div className='flex items-center gap-2 rounded-md bg-muted px-3 py-2'>
+              <code className='min-w-0 flex-1 break-all text-foreground'>
+                {localClient}
+              </code>
+              <CopyButton text={localClient} label='复制本机接入命令' />
+            </div>
+            <p>
+              {linuxTerminals
+                ? '工具和权限确认在本地执行。对话及工具结果会发送到此槽和上游模型。'
+                : vm.mode === 'demo'
+                  ? '用临时 Skill 调用一次只读测试工具，核对随机值。不会加载你的个人 MCP 配置。'
+                  : '把最后的点换成你信任的项目路径。工具由本机客户端按权限执行，相关指令和工具结果会发到槽内并可能发送给模型服务。'}
+            </p>
+          </div>
+        </details>
+      )}
+      <div>
+        <Field label='Base URL'>
+          <CopyChip text={base + (anthropic ? '' : '/v1')} />
+        </Field>
+        <Field label='完整接口'>
+          <CopyChip text={endpoint} />
+        </Field>
+        <Field label='模型'>
+          <CopyChip text={vm.model} />
+        </Field>
+        <Field label='API Key'>
+          <Button
+            size='sm'
+            variant='outline'
+            disabled={copying}
+            onClick={() => void copyKey()}
+          >
+            <Copy />
+            复制 API Key
+          </Button>
+          <p className='mt-2 text-xs text-muted-foreground'>
+            本槽的 Key 由 Orbit 管理，可在
+            <Link className='underline' to='/keys'>
+              密钥列表
+            </Link>
+            停用。
+          </p>
+        </Field>
+      </div>
+      <div className='flex items-center justify-between pointer-coarse:pe-1.5'>
+        <h3 className='text-sm font-semibold'>请求示例 · 新对话</h3>
+        <CopyButton text={curl} label='复制请求示例' />
+      </div>
+      <pre className='overflow-x-auto rounded-lg bg-muted p-4 text-xs leading-6'>
+        {curl}
+      </pre>
+      <p className='text-xs text-muted-foreground'>
+        运行前，将复制的 Key 放入 SLOT_API_KEY 环境变量。
+        {vm.mode === 'demo'
+          ? '当前连接本地模拟模型。'
+          : '发送请求可能产生模型费用。'}
+      </p>
+    </div>
+  )
+}

@@ -363,6 +363,13 @@ async fn handle_unified_http_inner(
         crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
+    // Bound retained uploads before reading any bytes, including requests
+    // that may later sit in the per-session terminal queue.
+    let payload = match crate::terminal_slots::payload::reserve(&parts, body_limit, proto) {
+        Ok(cap) => cap,
+        Err(resp) => return resp,
+    };
+    let body_limit = payload.limit;
     let failure_log = PreCommitFailureLog {
         request_id: req_id.as_str(),
         path: parts.uri.path().to_owned(),
@@ -482,10 +489,11 @@ async fn handle_unified_http_inner(
             }
         };
 
+    payload.retain(&mut parts, plain_bytes.len());
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
+    let (api_key, rpm_reservation, permits) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -501,7 +509,7 @@ async fn handle_unified_http_inner(
         )),
         pre_verified_api_key,
         super::KeyOperation::Other,
-        Some(req_id.as_str()),
+        Some((req_id.as_str(), &parts)),
     )
     .await
     {
@@ -515,6 +523,18 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
+    if endpoint_kind.is_count_tokens()
+        && vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str())
+    {
+        return crate::terminal_slots::payload::count(
+            api_key,
+            parts,
+            plain_bytes,
+            endpoint_kind,
+            &routing_snap.raw,
+        )
+        .await;
+    }
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
     let mut ingress = gateway_upstream::UnifiedIngress::from(UnifiedRequestContext {
@@ -579,7 +599,7 @@ async fn handle_unified_http_inner(
                 "pre-commit deadline ({ingress_deadline_ms}ms) exceeded waiting for concurrency slot"
             ),
         );
-    } else if let Some(permit) = ingress_permit {
+    } else if let Some(permit) = permits.store {
         permit
     } else {
         match tokio::time::timeout_at(
@@ -636,6 +656,18 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
+    if vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str()) {
+        return crate::terminal_slots::inference(
+            dp,
+            api_key,
+            parts,
+            plain_bytes,
+            (inflight, conc_permit, permits.terminal),
+            proto,
+            req_deadline,
+        )
+        .await;
+    }
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
     // and render the result back in the caller's protocol (non-streaming JSON or SSE).

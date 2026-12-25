@@ -21,6 +21,8 @@ pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_runtime;
 pub mod telemetry;
+mod terminal_panel;
+mod terminal_slots;
 pub mod wiring;
 
 pub use codex_cooldown_revalidation::*;

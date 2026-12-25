@@ -1,0 +1,7 @@
+**
+!slot/
+!slot/*.py
+slot/test_*.py
+!slot/kin-terminal-guest
+!linux/
+!linux/guest.py

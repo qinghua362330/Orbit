@@ -205,7 +205,7 @@ export function TodoPage() {
   const health = healthSummary(summary.health)
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
   useEffect(() => {
-    document.title = '待办 · vm2api'
+    document.title = '待办 · Orbit'
   }, [])
   return (
     <Main fluid className='vm-ed ve-page m-page m-home grow'>

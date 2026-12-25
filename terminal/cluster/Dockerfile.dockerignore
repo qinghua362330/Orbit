@@ -1,0 +1,8 @@
+**
+!cluster/
+!cluster/guest.py
+!slot/
+!slot/*.py
+slot/test_*.py
+!slot/kin-terminal-guest
+!slot/claude

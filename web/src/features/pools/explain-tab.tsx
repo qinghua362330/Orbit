@@ -43,6 +43,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { isTerminalKeyId } from '@/features/keys/key-scope'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   explainSchedule,
@@ -79,7 +80,10 @@ const TONE_CLASS: Record<string, string> = {
 
 export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
   const keysQ = useQuery(apiKeysQueryOptions())
-  const keys = useMemo(() => keysQ.data?.keys || [], [keysQ.data?.keys])
+  const keys = useMemo(
+    () => keysQ.data?.keys?.filter((k) => !isTerminalKeyId(k.id)) ?? [],
+    [keysQ.data?.keys]
+  )
 
   const [apiKeyId, setApiKeyId] = useState('')
   const [model, setModel] = useState(

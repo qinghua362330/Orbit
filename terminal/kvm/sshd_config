@@ -1,0 +1,33 @@
+# This sshd belongs to the guest. Only slirp's private loopback forward reaches it.
+Port 22
+AddressFamily inet
+ListenAddress 10.0.2.15
+HostKey /run/orbit/ssh_host_ed25519_key
+PidFile /run/orbit/sshd.pid
+AllowUsers slot
+AuthorizedKeysFile /run/orbit/client.pub
+StrictModes yes
+PermitRootLogin no
+UsePAM no
+UseDNS no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PermitUserEnvironment no
+PermitUserRC no
+PermitTunnel no
+X11Forwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:8787
+PermitListen none
+ForceCommand /usr/bin/python3 -IB /usr/local/lib/orbit/guest-command.py
+PrintMotd no
+PrintLastLog no
+LoginGraceTime 15
+ClientAliveInterval 15
+ClientAliveCountMax 3
+LogLevel ERROR

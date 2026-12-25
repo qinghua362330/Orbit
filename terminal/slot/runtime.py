@@ -1,0 +1,726 @@
+"""Run the original CLI under a PTY, using its machine-readable event stream."""
+
+import contextlib
+import io
+import json
+import os
+import re
+import secrets
+import selectors
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from bridge import publish
+from official import CLI_PATH, IntegrityError
+from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, json_chunks
+from turn_options import PREFIX, bridge_name
+
+import contracts
+from terminal import Terminal
+
+HERE = Path(__file__).resolve().parent
+DEEPSEEK_URL = "https://api.deepseek.com/anthropic"
+TURN_IDLE_SECONDS = 180
+TURN_MAX_SECONDS = 900
+# A single Linux execve environment item has a kernel size limit. Send larger
+# validated catalogs via the same acknowledged control channel as later turns.
+MAX_LAUNCH_EXTRA = 96 * 1024
+_MESSAGE_FIELDS = ("container", "diagnostics", "context_management", "stop_details")
+_USAGE_DETAILS = (
+    "server_tool_use",
+    "cache_creation",
+    "output_tokens_details",
+    "inference_geo",
+    "speed",
+    "service_tier",
+    "iterations",
+)
+
+
+def _public_fields(obj, keys):
+    return {k: obj[k] for k in keys if obj.get(k) is not None}
+
+
+def _reject_constant(_):
+    raise ValueError("Invalid JSON number")
+
+
+class Failure(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def upstream(msg):
+    return Failure(502, msg)
+
+
+def remaining(deadline):
+    n = deadline - time.monotonic()
+    if n <= 0:
+        raise Failure(504, "CLI response timed out")
+    return n
+
+
+class Slot:
+    def __init__(self, owner, *, archive=None, row=None, official=None):
+        self.owner = owner
+        self.official = official
+        self.tmp = tempfile.TemporaryDirectory(prefix="local-slot-")
+        self.scratch = self.root = Path(self.tmp.name)
+        self.archive = archive
+        self.version = 0
+        self.phase = "new"
+        self.resume_count = 0
+        self.last_request_id = None
+        self.resuming = False
+        self.interruption = None
+        self.id = str(uuid.uuid4())
+        self.terminal = None
+        self.cli_idle = False
+        self.pending = {}
+        self.deadline = 0
+        self.lock = threading.Lock()
+        self.closed = False
+        self.prefix = ""
+        self.affinity = None
+        self.warm_until = 0
+        self.process_tokens = None
+        self.cooling = None
+        self.process_profile = None
+        self.process_extra = ""
+        self.config_request = None
+        self.name = ""
+        self.response_id = None
+        self.turns = 0
+        self.first_ms = None
+        self.elapsed_ms = None
+        self.started = time.monotonic()
+        self.created = int(time.time() * 1000)
+        self.last_use = self.created
+        self.profile = None
+        self.path = None
+        self.can_chat = False
+        self.warming = False
+        self.standby = False
+        self.reserved = False
+        self.auto_claim = False
+        self.reused = False
+        self.meter_usage = {}
+        if archive is not None:
+            try:
+                if row is not None:
+                    archive.restore(self, row)
+                else:
+                    self.root = archive.new_workspace(owner, self.id)
+            except BaseException:
+                self.tmp.cleanup()
+                raise
+
+    def launch(self, req, base_url, timeout, deepseek_key=None):
+        self.resuming = False
+        if self.cooling:
+            self.cooling.result()
+            self.cooling = None
+        if self.terminal:
+            if (
+                self.terminal.process.poll() is None
+                and req.tokens == self.process_tokens
+                and req.profile == self.process_profile
+                and time.monotonic() < self.warm_until
+            ):
+                self.reused = True
+                self.cli_idle = False
+                self.configure_turn(req)
+                self.feed(self.terminal.process, req.prompt)
+                return
+            self.end_process()
+        self.resuming = bool(self.prefix)
+        if self.resuming and self.archive:
+            try:
+                self.archive.verify_workspace(self.owner, self.id)
+            except Failure:
+                self.interruption = "history_unavailable"
+                raise
+        cli = str(CLI_PATH) if self.official is not None else shutil.which("claude")
+        if not cli:
+            raise Failure(503, "claude not found on PATH")
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root) if base_url or deepseek_key else os.environ["HOME"],
+            "TMPDIR": str(self.scratch),
+            "XDG_CACHE_HOME": str(self.scratch / "cache"),
+            "TERM": "xterm-256color",
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "ENABLE_TOOL_SEARCH": "false",
+            "LANG": "en_US.UTF-8",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(req.tokens),
+        }
+        if base_url or deepseek_key:
+            if self.archive and not self.resuming:
+                (self.root / "config").mkdir(mode=0o700, exist_ok=True)
+                self.archive.verify_workspace(self.owner, self.id)
+            env["CLAUDE_CONFIG_DIR"] = str(self.root / "config")
+        if base_url:
+            env["ANTHROPIC_BASE_URL"] = base_url
+            env["ANTHROPIC_API_KEY"] = "offline-fixture"
+        if deepseek_key:
+            long_model = DEEPSEEK_MODEL + "[1m]"
+            env.update(
+                ANTHROPIC_BASE_URL=DEEPSEEK_URL,
+                ANTHROPIC_AUTH_TOKEN=deepseek_key,
+                ANTHROPIC_MODEL=long_model,
+                ANTHROPIC_DEFAULT_SONNET_MODEL=long_model,
+                ANTHROPIC_DEFAULT_OPUS_MODEL=long_model,
+                ANTHROPIC_DEFAULT_HAIKU_MODEL=DEEPSEEK_MODEL,
+                CLAUDE_CODE_SUBAGENT_MODEL=DEEPSEEK_MODEL,
+                CLAUDE_CODE_AUTO_COMPACT_WINDOW="786432",
+                MAX_THINKING_TOKENS="0",
+                CLAUDE_CODE_MAX_RETRIES="0",
+            )
+        if req.extra and len(req.extra.encode()) <= MAX_LAUNCH_EXTRA:
+            env["CLAUDE_CODE_EXTRA_BODY"] = req.extra
+        # Only cwd and the CLI profile must survive. Inputs to the transient
+        # bridge, prompts in launch options and caches must not enter the index.
+        self.folder = self.scratch / uuid.uuid4().hex
+        self.folder.mkdir(mode=0o700)
+        cmd = [
+            cli,
+            "--restricted",
+            "--settings",
+            '{"disableAllHooks":true,"autoMemoryEnabled":false}',
+            "-p",
+            "--model",
+            long_model if deepseek_key else req.model,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--max-turns",
+            "32",
+            "--resume" if self.prefix else "--session-id",
+            self.id,
+        ]
+        if req.effort:
+            cmd += ["--effort", req.effort]
+        if req.system:
+            system_file = self.folder / "system.txt"
+            system_file.write_text(req.system, encoding="utf8")
+            cmd += ["--system-prompt-file", str(system_file)]
+        if req.tools:
+            publish(
+                self.folder / "tools.json",
+                {
+                    "tools": [
+                        {**tool, "name": bridge_name(name)}
+                        for name, tool in req.tools.items()
+                    ],
+                    "timeout": timeout + 20,
+                },
+            )
+            config = {
+                "mcpServers": {
+                    "slot": {
+                        "command": sys.executable,
+                        "args": ["-I", "-B", str(HERE / "bridge.py"), str(self.folder)],
+                    }
+                }
+            }
+            cfg = self.folder / "mcp.json"
+            publish(cfg, config)
+            cmd += [
+                "--mcp-config",
+                str(cfg),
+                "--allowedTools",
+                ",".join(PREFIX + n for n in req.public_names),
+            ]
+        with self.lock:
+            if self.closed:
+                raise Failure(503, "Slot closed")
+            try:
+                self.terminal = (
+                    Terminal(cmd, str(self.root), env, official=self.official)
+                    if self.official is not None
+                    else Terminal(cmd, str(self.root), env)
+                )
+            except IntegrityError:
+                raise Failure(503, "Claude Code integrity check failed") from None
+            self.cli_idle = False
+            self.process_tokens = req.tokens
+            self.process_profile = req.profile
+            self.process_extra = env.get("CLAUDE_CODE_EXTRA_BODY", "")
+            proc = self.terminal.process
+            self.events = self.read_cli(proc)
+        if self.warming:
+            # A protocol handshake starts the official client without injecting a
+            # fabricated user turn or submitting a model request.
+            self.deadline = time.monotonic() + 30
+            proc.stdin.write(
+                b'{"type":"control_request","request_id":"slot-init","request":{"subtype":"initialize"}}\n'
+            )
+            if next(self.events)["type"] != "ready":
+                raise upstream("Unexpected CLI initialization")
+            self.cli_idle = True
+            self.warm_until = time.monotonic() + 120
+        else:
+            self.configure_turn(req)
+            self.feed(proc, req.prompt)
+
+    def configure_turn(self, req, *, followup=None):
+        """Switch only validated, per-turn model fields, never arbitrary CLI settings."""
+        if req.extra == self.process_extra and not followup:
+            return
+        # Waiting on the CLI acknowledgement is essential while an MCP tool is
+        # pending. Publishing the result first could reapply a previous force
+        # choice and accidentally trigger another call. An empty object resets
+        # prior options (including tools, temperature and structured output).
+        self.config_request = uuid.uuid4().hex
+        self.deadline = time.monotonic() + 12
+        try:
+            # An additional user message must stay separate from the untrusted
+            # MCP output. Queue it while the tool is paused. The following
+            # control reply confirms the CLI consumed stdin before we unblock it.
+            queued = [self.user_event(followup)] if followup else []
+            self.write(
+                self.terminal.process,
+                *queued,
+                {
+                    "type": "control_request",
+                    "request_id": self.config_request,
+                    "request": {
+                        "subtype": "apply_flag_settings",
+                        "settings": {
+                            "env": {"CLAUDE_CODE_EXTRA_BODY": req.extra or "{}"}
+                        },
+                    },
+                },
+            )
+            if next(self.events)["type"] != "configured":
+                raise upstream("Claude Code did not accept the turn options")
+            self.process_extra = req.extra
+        finally:
+            self.config_request = None
+
+    @staticmethod
+    def user_event(prompt):
+        return {"type": "user", "message": {"role": "user", "content": prompt}}
+
+    @staticmethod
+    def feed(proc, prompt):
+        Slot.write(proc, Slot.user_event(prompt))
+
+    @staticmethod
+    def write(proc, *events):
+        # One writer for ordered newline-delimited records. Keep stdin open.
+        # Finish serialization before writing a single byte. A malformed
+        # Unicode string must never leave a partial record on a warm pipe.
+        with io.BytesIO() as encoded:
+            for event in events:
+                for chunk in json_chunks(event):
+                    encoded.write(chunk)
+                encoded.write(b"\n")
+            raw = encoded.getvalue()
+
+        def feed():
+            try:
+                data = memoryview(raw)
+                while data:
+                    n = proc.stdin.write(data)
+                    if not n:
+                        break
+                    data = data[n:]
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=feed, daemon=True).start()
+
+    def read_cli(self, proc):
+        buf = bytearray()
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                if not sel.select(remaining(self.deadline)):
+                    raise Failure(504, "CLI response timed out")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > 16_777_216:
+                    raise upstream("Oversized CLI event")
+                while (pos := buf.find(b"\n")) >= 0:
+                    line = bytes(buf[:pos])
+                    del buf[: pos + 1]
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        raise upstream("Malformed CLI event")
+                    if obj.get("parent_tool_use_id"):
+                        continue
+                    if (
+                        obj.get("type") in ("stream_event", "result")
+                        and obj.get("session_id", self.id) != self.id
+                    ):
+                        raise upstream("Unexpected CLI session ID")
+                    if obj.get("type") == "control_response" and self.config_request:
+                        response = obj.get("response", {})
+                        if response.get("request_id") == self.config_request:
+                            if response.get("subtype") != "success":
+                                raise upstream("Claude Code rejected the turn options")
+                            yield {"type": "configured"}
+                        continue
+                    if obj.get("type") == "control_response" and self.warming:
+                        response = obj.get("response", {})
+                        if response.get("request_id") == "slot-init":
+                            if response.get("subtype") != "success":
+                                raise upstream("Claude Code initialization failed")
+                            yield {"type": "ready"}
+                        continue
+                    if obj.get("type") == "result":
+                        if obj.get("is_error"):
+                            if (
+                                self.resuming
+                                and self.archive
+                                and obj.get("num_turns") == 0
+                            ):
+                                self.interruption = "history_unavailable"
+                                raise Failure(
+                                    409,
+                                    "The CLI could not resume this session. No automatic replay.",
+                                )
+                            raise upstream(
+                                "Claude Code failed. Check credentials, model access and limits."
+                            )
+                        yield {"type": "cli_end"}
+                        continue
+                    if obj.get("type") == "stream_event":
+                        yield obj["event"]
+        raise upstream("Claude Code stopped before completing the turn")
+
+    def end_process(self):
+        with self.lock:
+            if self.terminal:
+                self.terminal.close(idle=self.cli_idle and not self.pending)
+                self.terminal = None
+                with contextlib.suppress(ValueError):
+                    self.events.close()
+                self.events = None
+                if self.archive and hasattr(self, "folder"):
+                    shutil.rmtree(self.folder, ignore_errors=True)
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+        self.end_process()
+        self.tmp.cleanup()
+        if self.archive and not self.version:
+            self.archive.remove_workspace(self.owner, self.id)
+
+    def receipt(self, calls, deadline):
+        # The CLI may dispatch MCP calls serially even for one multi-tool message.
+        while time.monotonic() < deadline:
+            for path in self.folder.glob("*.call"):
+                payload = json.loads(path.read_text(encoding="utf8"))
+                identity = payload["id"]
+                if identity not in calls:
+                    raise upstream("Unexpected MCP receipt")
+                block = calls.pop(identity)
+                if (
+                    payload["name"] != bridge_name(block["name"])
+                    or payload["input"] != block["input"]
+                ):
+                    raise upstream("MCP arguments changed")
+                path.rename(path.with_suffix(".accepted"))
+                return block["id"], path.with_suffix(".reply")
+            time.sleep(0.004)
+        raise upstream("MCP confirmation missing")
+
+    def capture(self, calls):
+        self.outstanding = dict(calls)
+        self.pending = dict.fromkeys(b["id"] for b in calls.values())
+        self.first = self.receipt(self.outstanding, time.monotonic() + 10)
+
+    def deliver(self, results):
+        receipt = self.first
+        deadline = time.monotonic() + 30
+        while True:
+            ident, path = receipt
+            publish(path, results[ident])
+            if not self.outstanding:
+                break
+            receipt = self.receipt(self.outstanding, deadline)
+        self.pending.clear()
+
+    def turn(self, req, emit):
+        if req.results:
+            self.configure_turn(req, followup=req.prompt)
+            self.deliver(req.results)
+        ends = time.monotonic() + TURN_MAX_SECONDS
+        calls = {}
+        deferred = []
+
+        def text_event(event):
+            # Preserve order when the model emits text after a pending tool.
+            if calls:
+                deferred.append(event)
+            else:
+                emit(event)
+
+        msg = None
+        current = None
+        index = None
+        reason = None
+        hosted = []
+        usage_details = {}
+        while True:
+            # Long PDFs can keep producing valid output far past three minutes.
+            # Only real stream events renew inactivity, never CLI log traffic.
+            self.deadline = min(ends, time.monotonic() + TURN_IDLE_SECONDS)
+            remaining(self.deadline)
+            e = next(self.events)
+            remaining(self.deadline)
+            kind = e["type"]
+            if kind == "cli_end":
+                raise upstream("CLI did not return a model stream")
+            if kind == "message_start":
+                if msg:
+                    raise upstream("Unexpected second message")
+                usage = e["message"].get("usage", {})
+                usage_details.update(_public_fields(usage, _USAGE_DETAILS))
+                self.meter_usage = {
+                    k: usage[k]
+                    for k in (
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    )
+                    if type(usage.get(k)) is int and usage[k] >= 0
+                }
+                message_id = e["message"].get("id")
+                if not isinstance(message_id, str) or not re.fullmatch(
+                    r"msg_[a-zA-Z0-9_-]{1,160}", message_id
+                ):
+                    message_id = "msg_" + secrets.token_hex(12)
+                msg = {
+                    **_public_fields(e["message"], _MESSAGE_FIELDS),
+                    "id": message_id,
+                    "model": req.model,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {**self.meter_usage, **usage_details},
+                }
+                emit(
+                    {
+                        "type": kind,
+                        "message": {**msg, "content": [], "usage": msg["usage"].copy()},
+                    }
+                )
+            elif kind == "content_block_start":
+                raw = e["content_block"]
+                index = len(msg["content"])
+                if raw["type"] == "text":
+                    current = {"type": "text", "text": raw.get("text", "")}
+                    if raw.get("citations"):
+                        current["citations"] = list(raw["citations"])
+                    text_event(
+                        {"type": kind, "index": index, "content_block": current.copy()}
+                    )
+                elif raw["type"] == "tool_use":
+                    name = req.public_names.get(raw["name"].removeprefix(PREFIX))
+                    if (
+                        not raw["name"].startswith(PREFIX)
+                        or name not in req.tools
+                        or name not in req.allowed_tools
+                        or raw["id"] in calls
+                    ):
+                        raise upstream("Unexpected tool requested")
+                    current = {
+                        "type": "tool_use",
+                        "id": "toolu_" + secrets.token_hex(16),
+                        "name": name,
+                        "input": raw.get("input", {}),
+                    }
+                    calls[raw["id"]] = current
+                    args = ""
+                elif raw["type"] in ASSISTANT_DATA:
+                    if raw["type"] in ("thinking", "redacted_thinking") and (
+                        not req.show_thinking
+                        or getattr(req, "path", None) != "/v1/messages"
+                    ):
+                        current = None
+                        continue
+                    if raw["type"] == "server_tool_use":
+                        if (
+                            raw.get("name") not in req.hosted
+                            or raw.get("name") not in req.allowed_tools
+                        ):
+                            raise upstream("Unexpected server tool requested")
+                        if req.choice["type"] == "none" or (
+                            req.choice["type"] == "tool"
+                            and raw["name"] != req.choice["name"]
+                        ):
+                            raise upstream("Model returned a disallowed server tool")
+                        hosted.append(raw["name"])
+                    current = dict(raw)
+                    args = ""
+                    text_event(
+                        {"type": kind, "index": index, "content_block": current.copy()}
+                    )
+                else:
+                    raise upstream("Unsupported provider block")
+            elif kind == "content_block_delta" and current:
+                d = e["delta"]
+                if current["type"] == "text" and d["type"] == "text_delta":
+                    current["text"] += d["text"]
+                    text_event({"type": kind, "index": index, "delta": d})
+                elif current["type"] == "text" and d["type"] == "citations_delta":
+                    current.setdefault("citations", []).append(d["citation"])
+                    text_event({"type": kind, "index": index, "delta": d})
+                elif (
+                    current["type"] in ("tool_use", "server_tool_use")
+                    and d["type"] == "input_json_delta"
+                ):
+                    args += d["partial_json"]
+                    if current["type"] == "server_tool_use":
+                        text_event({"type": kind, "index": index, "delta": d})
+                elif current["type"] == "thinking" and d["type"] in (
+                    "thinking_delta",
+                    "signature_delta",
+                ):
+                    field = "thinking" if d["type"] == "thinking_delta" else "signature"
+                    current[field] = current.get(field, "") + d[field]
+                    text_event({"type": kind, "index": index, "delta": d})
+                elif (
+                    current["type"] == "compaction" and d["type"] == "compaction_delta"
+                ):
+                    current["content"] = (current.get("content") or "") + d["content"]
+                    text_event({"type": kind, "index": index, "delta": d})
+                else:
+                    raise upstream("Unexpected content delta from CLI")
+            elif kind == "content_block_stop" and current:
+                if current["type"] in ("tool_use", "server_tool_use"):
+                    if args:
+                        try:
+                            current["input"] = json.loads(
+                                args, parse_constant=_reject_constant
+                            )
+                        except (ValueError, RecursionError):
+                            raise upstream("Invalid tool input JSON") from None
+                    if not isinstance(current["input"], dict):
+                        raise upstream("Tool input must be a JSON object")
+                    contract = req.strict.get(current.get("name"))
+                    if (
+                        current["type"] == "tool_use"
+                        and contract
+                        and not contracts.matches(contract, current["input"])
+                    ):
+                        raise upstream(
+                            "Tool input did not match the requested strict schema"
+                        )
+                if current["type"] != "tool_use":
+                    text_event({"type": kind, "index": index})
+                msg["content"].append(current)
+                current = None
+            elif kind == "message_delta":
+                msg.update(_public_fields(e, _MESSAGE_FIELDS))
+                msg.update(_public_fields(e["delta"], _MESSAGE_FIELDS))
+                usage_details.update(_public_fields(e.get("usage", {}), _USAGE_DETAILS))
+                reason = e["delta"].get("stop_reason") or reason
+                msg["stop_sequence"] = e["delta"].get(
+                    "stop_sequence", msg["stop_sequence"]
+                )
+                # Usage snapshots are cumulative within a model message. DeepSeek
+                # defines the final snapshot as authoritative, including zeros.
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ):
+                    value = e.get("usage", {}).get(k)
+                    if (
+                        type(value) is int
+                        and value >= 0
+                        and (
+                            value
+                            or k == "output_tokens"
+                            or req.model == DEEPSEEK_MODEL
+                            or k not in self.meter_usage
+                        )
+                    ):
+                        self.meter_usage[k] = value
+                msg["usage"] = {**self.meter_usage, **usage_details}
+            elif kind == "message_stop":
+                break
+        if not msg or not reason or current or bool(calls) != (reason == "tool_use"):
+            raise upstream("Incomplete model response")
+        names = [b["name"] for b in calls.values()] + hosted
+        choice = req.choice
+        if names and (
+            choice["type"] == "none"
+            or (choice["type"] == "tool" and any(n != choice["name"] for n in names))
+            or (choice.get("disable_parallel_tool_use") and len(calls) > 1)
+        ):
+            raise upstream("Model returned disallowed tool calls")
+        if not names and reason == "end_turn" and choice["type"] in ("any", "tool"):
+            raise upstream("Model did not return the required tool")
+        if req.contract and not calls and reason in ("end_turn", "stop_sequence"):
+            body = "".join(b["text"] for b in msg["content"] if b["type"] == "text")
+            try:
+                value = json.loads(body, parse_constant=_reject_constant)
+            except (ValueError, RecursionError):
+                raise upstream("Model did not return valid structured JSON") from None
+            if not contracts.matches(req.contract, value):
+                raise upstream("Model output did not match the requested JSON schema")
+        if calls:
+            self.capture(calls)
+            for i, b in enumerate(msg["content"]):
+                if b["type"] == "tool_use":
+                    deferred.append(
+                        {
+                            "type": "content_block_start",
+                            "index": i,
+                            "content_block": {**b, "input": {}},
+                        }
+                    )
+                    deferred.append(
+                        {
+                            "type": "content_block_delta",
+                            "index": i,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": json.dumps(
+                                    b["input"], ensure_ascii=False
+                                ),
+                            },
+                        }
+                    )
+                    deferred.append({"type": "content_block_stop", "index": i})
+            for event in sorted(deferred, key=lambda e: e["index"]):
+                emit(event)
+        else:
+            if next(self.events)["type"] != "cli_end":
+                raise upstream("Unexpected follow-up turn")
+            self.cli_idle = True
+            self.warm_until = time.monotonic() + 120
+        msg["stop_reason"] = reason
+        return msg

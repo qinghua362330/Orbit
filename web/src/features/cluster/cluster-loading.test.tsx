@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
+import type { TerminalSlot } from '@/features/vm/terminal-slots'
 import { ClusterPage } from './index'
 import {
   CLUSTER_NODES_ACTIVE_POLL_MS,
@@ -22,6 +23,7 @@ type MockQueryResult = {
 }
 
 const clusterTestState = vi.hoisted(() => ({
+  terminals: null as TerminalSlot[] | null,
   capturedQueries: [] as Array<{
     queryKey: readonly unknown[]
     refetchInterval?: unknown
@@ -74,7 +76,9 @@ const clusterTestState = vi.hoisted(() => ({
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
   createFileRoute: () => (options: unknown) => ({ options }),
-  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to }: { children?: React.ReactNode; to?: string }) => (
+    <a href={to}>{children}</a>
+  ),
 }))
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -89,6 +93,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       const key = opts.queryKey
       if (key[0] === 'panel' && key[1] === 'me')
         return clusterTestState.responses.me
+      if (key[0] === 'panel' && key[1] === 'terminal-slots')
+        return { data: clusterTestState.terminals }
       if (key[0] === 'panel' && key[1] === 'cluster' && key[2] === 'nodes') {
         return clusterTestState.responses.cluster
       }
@@ -129,6 +135,7 @@ function makeNode(
 }
 
 beforeEach(() => {
+  clusterTestState.terminals = null
   clusterTestState.capturedQueries = []
   clusterTestState.responses.dash = {
     data: { vms: [], host: null },
@@ -181,6 +188,99 @@ beforeEach(() => {
     isLoading: false,
     error: null,
   }
+})
+
+describe('集群中的本机终端槽', () => {
+  const first: TerminalSlot = {
+    id: 'slot',
+    name: '本地验证',
+    state: 'ready',
+    mode: 'demo',
+    active: 2,
+    cli: null,
+    model: 'sonnet',
+    detail: '',
+  }
+
+  function render(
+    slots: TerminalSlot[] | null,
+    selected = 'local',
+    legacy = false
+  ) {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:8787'))
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key === 'vm2api.cluster.machine' ? selected : null,
+    })
+    clusterTestState.terminals = slots
+    const { responses } = clusterTestState
+    responses.dash.data = {
+      host: { mem_total: 8 * 1024 ** 3, mem_used: 1024 ** 3 },
+      vms: legacy ? [{ id: 'vm1', name: '旧槽', runtime_type: 'kvm' }] : [],
+    }
+    responses.localLink.data = {
+      ...(responses.localLink.data as object),
+      docker: { ok: true, slots_mem: 0 },
+    }
+    if (selected !== 'local')
+      responses.cluster.data = [makeNode(selected, 'ready')]
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ClusterPage />
+      </QueryClientProvider>
+    )
+    return { html, text: html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ') }
+  }
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('本机按实际状态计数，非空时仍可继续创建并进入槽位管理', () => {
+    const { html, text } = render([
+      first,
+      { ...first, id: 'slot2', name: '第二台', state: 'booting' },
+    ])
+    expect(text).toContain('槽位 2')
+    expect(text).toContain('本机终端运行中 1 / 2')
+    expect(text).toContain('本机 VPS 2')
+    expect(text).toContain('第二台')
+    expect(html).toContain('aria-label="启动中"')
+    expect(html).toContain('href="/vm"')
+    expect(text).toContain('在这台机器上新建槽')
+    expect(text).toContain('每台 3 GiB 内存')
+    expect(html).not.toMatch(/这台机器上还没有槽|还能放|2G 槽|迁移或扩容/)
+  })
+
+  it('只把旧槽送入旧列表、详情和迁移入口', () => {
+    const { html, text } = render([first], 'local', true)
+    expect(text).toContain('槽位 2 终端 1 · 其他 1')
+    expect(text).toContain('本机 VPS 2')
+    expect(html.match(/href="\/vm\/\$id"/g)).toHaveLength(1)
+    expect(html).toContain('迁移或扩容 旧槽')
+    expect(html).not.toContain('迁移或扩容 本地验证')
+  })
+
+  it('扩展已启用但列表为空时，本机可创建，节点不可创建', () => {
+    const local = render([])
+    expect(local.text).toContain('尚未创建终端槽位')
+    expect(local.text).toContain('在这台机器上新建槽')
+    expect(local.html).not.toContain('2G 槽')
+    const remote = render([first], 'remote')
+    expect(remote.text).toContain('终端槽位仅可在本机创建')
+    expect(remote.html).not.toMatch(/在这台机器上新建槽|本地验证|2G 槽/)
+  })
+
+  it('没有安装扩展时保留原来的 KVM 容量和空态', () => {
+    const { text } = render(null)
+    expect(text).toContain('按 2G 槽算')
+    expect(text).toContain('这台机器上还没有槽')
+    expect(text).not.toContain('管理终端槽位')
+  })
+
+  it('非管理员不可见缓存里的本机终端及操作', () => {
+    clusterTestState.responses.me.data = { role: 'super', user: 'ops' }
+    const { html } = render([first])
+    expect(html).not.toMatch(/本地验证|管理终端槽位|在这台机器上新建槽/)
+  })
 })
 
 describe('cluster tiered polling (§4.6 ②)', () => {

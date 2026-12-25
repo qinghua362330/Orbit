@@ -117,6 +117,9 @@ function Authenticated() {
   const onKernelPage = useRouterState({
     select: (state) => state.location.pathname === '/wrap',
   })
+  const isVmPage = useRouterState({
+    select: (state) => /^\/vm\/?$/.test(state.location.pathname),
+  })
   const onOverviewPage = useRouterState({
     select: (state) =>
       state.matches.some(
@@ -146,6 +149,7 @@ function Authenticated() {
         actions={
           onKernelPage ? null : (
             <FleetActions
+              isVmPage={isVmPage}
               onRefresh={
                 onOverviewPage && isAdmin
                   ? async (qc) => {

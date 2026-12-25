@@ -1,0 +1,689 @@
+"""End-to-end on the installed CLI with loopback-only synthetic model responses."""
+
+import hashlib
+import json
+import secrets
+import unittest
+from contextlib import closing
+from http.client import HTTPConnection
+from unittest.mock import patch
+
+import mock_model
+from demo_files import pdf
+from gateway import start_gateway
+from runtime import Failure, Slot
+from schema import Request, digest, json_chunks
+from test_media import IMAGE, PNG, PNG_URL, block
+from turn_options import cache_layout
+
+KEY = secrets.token_urlsafe(32)
+TOOL = {
+    "name": "lookup",
+    "description": "Read order",
+    "input_schema": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+    },
+}
+CHOICE = {"type": "tool", "name": "lookup", "disable_parallel_tool_use": True}
+SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+FORMAT = {"type": "json_schema", "schema": SCHEMA}
+
+
+def user(content):
+    return {"role": "user", "content": content}
+
+
+def req(content="hi", **kwargs):
+    return {"model": "sonnet", "messages": [user(content)], **kwargs}
+
+
+def raw_reply(text):
+    return (
+        {"type": "text", "text": ""},
+        [{"type": "text_delta", "text": text}],
+        "end_turn",
+    )
+
+
+class ParameterChecks(unittest.TestCase):
+    def test_only_demo_budget_trailer_is_removed_from_tool_echo(self):
+        line = "value\n<system-reminder>\n<total_tokens>417 tokens left</total_tokens>\n</system-reminder>"
+        self.assertEqual(mock_model._tool_text(line), "value")
+        other = line.replace("417 tokens left", "custom result")
+        self.assertEqual(mock_model._tool_text(other), other)
+        self.assertEqual(
+            mock_model._tool_text([IMAGE, {"type": "text", "text": "ok"}]), "ok"
+        )
+
+    def test_only_standalone_per_request_annotation_is_ignored_in_history(self):
+        def sample(label, instruction="keep this text"):
+            return [
+                {"type": "text", "text": "x-anthropic-billing-header: " + label},
+                {"type": "text", "text": instruction},
+            ]
+
+        a = Request(req(system=sample("a")))
+        b = Request(req(system=sample("b")))
+        self.assertNotEqual(a.system, b.system)
+        self.assertEqual(a.profile, b.profile)
+        self.assertNotEqual(
+            a.profile, Request(req(system=sample("b", "different"))).profile
+        )
+        self.assertNotEqual(
+            a.profile, Request(req(system=sample("b\ninstruction"))).profile
+        )
+
+    def test_chunked_encoding_preserves_legacy_history_keys(self):
+        data = [
+            "😀",
+            {
+                "caption": '中文"\\\n',
+                "image": "ABcd" * 200000,
+                "arr": [None, True, 1.2],
+            },
+        ]
+        raw = json.dumps(
+            data, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode()
+        self.assertEqual(digest(data), hashlib.sha256(raw).hexdigest())
+        chunks = list(json_chunks(data))
+        self.assertLessEqual(max(map(len, chunks)), 65536)
+        self.assertEqual(json.loads(b"".join(chunks)), data)
+
+    def test_cache_order_limits_and_history_are_independent(self):
+        one = {"type": "ephemeral", "ttl": "1h"}
+        five = {"type": "ephemeral"}
+
+        def marked(text, policy):
+            return {"type": "text", "text": text, "cache_control": policy}
+
+        body = req(
+            [marked("one", one), marked("two", five), marked("three", one)],
+            system=[marked("system", five)],
+            tools=[{**TOOL, "cache_control": one}],
+            cache_control=one,
+        )
+        fixed = cache_layout(body)
+        self.assertNotIn("cache_control", fixed["tools"][0])
+        self.assertNotIn("cache_control", fixed["system"][0])
+        last = fixed["messages"][-1]["content"]
+        self.assertEqual(
+            [p["cache_control"].get("ttl") for p in last], ["1h", None, "5m"]
+        )
+        self.assertEqual(fixed["cache_control"]["ttl"], "5m")
+        self.assertEqual(body["cache_control"], one)
+        self.assertEqual(body["messages"][0]["content"][-1]["cache_control"], one)
+        with self.assertRaises(ValueError):
+            Request(req(system=[marked("hello", {"type": "invalid"})]))
+        self.assertEqual(
+            Request(req(tools=[{**TOOL, "cache_control": five}])).profile,
+            Request(req(tools=[TOOL])).profile,
+        )
+
+    def test_tool_results_must_come_before_optional_user_blocks(self):
+        a = {"type": "tool_result", "tool_use_id": "one", "content": "yes"}
+        b = {**a, "tool_use_id": "two"}
+        extra = {"type": "text", "text": "finish"}
+        for content in ([a, a], [extra, a], [a, extra, b]):
+            with self.assertRaisesRegex(ValueError, "before any additional"):
+                Request(req(content))
+        turn = Request(req([a, b, extra]))
+        self.assertEqual(set(turn.results), {"one", "two"})
+        self.assertEqual(turn.prompt, [extra])
+        with self.assertRaisesRegex(ValueError, "separate user turn"):
+            Request(req([a, block("application/pdf", pdf())]))
+
+    def test_large_control_frames_are_bounded_before_launch(self):
+        tool = {**TOOL, "description": "a" * (2 * 1024 * 1024), "strict": True}
+        with self.assertRaisesRegex(ValueError, "2 MiB"):
+            Request(req(tools=[tool]))
+
+    def test_long_turn_uses_independent_idle_and_absolute_clocks(self):
+        def run(gaps):
+            now = [0.0]
+            slot = Slot("watchdog-test")
+            self.addCleanup(slot.close)
+            events = [
+                {"type": "message_start", "message": {}},
+                {"type": "content_block_start", "content_block": {"type": "text"}},
+                *[
+                    {
+                        "type": "content_block_delta",
+                        "delta": {"type": "text_delta", "text": "x"},
+                    }
+                    for _ in gaps
+                ],
+                {"type": "content_block_stop"},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                {"type": "message_stop"},
+                {"type": "cli_end"},
+            ]
+
+            def read():
+                for delay, event in zip([0, 0, *gaps, 0, 0, 0, 0], events, strict=True):
+                    now[0] += delay
+                    yield event
+
+            slot.events = read()
+            with patch("runtime.time.monotonic", side_effect=lambda: now[0]):
+                return slot.turn(Request(req()), lambda _: None)
+
+        self.assertEqual(run([100] * 8)["content"][0]["text"], "xxxxxxxx")
+        for gaps in ([181], [10, 181], [100] * 10):
+            with self.subTest(gaps=gaps), self.assertRaises(Failure) as failure:
+                run(gaps)
+            self.assertEqual(failure.exception.code, 504)
+
+    def test_long_context_aliases_and_no_arbitrary_suffix(self):
+        for model in ("opus[1m]", "sonnet[1m]", "claude-sonnet-4-6[1m]"):
+            self.assertEqual(Request(req(model=model)).model, model)
+        for model in ("haiku[1m]", "sonnet[huge]", "opus[1m] --help"):
+            with self.assertRaises(ValueError):
+                Request(req(model=model))
+
+    def test_reject_invalid_options_without_starting_a_process(self):
+        cases = [
+            {"temperature": True},
+            {"temperature": 2},
+            {"top_k": -1},
+            {"top_p": -0.01},
+            {"stream": "true"},
+            {"stop_sequences": "stop"},
+            {"stop_sequences": [""]},
+            {"foo": 1},
+            {"CLAUDE_CODE_EXTRA_BODY": {"foo": True}},
+            {"tool_choice": CHOICE},
+            {"tools": [TOOL, TOOL]},
+            {
+                "tools": [TOOL],
+                "tool_choice": {"type": "any"},
+                "thinking": {"type": "adaptive"},
+            },
+            {"tools": [TOOL], "tool_choice": CHOICE, "model": "claude-opus-5-5"},
+            {"thinking": {"type": "enabled", "budget_tokens": 100}},
+            {"thinking": {"type": "enabled", "budget_tokens": 4096}},
+            {"metadata": {"env": "x"}},
+            {"cache_control": {"type": "ephemeral", "ttl": "20m"}},
+            {"cache_control": {"type": "fake"}},
+            {"service_tier": "override"},
+            {"container": {"url": "file:///tmp"}},
+            {"container": {"skills": [{"skill_id": "../../tmp", "type": "custom"}]}},
+            {"container": ["x"]},
+            {
+                "output_config": {
+                    "task_budget": {"type": "tokens", "total": 1, "remaining": 2}
+                }
+            },
+            {"diagnostics": {"request_body": True}},
+            {"inference_geo": "a/b"},
+            {"tools": [{"type": "local_shell", "name": "x"}]},
+            {"tools": [{**TOOL, "strict": 1}]},
+            {"tools": [{**TOOL, "command": "/bin/sh"}]},
+            {"tools": [TOOL], "tool_choice": {"type": "tool", "name": "other"}},
+            {
+                "output_config": {
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"$ref": "https://example.invalid/never"}
+                            },
+                        },
+                    }
+                }
+            },
+            {"stop_sequences": ["x" * 99_000]},
+        ]
+        for options in cases:
+            with self.subTest(case=list(options)), self.assertRaises(ValueError):
+                Request(req(**options))
+        self.assertEqual(Request(req()).tokens, 4096)
+
+    def test_image_cannot_retarget_system_text_or_deepseek(self):
+        with self.assertRaises(ValueError):
+            Request(req([IMAGE]), deepseek=True)
+        with self.assertRaises(ValueError):
+            Request(req(system=[IMAGE]))
+        self.assertEqual(Request(req([IMAGE])).prompt, [IMAGE])
+        text = {
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "hello"},
+        }
+        self.assertEqual(Request(req([text])).prompt, [text])
+
+    def test_tool_configuration_is_scoped_but_turn_options_can_reset(self):
+        first = Request(
+            req(
+                tools=[TOOL],
+                tool_choice=CHOICE,
+                top_p=0.93,
+                metadata={"user_id": "one"},
+            )
+        )
+        next_turn = Request(req(tools=[TOOL], metadata={"user_id": "one"}))
+        self.assertEqual(first.profile, next_turn.profile)
+        self.assertNotEqual(first.profile, Request(req(tools=[TOOL])).profile)
+        self.assertNotEqual(
+            first.profile,
+            Request(
+                req(tools=[{**TOOL, "strict": True}], metadata={"user_id": "one"})
+            ).profile,
+        )
+        self.assertNotIn("user_id", first.extra)
+        self.assertEqual(
+            json.loads(first.extra)["tool_choice"]["name"], "mcp__slot__lookup"
+        )
+        self.assertEqual(next_turn.extra, "")
+
+
+class InstalledCLI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        mock = mock_model.start_mock()
+        cls.addClassCleanup(mock.server_close)
+        cls.addClassCleanup(mock.shutdown)
+        cls.server = start_gateway(
+            [KEY], base_url=f"http://127.0.0.1:{mock.server_port}", port=0
+        )
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def setUp(self):
+        self.wire = self.enterContext(
+            patch.object(mock_model, "_reply", wraps=mock_model._reply)
+        )
+
+    def call(self, body, path="messages", sid=None, expect=200):
+        headers = {"x-api-key": KEY, "content-type": "application/json"}
+        if sid:
+            headers["x-session-id"] = sid
+        with closing(
+            HTTPConnection("127.0.0.1", self.server.server_port, timeout=45)
+        ) as c:
+            c.request("POST", "/v1/" + path, json.dumps(body).encode(), headers)
+            with c.getresponse() as r:
+                raw = r.read()
+                self.assertEqual(r.status, expect, raw[:260])
+                if expect == 200:
+                    actual = r.getheader("x-session-id")
+                    self.assertTrue(actual)
+                    self.assertTrue(r.getheader("x-request-id"))
+                    if sid:
+                        self.assertEqual(actual, sid)
+                    if body.get("stream"):
+                        return actual, [
+                            json.loads(line[5:])
+                            for line in raw.splitlines()
+                            if line.startswith(b"data:")
+                            and line[5:].strip() != b"[DONE]"
+                        ]
+                    return actual, json.loads(raw)
+                return None, json.loads(raw)
+
+    def sent(self):
+        return self.wire.call_args.args[0]
+
+    def test_inline_media_matches_bytes_on_each_route(self):
+        data = pdf()
+        url = "data:application/pdf;base64," + data
+        title = "test.pdf"
+        cases = [
+            (
+                "messages",
+                req([IMAGE, dict(block("application/pdf", data), title=title)]),
+            ),
+            (
+                "chat/completions",
+                req(
+                    [
+                        {"type": "image_url", "image_url": {"url": PNG_URL}},
+                        {"type": "file", "file": {"filename": title, "file_data": url}},
+                    ]
+                ),
+            ),
+            (
+                "responses",
+                {
+                    "input": [
+                        user(
+                            [
+                                {"type": "input_image", "image_url": PNG_URL},
+                                {
+                                    "type": "input_file",
+                                    "file_data": url,
+                                    "filename": title,
+                                },
+                            ]
+                        )
+                    ]
+                },
+            ),
+        ]
+        for path, b in cases:
+            with self.subTest(path=path):
+                self.call(b, path)
+                content = self.sent()["messages"][0]["content"]
+                files = [
+                    v["source"]["data"]
+                    for v in content
+                    if v["type"] in ("image", "document")
+                ]
+                self.assertEqual(files, [PNG, data])
+        self.assertEqual(self.wire.call_count, 3)
+
+    def test_followup_stays_a_user_block_with_one_tool_roundtrip(self):
+        tools = [TOOL]
+        sid, msg = self.call(req("lookup", tools=tools))
+        call = msg["content"][0]
+        extra = {"type": "text", "text": "Please explain the outcome"}
+        result = {"type": "tool_result", "tool_use_id": call["id"], "content": "done"}
+        _, reply = self.call(req([result, extra, IMAGE], tools=tools), sid=sid)
+        self.assertEqual(reply["content"][0]["text"], "result: done")
+        sent = next(m for m in reversed(self.sent()["messages"]) if m["role"] == "user")
+        blocks = sent["content"]
+        self.assertEqual(blocks[0]["type"], "tool_result")
+        self.assertNotIn(extra["text"], json.dumps(blocks[0]))
+        self.assertIn(extra["text"], mock_model._text(blocks[1:]))
+        self.assertIn(
+            PNG, [v["source"]["data"] for v in blocks if v["type"] == "image"]
+        )
+        # A delayed queued prompt must not trigger another model round.
+        self.call(req("normal", tools=tools), sid=sid)
+        self.assertEqual(self.wire.call_count, 3)
+
+    def test_large_catalog_uses_control_channel_and_preserves_cache_and_tools(self):
+        tools = [
+            {**TOOL, "name": f"book_{i}", "description": "x" * 5100} for i in range(99)
+        ] + [{**TOOL, "strict": True, "cache_control": {"type": "ephemeral"}}]
+        first = req("synthetic", tools=tools, tool_choice=CHOICE)
+        self.assertGreater(len(Request(first).extra.encode()), 500_000)
+        sid, msg = self.call(first)
+        catalog = self.sent()["tools"]
+        self.assertEqual(len(catalog), 100)
+        self.assertEqual(catalog[-1]["cache_control"]["type"], "ephemeral")
+        self.assertTrue(catalog[-1]["strict"])
+        call = msg["content"][0]
+        self.assertEqual(call["name"], "lookup")
+        self.assertEqual(call["input"], {"id": "42"})
+        self.assertEqual(self.sent()["tool_choice"]["name"], "mcp__slot__lookup")
+        result = {"type": "tool_result", "tool_use_id": call["id"], "content": "done"}
+        _, reply = self.call(
+            req([result], tools=tools, tool_choice={"type": "none"}), sid=sid
+        )
+        self.assertEqual(reply["content"][0]["text"], "result: done")
+        self.assertEqual(self.sent()["tool_choice"]["type"], "none")
+        self.assertEqual(self.sent()["tools"], catalog)
+        self.assertEqual(self.wire.call_count, 2)
+
+    def test_named_strict_tool_and_image_result_then_auto(self):
+        strict = {**TOOL, "strict": True}
+        tools = [{**TOOL, "name": "other"}, strict]
+        sid, reply = self.call(
+            req("lookup batch", tools=tools, tool_choice=CHOICE, temperature=0.21)
+        )
+        calls = [b for b in reply["content"] if b["type"] == "tool_use"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "lookup")
+        self.assertTrue(self.sent()["tools"][1]["strict"])
+        self.assertEqual(self.sent()["tool_choice"]["name"], "mcp__slot__lookup")
+        self.assertEqual(self.sent()["thinking"], {"type": "disabled"})
+        result = {
+            "type": "tool_result",
+            "tool_use_id": calls[0]["id"],
+            "content": [{"type": "text", "text": "attached"}, IMAGE],
+        }
+        pid = self.server.saved[sid].terminal.process.pid
+        _, last = self.call(
+            req([result], tools=tools, tool_choice={"type": "none"}, temperature=0.82),
+            sid=sid,
+        )
+        self.assertEqual(last["stop_reason"], "end_turn")
+        self.assertEqual(self.server.saved[sid].terminal.process.pid, pid)
+        self.assertEqual(self.sent()["tool_choice"], {"type": "none"})
+        self.assertEqual(self.sent()["temperature"], 0.82)
+        self.assertIn(PNG, json.dumps(self.sent()["messages"]))
+        self.assertEqual(self.wire.call_count, 2)
+
+    def test_allowed_tool_subset_can_return_to_auto_in_both_protocols(self):
+        for path in ("chat/completions", "responses"):
+            chat = path == "chat/completions"
+            functions = [
+                {"name": n, "parameters": TOOL["input_schema"]}
+                for n in ("other", "lookup")
+            ]
+            tools = [
+                {"type": "function", "function": f}
+                if chat
+                else {"type": "function", **f}
+                for f in functions
+            ]
+            prompt = "call permitted function"
+            selector = {"function": {"name": "lookup"}} if chat else {"name": "lookup"}
+            limit = {"mode": "required", "tools": [{"type": "function", **selector}]}
+            choice = {
+                "type": "allowed_tools",
+                **({"allowed_tools": limit} if chat else limit),
+            }
+            first = {"messages": [user(prompt)]} if chat else {"input": prompt}
+            base = {"model": "sonnet", "tools": tools}
+            sid, start = self.call({**base, **first, "tool_choice": choice}, path)
+            self.assertEqual(
+                [t["name"] for t in self.sent()["tools"]], ["mcp__slot__lookup"]
+            )
+            if chat:
+                assistant = start["choices"][0]["message"]
+                call = assistant["tool_calls"][0]
+                self.assertEqual(call["function"]["name"], "lookup")
+                out = {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": "delivered",
+                }
+                follow = {"messages": [user(prompt), assistant, out]}
+            else:
+                call = next(v for v in start["output"] if v["type"] == "function_call")
+                self.assertEqual(call["name"], "lookup")
+                follow = {
+                    "previous_response_id": start["id"],
+                    "input": [
+                        {
+                            "type": "function_call_output",
+                            "call_id": call["call_id"],
+                            "output": "delivered",
+                        }
+                    ],
+                }
+            actual, final = self.call({**base, **follow, "tool_choice": "auto"}, path)
+            self.assertEqual(sid, actual)
+            self.assertIn("result: delivered", json.dumps(final))
+            self.assertEqual(
+                {t["name"] for t in self.sent()["tools"]},
+                {"mcp__slot__lookup", "mcp__slot__other"},
+            )
+
+    def test_options_hit_the_model_and_clear_on_reuse(self):
+        sid, _ = self.call(
+            req(
+                "sample",
+                temperature=0.12,
+                top_p=0.82,
+                top_k=17,
+                stop_sequences=["#end"],
+                thinking={"type": "enabled", "budget_tokens": 1555},
+                service_tier="standard_only",
+                speed="standard",
+                cache_control={"type": "ephemeral", "ttl": "5m"},
+                context_management={"edits": []},
+            )
+        )
+        pid = self.server.saved[sid].terminal.process.pid
+        b = self.sent()
+        self.assertEqual(b["thinking"]["budget_tokens"], 1555)
+        self.assertEqual(b["top_p"], 0.82)
+        self.assertEqual(b["top_k"], 17)
+        self.assertEqual(b["service_tier"], "standard_only")
+        self.assertEqual(b["speed"], "standard")
+        self.assertEqual(b["cache_control"]["ttl"], "5m")
+        self.assertEqual(b["context_management"], {"edits": []})
+        self.assertEqual(b["temperature"], 0.12)
+        self.call(req("second"), sid=sid)
+        self.assertEqual(pid, self.server.saved[sid].terminal.process.pid)
+        self.assertNotIn("budget_tokens", self.sent().get("thinking", {}))
+        for field in (
+            "temperature",
+            "top_k",
+            "top_p",
+            "stop_sequences",
+            "cache_control",
+            "service_tier",
+            "speed",
+        ):
+            self.assertNotIn(field, self.sent())
+        self.assertEqual(self.wire.call_count, 2)
+
+    def test_stop_sequence_and_cache_breakpoint(self):
+        data = {
+            "type": "text",
+            "text": "abc<end>next",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        }
+        _, reply = self.call(req([data], stop_sequences=["next", "<end>"]))
+        self.assertEqual(reply["content"][0]["text"], "echo: abc")
+        self.assertEqual(reply["stop_reason"], "stop_sequence")
+        self.assertEqual(reply["stop_sequence"], "<end>")
+        self.assertEqual(
+            self.sent()["messages"][0]["content"][0]["cache_control"]["ttl"], "1h"
+        )
+        _, stream = self.call(
+            req("another<end>next", stop_sequences=["<end>"], stream=True)
+        )
+        self.assertEqual(stream[-2]["delta"]["stop_sequence"], "<end>")
+
+    def test_json_schema_stream_and_invalid_reply(self):
+        b = req("contract", output_config={"format": FORMAT, "effort": "high"})
+        sid, reply = self.call(b)
+        self.assertEqual(json.loads(reply["content"][0]["text"]), {"answer": "offline"})
+        self.assertEqual(self.sent()["output_config"]["effort"], "high")
+        self.assertEqual(self.sent()["output_config"]["format"], FORMAT)
+        _, events = self.call({**b, "stream": True}, sid=sid)
+        value = "".join(
+            e["delta"]["text"] for e in events if e["type"] == "content_block_delta"
+        )
+        self.assertEqual(json.loads(value), {"answer": "offline"})
+        self.wire.return_value = raw_reply('{"answer":42}')
+        self.call(b, expect=502)
+        _, error = self.call({**b, "stream": True}, expect=502)
+        self.assertNotIn("42", json.dumps(error))
+        self.assertEqual(self.wire.call_count, 4)
+
+    def test_container_and_task_settings_are_cleared_on_the_next_turn(self):
+        budget = {"type": "tokens", "total": 15000, "remaining": 12345}
+        container = {
+            "id": "container_demo",
+            "skills": [{"type": "anthropic", "skill_id": "pdf", "version": "latest"}],
+        }
+        settings = {"effort": "high", "task_budget": budget}
+        sid, first = self.call(
+            req("container request", container=container, output_config=settings)
+        )
+        self.assertEqual(self.sent()["container"], container)
+        self.assertEqual(self.sent()["output_config"]["task_budget"], budget)
+        self.assertEqual(self.sent()["output_config"]["effort"], "high")
+        self.assertEqual(first["id"][:4], "msg_")
+        diag = {"previous_message_id": first["id"]}
+        self.call(
+            req("follow-up", diagnostics=diag, output_config={"effort": "high"}),
+            sid=sid,
+        )
+        self.assertNotIn("container", self.sent())
+        self.assertNotIn("task_budget", self.sent().get("output_config", {}))
+        self.assertEqual(self.sent()["diagnostics"], diag)
+
+    def test_local_reference_and_pattern_validate_outside_the_worker(self):
+        schema = {
+            "type": "object",
+            "$defs": {"obj": {"type": "string", "pattern": "^offline$"}},
+            "properties": {"answer": {"$ref": "#/$defs/obj"}},
+            "required": ["answer"],
+        }
+        b = req(
+            "local references",
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+        self.wire.return_value = raw_reply('{"answer":"offline"}')
+        self.call(b)
+        self.wire.return_value = raw_reply('{"answer":"wrong"}')
+        self.call(b, expect=502)
+
+    def test_long_mcp_tool_name_roundtrips_without_truncation(self):
+        first = "mcp__local__" + "x" * 60
+        name = first + "y"
+        tools = [{**TOOL, "name": n} for n in (first, name)]
+        sid, response = self.call(
+            req("call it", tools=tools, tool_choice={"type": "tool", "name": name})
+        )
+        visible = response["content"][0]
+        self.assertEqual(visible["name"], name)
+        wire = self.sent()
+        names = {t["name"] for t in wire["tools"]}
+        self.assertEqual(len(names), 2)
+        self.assertTrue(all(len(n) <= 64 for n in names))
+        self.assertIn(wire["tool_choice"]["name"], names)
+        result = {
+            "type": "tool_result",
+            "tool_use_id": visible["id"],
+            "content": "match",
+        }
+        _, final = self.call(req([result], tools=tools), sid=sid)
+        self.assertEqual(final["content"][0]["text"], "result: match")
+
+    def test_wrong_named_call_is_never_published(self):
+        self.wire.return_value = (
+            {
+                "type": "tool_use",
+                "id": "toolu_mismatch",
+                "name": "mcp__slot__other",
+                "input": {},
+            },
+            [{"type": "input_json_delta", "partial_json": '{"id":"42"}'}],
+            "tool_use",
+        )
+        _, error = self.call(
+            req(tools=[TOOL, {**TOOL, "name": "other"}], tool_choice=CHOICE), expect=502
+        )
+        self.assertNotIn("toolu_", json.dumps(error))
+        self.assertEqual(self.wire.call_count, 1)
+
+    def test_early_refusal_has_no_side_effect(self):
+        self.call(
+            req(
+                [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": "http://127.0.0.1/private"},
+                    }
+                ]
+            ),
+            expect=400,
+        )
+        self.call(
+            req(tools=[TOOL], tool_choice={"type": "tool", "name": "absent"}),
+            expect=400,
+        )
+        self.call(
+            req(
+                output_config={
+                    "format": {"type": "json_schema", "schema": {"type": "bogus"}}
+                }
+            ),
+            expect=400,
+        )
+        self.wire.assert_not_called()

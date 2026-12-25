@@ -1,0 +1,238 @@
+# Orbit 独立部署指南
+
+在一套面板里管理本机 Docker 槽和已登记机器上的 Docker、KVM 槽。新建 Claude 槽后，在槽内终端打开原版 Claude Code，使用授权账号登录。面板的槽位 Key 用于 API 请求。源码不包含官方程序、用户数据或登录凭证。参阅 [Linux 终端槽](../../terminal/linux/README.md)、[KVM 终端槽](../../terminal/kvm/README.md) 和 [许可](../../LICENSE)。
+
+## 1. 规划独立目录和两个控制器
+
+本例使用 Linux x86_64、systemd、Python 3.11+、Docker 和支持 `env_file.format: raw` 的 Compose。以 `/data/vm2api-fork-cc` 为部署根目录。可改为自己的短绝对路径，同步替换两个服务模板中的路径和下文 `ROOT`，禁止符号链接。下文 `panel.example.org` 仅为示例，请统一替换为自己的 HTTPS 域名。
+
+| 进程 | 仅监听本机 | 负责范围 | 持久化目录 |
+| --- | --- | --- | --- |
+| `vm2api-orbit-worker.service` | 25775 | 本机 Docker | `state/slots` |
+| `vm2api-orbit` | 25776 | 网关、面板、API、节点登记及 SSH 桥接 | `state/data`、`state/store`、`state/vms` |
+| `vm2api-orbit-pg` | 25777 | PostgreSQL | `state/pg` |
+| `vm2api-orbit-cluster-worker.service` | 25778 | 登记节点的 Docker 和 KVM，支持通过探测的本机 KVM | `state/cluster-slots` 和目标机 Docker 命名卷 |
+
+网关通过两个私有回环端口管理槽。浏览器只访问 HTTPS 站点。不要对外开放这些端口、Docker 端口或槽内管理接口。两个控制器各自持有 Docker 管理权限，仅在可信主机上运行。默认 Compose **不挂载宿主 Docker 套接字到网关**，容器内本机 KVM 探测可能不可用。需要使用同一台物理机的 KVM 时，可按第 6 节将它作为独立 SSH 节点登记。
+
+以下命令从源码仓库根目录执行，用于全新安装。先检查端口、容器名、网络名、systemd 单元名和目录未被占用。不要复用其他部署的数据、数据库或控制令牌。
+
+```sh
+set -eu
+umask 077
+ROOT=/data/vm2api-fork-cc
+DEPLOY=deploy/terminal-linux
+mkdir -m 700 "$ROOT"
+mkdir -p "$ROOT"/config/worker "$ROOT"/release/bin "$ROOT"/release/web
+for name in slots cluster-slots data store vms pg; do mkdir -p "$ROOT/state/$name"; done
+install -m 600 "$DEPLOY/compose.yaml" "$ROOT/compose.yaml"
+```
+
+目录由 root 持有，权限 0700。仅新建的空 `state/pg` 按所选 PostgreSQL 镜像的 postgres UID 和 GID 设置属主。两个基础镜像见 [compose.yaml](compose.yaml)，配置 `pull_policy: never`，需事先在本机准备并核对来源。部署数据、私有镜像、构建目录及密钥均须留在 Git 和公开发布包之外。
+
+## 2. 构建同一版本的网关、页面和终端
+
+使用本机 Linux x86_64 工具链编译。以下步骤假设 Cargo 使用各工作区默认的 `target` 目录。若在独立构建机运行，将产物按相同目录结构安装到部署机。
+
+```sh
+cargo build --locked --release -p gateway-bin --bin kin-gateway
+cargo build --locked --release --manifest-path terminal/rust-host/Cargo.toml
+cargo build --locked --release --manifest-path terminal/rust-guest/Cargo.toml
+(
+  cd web
+  pnpm install --frozen-lockfile
+  VITE_PANEL_BASE=/orbit VITE_TERMINAL_PLATFORM=linux VITE_TERMINAL_KVM=1 pnpm run build
+)
+install -m 755 target/release/kin-gateway "$ROOT/release/bin/"
+install -m 755 terminal/rust-host/target/release/kin-terminal-host "$ROOT/release/bin/"
+cp -R VERSION migrations "$ROOT/release/"
+cp -R web/dist "$ROOT/release/web/"
+mkdir -p "$ROOT/release/terminal/slot"
+cp terminal/*.py "$ROOT/release/terminal/"
+cp -R terminal/vendor "$ROOT/release/terminal/"
+cp terminal/slot/official.py "$ROOT/release/terminal/slot/"
+```
+
+`VITE_TERMINAL_KVM=1` 打开目标节点和运行形态选择。原版命令行程序由使用者通过授权渠道准备。`terminal/verify_release.py` 以 GnuPG 复核仓库中的官方签名清单，随后用清单核对实际文件。示例中 `CLAUDE_LINUX_X64` 指向准备好的 Linux x64 程序。只复制程序本身。
+
+```sh
+python3 -B terminal/verify_release.py
+python3 -IB - "$CLAUDE_LINUX_X64" <<'PY'
+import hashlib, json, pathlib, sys
+pin = json.loads(pathlib.Path("terminal/release/manifest.json").read_bytes())["platforms"]["linux-x64"]
+binary = pathlib.Path(sys.argv[1])
+with binary.open("rb") as stream:
+    if binary.stat().st_size != pin["size"] or hashlib.file_digest(stream, "sha256").hexdigest() != pin["checksum"]:
+        raise SystemExit("Claude Code 文件与官方清单不匹配")
+PY
+install -o 32271 -g 32271 -m 500 "$CLAUDE_LINUX_X64" "$ROOT/release/bin/claude"
+```
+
+### 三种镜像用途不同
+
+| 构建文件 | 用途 | 镜像标记 |
+| --- | --- | --- |
+| `linux/Dockerfile` | 本机 Docker，启动时只读挂载原版程序 | `vm2api.terminal.guest=1` |
+| `cluster/Dockerfile` | 已登记的 Docker 节点，自带程序和管理入口 | `vm2api.terminal.cluster=1` |
+| `kvm/Dockerfile` | 受限容器托管 QEMU 来宾，内置独立内核和原版程序 | `vm2api.terminal.kvm=1` |
+
+以下为**私有构建**，准备系统依赖可能需要联网。只构建 Linux amd64 单平台镜像。现代 BuildKit 可用 `BUILDX_NO_DEFAULT_ATTESTATIONS=1` 关闭额外证明清单，避免导出的归档包含多个平台或清单。保留各自的 `Dockerfile.dockerignore`。只向获授权的自管机器传送这些镜像。
+
+```sh
+CTX=$(mktemp -d "$ROOT/build-XXXXXXXX")
+mkdir "$CTX/slot"
+cp -R terminal/linux terminal/cluster terminal/kvm "$CTX/"
+cp terminal/slot/*.py "$CTX/slot/"
+install -m 755 terminal/rust-guest/target/release/kin-terminal-guest "$CTX/slot/"
+install -m 500 "$ROOT/release/bin/claude" "$CTX/slot/claude"
+(
+  cd "$CTX"
+  export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+  docker build -f linux/Dockerfile -t vm2api/terminal-slot:va5 .
+  docker build -f cluster/Dockerfile -t orbit-terminal-cluster:local .
+  docker build -f kvm/Dockerfile -t orbit-terminal-kvm:local .
+)
+docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false vm2api-orbit-guests
+```
+
+本机控制器沿用兼容标签 `vm2api/terminal-slot:va5`。投产时建议将服务中的 `SLOT_DOCKER_IMAGE` 固定为本机镜像的完整 `sha256:…` ID。集群控制器根据独立命名空间分配网络和卷，首次启槽时按固定 ID 检查目标机器，缺少才校验、传送并加载私有归档。
+
+## 3. 离线准备集群镜像和控制令牌
+
+[prepare_cluster.py](prepare_cluster.py) 使用 Python 标准库。用 root 运行，下面两种初始化方式**只选一种**。不会拉取镜像、连接 SSH、写入已存在的集群目录或覆盖已有私有配置。
+
+**方式 A** 在部署机已有两种集群镜像时，按上文标签查询不可变 ID，导出并校验。
+
+```sh
+python3 -IB "$DEPLOY/prepare_cluster.py" --root "$ROOT"
+```
+
+可加 `--docker-image` 或 `--kvm-image` 指定镜像名或 ID。工具只连接 `unix:///run/docker.sock`，支持 `--docker-cli /opt/docker-cli/docker` 指定另一份可信 CLI，并兼容旧式 `docker inspect --type image`、`docker save`。运行期两个服务默认依赖 `/usr/bin/docker`，请确认其与本机及登记节点的 Docker Engine API 均兼容。如果需要为某个服务单独指定兼容版本，可通过该服务的 systemd 覆盖配置设置 `BindReadOnlyPaths=/opt/docker-cli/docker:/usr/bin/docker`，再重载并核对服务内的实际版本。
+
+**方式 B** 构建机与部署机分离时，在构建机创建私有的离线归档目录。按 ID 导出，避免加载时覆盖目标节点的同名镜像标签。
+
+```sh
+BUNDLE=$(mktemp -d)
+docker save "$(docker image inspect --format '{{.Id}}' orbit-terminal-cluster:local)" > "$BUNDLE/docker.tar"
+docker save "$(docker image inspect --format '{{.Id}}' orbit-terminal-kvm:local)" > "$BUNDLE/kvm.tar"
+(cd "$BUNDLE" && sha256sum docker.tar kvm.tar)
+```
+
+将两个未压缩 tar 安全转至部署机并通过独立可信渠道核对 SHA-256。下面 `BUNDLE` 指向部署机的私有归档目录。此步骤无需访问 Docker。另行准备本机 Docker 镜像与上文两个 Compose 基础镜像。
+
+```sh
+python3 -IB "$DEPLOY/prepare_cluster.py" --root "$ROOT" --archives "$BUNDLE"
+```
+
+两种方式生成相同的私有结构。脚本先验证单镜像、平台、角色标签、config ID 和归档 SHA-256。存在 OCI 索引时还核对清单及镜像层的摘要和长度，支持传统 config ID、manifest ID 和单平台上层索引 ID。镜像来源真实性需由部署者核实。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `config/worker/cluster-key` | 集群控制器独立的随机令牌，权限 0600，不打印 |
+| `state/cluster-slots/cluster.json` | 随机 16 位十六进制 `namespace`、`bridges` 和两份 `images` 元数据 |
+| `state/cluster-slots/images/{docker,kvm}.tar` | 每份记录绝对 `archive` 路径、整包 `sha256` 和允许的 `ids` |
+
+默认 `bridges=/data/vm2api-fork-cc/state/data/cluster`，对应网关内 `/opt/vm2api/data/cluster`。网关会为登记的节点创建 `<节点 ID>/docker.sock`。宿主侧 Unix 套接字完整路径必须短于 108 字节。不能把桥接目录指向其他部署。
+
+复核已安装的包可重复运行以下命令，不访问 Docker。脚本拒绝覆盖已有集群配置、密钥或运行状态。升级时请保留同一命名空间与节点绑定，先备份，使用独立暂存目录核验新归档，再安排受控切换。
+
+```sh
+python3 -IB "$DEPLOY/prepare_cluster.py" --root "$ROOT" --verify
+```
+
+## 4. 配置网关及本机控制器
+
+为本机控制器单独生成 43 字符 base64url 令牌。以下独占写入仅用于首次安装。两个服务各自读取 `VM2API_TERMINAL_PORT` 和 `VM2API_TERMINAL_SECRET_FILE`，端口和令牌均须不同。仅网关同时使用带 `CLUSTER` 的第二组变量，Compose 已只读挂载整个 `config/worker`。
+
+```sh
+python3 -IB - "$ROOT/config/worker/key" <<'PY'
+import secrets, sys
+with open(sys.argv[1], "x", encoding="ascii") as out:
+    out.write(secrets.token_urlsafe(32) + "\n")
+PY
+```
+
+两个环境文件均由 root 持有，权限 0600。把所有尖括号占位符替换为独立随机值，数据库密码使用 URL 安全字符。不要在公开日志中输出完整配置。保留 `SLOT_RESERVE_NATIVE=0`，不导入个人 Key。
+
+`config/pg.env`
+
+```dotenv
+POSTGRES_USER=orbit
+POSTGRES_PASSWORD=<db-password>
+POSTGRES_DB=orbit
+```
+
+`config/gateway.env`
+
+```dotenv
+KIN_PROJECT_ROOT=/opt/vm2api
+KIN_DATA_DIR=/opt/vm2api/data
+KIN_ROUTING_FILE=/opt/vm2api/data/routing.json
+VM2API_DB_DRIVER=postgres
+DATABASE_URL=postgresql://orbit:<db-password>@127.0.0.1:25777/orbit
+HOST=127.0.0.1
+PORT=25776
+VM2API_REDIS_DISABLED=1
+REDIS_STATE_DISABLED=1
+KIN_EXECUTION_BOARD=local
+VM2API_ADMIN_USER=admin
+VM2API_ADMIN_PASSWORD=<unique-admin-password>
+VM2API_DB_SECRET=<unique-db-secret>
+VM2API_API_KEY=<unique-master-key>
+PUBLIC_BASE_URL=https://panel.example.org/orbit
+VM2API_TERMINAL_RUNTIME=linux-docker
+VM2API_TERMINAL_ORIGIN=https://panel.example.org
+VM2API_TERMINAL_PORT=25775
+VM2API_TERMINAL_SECRET_FILE=/run/cc-private/key
+VM2API_TERMINAL_CLUSTER_PORT=25778
+VM2API_TERMINAL_CLUSTER_SECRET_FILE=/run/cc-private/cluster-key
+RUST_LOG=warn
+```
+
+若只需要本机 Docker，省略集群镜像、集群控制器及第 3 节，构建前端时不设 `VITE_TERMINAL_KVM`，同时去掉两项 `VM2API_TERMINAL_CLUSTER_*`。只配置其中一项也会启用分流。双控制器下，`slot` 到 `slot4999` 归本机，`slot5000` 到 `slot9999` 归集群。从单控制器升级前先检查现有本机编号是否与集群范围冲突，有冲突请先规划迁移。已有集群槽时不要直接切回单控制器。
+
+## 5. 启动与 HTTPS 入口
+
+如果调整了部署路径或本机镜像 ID，请在安装前修改私有副本。仅在新部署、目标单元尚不存在时执行。网关和控制器使用同一套源码版本。
+
+```sh
+for unit in vm2api-orbit-worker.service vm2api-orbit-cluster-worker.service; do
+  test ! -e "/etc/systemd/system/$unit"
+  install -m 644 "$DEPLOY/$unit" /etc/systemd/system/
+done
+systemctl daemon-reload
+systemctl enable --now vm2api-orbit-worker.service vm2api-orbit-cluster-worker.service
+(cd "$ROOT" && docker compose -p vm2api-orbit config --quiet && docker compose -p vm2api-orbit up -d)
+```
+
+先检查两个服务状态、本机网关 `http://127.0.0.1:25776/healthz`、未带授权的 `/api/panel/terminal-slots` 和 `/v1/models`。后两项应返回 401。确认网关、数据库和控制端口只在回环地址可达。
+
+将 [orbit-map.inc](orbit-map.inc) 包含在 Nginx `http` 层，将已替换域名的 [orbit.inc](orbit.inc) 包含在目标域名的 `server` 层。若站点没有 `$connection_upgrade` 映射，在 `http` 层添加一次。
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '' close;
+}
+```
+
+入口需透传 Host、Origin 和 WebSocket Upgrade，允许长连接并关闭响应缓冲。HTTPS 在前置入口终止时，确保外部请求无法绕过入口直接访问明文监听器。`nginx -t` 通过后再平滑加载。
+
+- 面板入口 `https://panel.example.org/orbit/cc#/vm?platform=claude`。静态资源、面板接口和终端 WebSocket 均使用 `/orbit` 前缀。
+- Anthropic 兼容客户端的 Base URL 为 `https://panel.example.org/orbit`，OpenAI 兼容客户端通常为 `https://panel.example.org/orbit/v1`。按客户端约定只拼接一次 `/v1`。各槽使用各自的 API Key。
+- 登录 Cookie 为 `orbit_panel_token`，仅限 `/orbit/`。存储键和 Cookie 按路径分开可防止日常串号。同源路径仍共享浏览器安全边界，站点下的其他应用也必须可信。
+
+## 6. 登记机器与验收
+
+1. 在「集群」选择「接入 VPS」，填写获授权的 SSH 连接，独立核对主机指纹后登记。目标需为 Linux x86_64，具有可用的 Docker Engine。SSH 会话须允许将 Unix 套接字转发至目标的 `/var/run/docker.sock`，连接账号需获准访问该套接字。此权限可控制目标宿主，只能交给可信管理员。请勿启用公网 Docker TCP 端口。
+2. 从节点操作栏或 Claude 列表新建槽，选择目标机器。页面通过 `GET /api/panel/cluster/nodes` 读取已登记的节点。远端预检调用 `POST /api/panel/cluster/nodes/<id>/preflight`，携带 `{"kernel":"orbit-terminal","runtime_type":"docker"}` 或对应的 `"kvm"`。不需要老式虚拟机镜像预置步骤。上文路径以网关为基准，外部访问加 `/orbit`。
+3. 本机默认选 Docker。KVM 只在探测通过的节点上启用。本机要求 `GET /api/panel/vms/create-options` 返回 `kvm.ok=true` 和 `kvm.accel="kvm"`。登记机器需有可访问的 `/dev/kvm`，云主机还需支持嵌套虚拟化。来宾默认 3 GiB 内存、2 核、12 GiB 磁盘，另预留约 640 MiB 运行开销。KVM 使用独立 Linux 内核，Docker 共享宿主内核。
+4. 先用「离线演示」验证本机 Docker、登记机器的 Docker 和 KVM。新建提交到 `POST /api/panel/vms/create`，使用 `name`、`mode`、`runtime_type`，远端加已登记的 `node_id`。仅 KVM 可加 `machine`，如 `{"memory":"3g","vcpus":2,"disk_gb":12}`。首次传包和引导可能需要数分钟。确认列表中的节点、运行形态和槽位编号正确，KVM 在就绪时应报告 `kvm_enabled=true`。核对 API 流式响应、用量、会话恢复、终端断开和停止后重启。
+5. 原版模式 `native` 的「已就绪」只表示启动和完整性检查通过。请在该槽终端使用原版 Claude Code 登录。`deepseek` 模式还需提供 `upstream_key`，停止后重启须重新填写。只接入本人或已获明确授权的账户。
+
+### 异常与回退
+
+- 列表响应带 `x-terminal-cluster-unavailable: 1` 时仅显示本机槽。先检查第二个服务、独立端口和控制令牌，再查看节点连接状态。不要根据临时列表重新分配编号或删除卷。
+- 镜像阶段失败时复核 `--verify`、目标可用磁盘、CLI 与 Engine API 版本。SSH 桥、节点 ID 或 Docker Engine 身份不符时先恢复原登记关系。不会自动改投其他机器或将 KVM 降级为 Docker。
+- 备份前结束请求和交互终端，正常停槽。保留两个控制器的状态、命名空间、令牌、网关数据库和目标 Docker 命名卷。移除登记记录不会替你清空来宾磁盘。若需撤回对外入口，撤掉这套独立的 Nginx include，保留原有数据和配置。
+- 仓库根目录运行 `python3 -IB -m unittest discover -s deploy/terminal-linux -p 'test_*.py' -v` 可离线验证归档、配置兼容及拒绝覆盖行为。真实 SSH、Docker 和硬件虚拟化需在部署机器单独验收。

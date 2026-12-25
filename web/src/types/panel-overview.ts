@@ -114,6 +114,14 @@ export type RequestLogStats = {
 }
 
 export type Dashboard = {
+  db_totals?: {
+    requests?: number
+    input_tokens?: number
+    output_tokens?: number
+    cache_read_tokens?: number
+    cache_creation_tokens?: number
+    cache_hit_rate?: number | null
+  }
   vms?: Vm[]
   summary?: Record<string, unknown>
   gateway_stats?: Record<string, unknown>

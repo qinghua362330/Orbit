@@ -1,7 +1,7 @@
 {
-  "name": "vm2api",
+  "name": "orbit",
   "private": true,
-  "description": "VM-fidelity subscription-to-API gateway",
+  "description": "Orbit — Claude Code in Docker and KVM, with Rust terminals and per-slot API access",
   "type": "module",
   "scripts": {
     "test": "npm run test:rust && npm run test:repo",

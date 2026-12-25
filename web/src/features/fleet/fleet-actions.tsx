@@ -1,4 +1,11 @@
-import { lazy, Suspense, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import {
   useMutation,
   useQuery,
@@ -16,9 +23,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { isTerminalPanel, terminalListKey } from '@/features/vm/terminal-slots'
 import type { FleetDialogKind } from './fleet-dialogs'
 
 // 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
@@ -53,6 +62,8 @@ function errorText(value: unknown): string {
 
 async function invalidateFleet(qc: QueryClient) {
   await Promise.all([
+    qc.invalidateQueries({ queryKey: terminalListKey }),
+    qc.invalidateQueries({ queryKey: ['panel', 'terminal-usage'] }),
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
@@ -65,15 +76,38 @@ async function invalidateFleet(qc: QueryClient) {
   ])
 }
 
+// 页头只观察槽位页已加载的三份清单，不额外发请求或延长轮询。
+function useTerminalOnly(qc: QueryClient, onVmPage: boolean) {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      if (!onVmPage) return () => {}
+      return qc.getQueryCache().subscribe((event) => {
+        if (event.type === 'updated' || event.type === 'removed') notify()
+      })
+    },
+    [onVmPage, qc]
+  )
+  const snapshot = () =>
+    onVmPage &&
+    isTerminalPanel() &&
+    Array.isArray(qc.getQueryData(terminalListKey)) &&
+    !qc.getQueryData(vmsListQueryOptions().queryKey)?.items?.length &&
+    !qc.getQueryData(geminiInventoryOptions().queryKey)?.environments?.length
+  return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
+
 export function FleetActions({
   onRefresh,
+  isVmPage = false,
 }: {
   onRefresh?: (qc: QueryClient) => Promise<void> | void
+  isVmPage?: boolean
 } = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
+  const terminalOnly = useTerminalOnly(qc, isVmPage)
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
-  const canManage = me.data?.role === 'admin'
+  const canManage = me.data?.role === 'admin' && !terminalOnly
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
   const [opened, setOpened] = useState(false)
   const openDialog = (kind: FleetDialogKind) => {

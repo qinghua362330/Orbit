@@ -42,7 +42,7 @@ export function AppTitle({ version }: { version?: string }) {
           <Link
             to='/overview'
             onClick={() => setOpenMobile(false)}
-            aria-label='vm2api 概览'
+            aria-label='Orbit 概览'
             className='flex min-w-0 flex-1 items-center gap-2.5 rounded-lg outline-hidden focus-visible:ring-2 focus-visible:ring-sidebar-ring'
           >
             <span className='grid size-10 shrink-0 place-items-center rounded-xl bg-slate-950 text-white shadow-md ring-1 ring-cyan-500/35 group-data-[collapsible=icon]:size-8'>
@@ -53,7 +53,7 @@ export function AppTitle({ version }: { version?: string }) {
             </span>
             <span className='grid min-w-0 leading-tight group-data-[collapsible=icon]:hidden'>
               <span className='truncate text-base font-bold tracking-tight'>
-                vm2api
+                Orbit
               </span>
               <span className='truncate text-xs text-sidebar-foreground/60'>
                 管理台
@@ -70,7 +70,7 @@ export function AppTitle({ version }: { version?: string }) {
               href={REPO_URL}
               target='_blank'
               rel='noreferrer'
-              title='github.com/dofastted/vm2api'
+              title='github.com/qinghua362330/Orbit'
               className={cn(CHIP_CLASS, CHIP_LINK_CLASS, CHIP_PAIR_CLASS)}
             >
               <IconGithub aria-hidden className='size-4 shrink-0' />

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "routes": [
+    {"method":"GET","path":"/api/panel/terminal-slots","group":"panel","status":"ported"},
+    {"method":"POST","path":"/api/panel/terminal-slots","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/key","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/snapshot","group":"panel","status":"ported"},
+    {"method":"POST","path":"/api/panel/terminal-slots/:id/start","group":"panel","status":"ported"},
+    {"method":"POST","path":"/api/panel/terminal-slots/:id/stop","group":"panel","status":"ported"},
+    {"method":"POST","path":"/api/panel/terminal-slots/:id/ticket","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/runtime","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/models","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/slots","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/sessions","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/usage","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/overview","group":"panel","status":"ported"},
+    {"method":"WS","path":"/api/panel/terminal-slots/:id/ws","group":"panel","status":"ported"}
+  ]
+}

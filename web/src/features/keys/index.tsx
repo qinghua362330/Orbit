@@ -72,7 +72,7 @@ import {
 import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
 import type { KeyDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
-import { KEY_PLATFORM_LABELS, keyScopeView } from './key-scope'
+import { KEY_PLATFORM_LABELS, isTerminalKeyId, keyScopeView } from './key-scope'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
 const KeyStatsDialog = lazy(() =>
@@ -94,11 +94,13 @@ type Editor = {
   name: string
 }
 
-export type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
+export type ScopeFilter =
+  'any' | 'all' | 'scoped' | 'terminal' | 'image' | 'legacy'
 export const SCOPE_FILTERS: [ScopeFilter, string][] = [
   ['any', '所有范围'],
   ['all', '全部可用'],
   ['scoped', '指定范围'],
+  ['terminal', '终端专属'],
   ['image', '生图专属'],
   ['legacy', '旧配置'],
 ]
@@ -133,7 +135,7 @@ export type KeyActions = {
   onStats: (trigger: HTMLElement | null) => void
   onToggle: (trigger: HTMLElement | null) => void
   onReset: (trigger: HTMLElement | null) => void
-  onDelete: (trigger: HTMLElement | null) => void
+  onDelete?: (trigger: HTMLElement | null) => void
 }
 
 export type KeysView = {
@@ -212,7 +214,8 @@ export function KeysPage({
   const needle = search.trim().toLowerCase()
   const shown = keys.filter(
     (k) =>
-      (k.name || k.id).toLowerCase().includes(needle) &&
+      ((k.name || k.id).toLowerCase().includes(needle) ||
+        (isTerminalKeyId(k.id) && k.id.toLowerCase().includes(needle))) &&
       (filter === 'any' || filterKind(k, isAdmin) === filter)
   )
   const rotating = keys.find((k) => k.id === rotateId) || null
@@ -427,7 +430,9 @@ export function KeysPage({
       })
     },
     onReset: (el) => askConfirm(setResetId, k.id, el),
-    onDelete: (el) => askConfirm(setDelId, k.id, el),
+    onDelete: isTerminalKeyId(k.id)
+      ? undefined
+      : (el) => askConfirm(setDelId, k.id, el),
   })
 
   const dialogs = (
@@ -752,6 +757,8 @@ function KeyRow({
 }: { item: ApiKeyItem; isAdmin: boolean } & KeyActions) {
   const moreRef = useRef<HTMLButtonElement>(null)
   const active = item.status !== 'disabled'
+  const terminal = isTerminalKeyId(item.id)
+  const secretDisabled = busy || (terminal && !active)
   const expiry = keyExpiryText(item)
   const pct = keyQuotaPct(item)
   const conc = Number(item.max_concurrency || 0)
@@ -786,7 +793,7 @@ function KeyRow({
           {[
             conc ? `${conc} 并发` : '并发不限',
             rpm ? `RPM ${rpm}` : 'RPM 不限',
-            item.key_mode === 'image_only' ? '' : models.text,
+            item.key_mode === 'image_only' || terminal ? '' : models.text,
           ]
             .filter(Boolean)
             .join(' · ')}
@@ -831,7 +838,7 @@ function KeyRow({
               variant='ghost'
               aria-label={`复制密钥 ${keyLabel}`}
               loading={copying}
-              disabled={busy}
+              disabled={secretDisabled}
               onClick={onCopy}
             >
               <Copy className='size-3.5' aria-hidden='true' />
@@ -843,7 +850,7 @@ function KeyRow({
               variant='ghost'
               aria-label={`换新密钥 ${keyLabel}`}
               loading={rotating}
-              disabled={busy}
+              disabled={secretDisabled}
               onClick={(e) => onRotate(e.currentTarget)}
             >
               <RefreshCw className='size-3.5' aria-hidden='true' />
@@ -882,7 +889,7 @@ function KeyRow({
               {item.revealable ? (
                 <DropdownMenuItem
                   aria-label={`查看密钥 ${keyLabel}`}
-                  disabled={busy}
+                  disabled={secretDisabled}
                   onSelect={onView}
                 >
                   <Eye aria-hidden='true' />
@@ -892,7 +899,7 @@ function KeyRow({
               {item.revealable ? (
                 <DropdownMenuItem
                   aria-label={`换新密钥 ${keyLabel}`}
-                  disabled={busy}
+                  disabled={secretDisabled}
                   onSelect={() => onRotate(moreRef.current)}
                 >
                   <RefreshCw aria-hidden='true' />
@@ -925,15 +932,17 @@ function KeyRow({
                 <RotateCcw aria-hidden='true' />
                 清零配额
               </DropdownMenuItem>
-              <DropdownMenuItem
-                variant='destructive'
-                aria-label={`删除密钥 ${keyLabel}`}
-                disabled={busy}
-                onSelect={() => onDelete(moreRef.current)}
-              >
-                <Trash2 aria-hidden='true' />
-                删除密钥
-              </DropdownMenuItem>
+              {onDelete ? (
+                <DropdownMenuItem
+                  variant='destructive'
+                  aria-label={`删除密钥 ${keyLabel}`}
+                  disabled={busy}
+                  onSelect={() => onDelete(moreRef.current)}
+                >
+                  <Trash2 aria-hidden='true' />
+                  删除密钥
+                </DropdownMenuItem>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -953,6 +962,8 @@ export function ScopeTags({
   isAdmin: boolean
 }) {
   const view = keyScopeView(item, isAdmin)
+  if (view.kind === 'terminal')
+    return <span className={cn(TAG, 'bg-card')}>终端槽位 · {view.slot}</span>
   if (view.kind === 'unknown')
     return (
       <span className='text-xs text-muted-foreground'>范围暂时读不出来</span>

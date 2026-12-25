@@ -405,14 +405,17 @@ pub(super) async fn body(body: Body) -> Result<Value, Box<Response>> {
     })
 }
 
-fn node_id(meta: &RequestMeta) -> Result<String, Box<Response>> {
-    // NODE_RE: `[a-z0-9-]{1,64}`; anything else falls through to the cluster 404.
-    let id = meta.path.split('/').nth(5).unwrap_or("").to_owned();
-    let valid = (1..=64).contains(&id.len())
+/// The native node route and terminal placement use the same id alphabet.
+pub fn valid_node_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
         && id
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if valid {
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn node_id(meta: &RequestMeta) -> Result<String, Box<Response>> {
+    let id = meta.path.split('/').nth(5).unwrap_or("").to_owned();
+    if valid_node_id(&id) {
         Ok(id)
     } else {
         Err(Box::new(cluster_not_found()))
@@ -629,7 +632,7 @@ async fn node_probe(
     json(StatusCode::OK, &ok(v))
 }
 
-async fn node_remove(
+pub async fn node_remove(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
@@ -709,6 +712,26 @@ async fn preflight(
     let id = try_ctx!(node_id(&meta));
     let b = try_ctx!(body(b).await);
     let kernel = try_cluster!(kernel_of(b.get("kernel")));
+    if kernel == "orbit-terminal" {
+        let kvm = match b.get("runtime_type").and_then(Value::as_str) {
+            Some("kvm") => true,
+            Some("docker") => false,
+            _ => {
+                return fail(&ClusterFailure::new(
+                    400,
+                    "invalid_terminal_runtime",
+                    "运行环境只能选择 Docker 或 KVM。",
+                ));
+            }
+        };
+        let Some(machines) = state.p7.as_ref().and_then(|p| p.machines.as_ref()) else {
+            return crate::p7::missing();
+        };
+        return match machines.terminal_preflight(&id, kvm).await {
+            Ok(v) => json(StatusCode::OK, &ok(v)),
+            Err(e) => fail(&ClusterFailure::new(e.status, &e.code, e.message)),
+        };
+    }
     let runtime = runtime_of(b.get("runtime_type"));
     let v = try_cluster!(c.api.preflight(&id, &kernel, &runtime).await);
     json(StatusCode::OK, &ok(v))

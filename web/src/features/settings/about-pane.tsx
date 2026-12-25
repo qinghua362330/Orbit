@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { REPO_URL } from '@/config/repo'
 import { ArrowUpCircle, Copy, ExternalLink, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { linuxTerminals } from '@/lib/deployment'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,6 +27,32 @@ const DEFAULT_UPGRADE_COMMAND =
 const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
 
 export function AboutPane() {
+  return linuxTerminals ? <OrbitAboutPane /> : <UpstreamAboutPane />
+}
+
+function OrbitAboutPane() {
+  const { data } = useQuery(versionQueryOptions())
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Orbit</CardTitle>
+      </CardHeader>
+      <CardContent className='space-y-4 text-sm'>
+        <p>通过 Rust 终端管理运行在 Docker 或 KVM 上的 Claude Code 槽位。</p>
+        <p className='text-muted-foreground'>
+          基于 vm2api 开发 · 网关版本 {data?.current || '—'}
+        </p>
+        <Button variant='outline' asChild>
+          <a href={REPO_URL} target='_blank' rel='noreferrer'>
+            查看 Orbit 源码与部署说明 <ExternalLink className='size-4' />
+          </a>
+        </Button>
+      </CardContent>
+    </Card>
+  )
+}
+
+function UpstreamAboutPane() {
   const qc = useQueryClient()
   const [upgradeTarget, setUpgradeTarget] = useState<string | null>(null)
   const version = useQuery({

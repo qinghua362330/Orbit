@@ -1,0 +1,356 @@
+"""Private local VM worker for kin-gateway. No public API or separate web UI."""
+
+import contextlib
+import http.client
+import io
+import json
+import re
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+from fleet import Fleet, Invalid
+
+LIMIT = 4 * 1024 * 1024
+INFERENCE_LIMIT = 32 * 1024 * 1024
+INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
+SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
+ROUTES = {
+    "GET": re.compile(r"/v1/(?:runtime|models|slots|sessions|usage|overview)"),
+    "POST": re.compile(r"/v1/(?:messages|chat/completions|responses|sessions|slots)"),
+    "DELETE": re.compile(r"/v1/(?:sessions|slots)/[a-f0-9-]{36}"),
+}
+
+
+def session_header(headers, inference):
+    """Keep guest UUIDs distinct from external conversation labels."""
+    selected = None
+    for field in ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID"):
+        values = headers.get_all(field, [])
+        if not values:
+            continue
+        if (
+            len(values) != 1
+            or (not inference and field != "X-Session-ID")
+            or (selected is not None and selected != values[0])
+        ):
+            raise Invalid(400, "无效或冲突的会话标识。")
+        selected = values[0]
+    if selected is None:
+        return {}
+    if "X-Session-ID" in headers and SESSION_ID.fullmatch(selected):
+        return {"X-Session-ID": selected}
+    if inference and LABEL.fullmatch(selected):
+        return {"X-Conversation-ID": selected}
+    raise Invalid(400, "无效的会话标识。")
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+
+    def __init__(self, fleet: Fleet, port=0):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.fleet = fleet
+        self.token = secrets.token_urlsafe(32)
+        self.permit = f"127.0.0.1:{self.server_port}"
+        self.tickets = {}
+        self.ticket_lock = threading.Lock()
+
+    def ticket(self, machine):
+        with self.ticket_lock:
+            now = time.monotonic()
+            self.tickets = {k: v for k, v in self.tickets.items() if v[1] > now}
+            if len(self.tickets) >= 64:
+                raise Invalid(429, "终端连接申请过多。")
+            ticket = secrets.token_urlsafe(32)
+            self.tickets[ticket] = (machine, now + 30, machine.since)
+            return ticket
+
+    def take_ticket(self, identity, token):
+        with self.ticket_lock:
+            entry = self.tickets.pop(token, None)
+            if entry:
+                m, deadline, epoch = entry
+                if (
+                    m.spec["id"] == identity
+                    and deadline > time.monotonic()
+                    and m.since == epoch
+                    and m.state == "ready"
+                ):
+                    return m
+        raise Invalid(403, "终端连接凭据已失效。")
+
+    def handle_error(self, request, client_address):
+        # Never include secrets or the client's prompt in a traceback.
+        print("本机请求未能处理。", file=sys.stderr)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Slot/1"
+    rbufsize = 0
+    disable_nagle_algorithm = True
+    sent = False
+
+    def log_message(self, *_):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def parse_request(self):
+        # The request line is read unbuffered. Buffer ordinary API headers
+        # and bodies, but never read ahead into Rust's first WebSocket frame.
+        fields = self.raw_requestline.split(None, 2)
+        if len(fields) > 1 and fields[1].startswith(b"/control/slots"):
+            self.rfile = io.BufferedReader(self.rfile)
+        return super().parse_request()
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            f"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://{self.server.permit}; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        )
+        super().end_headers()
+        self.sent = True
+
+    def reply(self, data, code=200, mime="application/json"):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self, limit=LIMIT):
+        if (
+            self.headers.get("Transfer-Encoding")
+            or len(self.headers.get_all("Content-Length", [])) > 1
+        ):
+            raise Invalid(400, "请使用单个 Content-Length。")
+        length = self.headers.get("Content-Length", "0")
+        if not re.fullmatch(r"[0-9]{1,12}", length):
+            raise Invalid(400, "无效的 Content-Length。")
+        size = int(length)
+        if size > limit:
+            raise Invalid(413, "请求长度异常。")
+        # Control requests use BufferedReader. Its read(size) either fills
+        # the request or reaches EOF, without a second full copy for media.
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise Invalid(400, "请求未发完。")
+        return data
+
+    def admin(self):
+        value = self.headers.get("X-Slot-Admin", "")
+        if (
+            len(self.headers.get_all("X-Slot-Admin", [])) != 1
+            or not value.isascii()
+            or not secrets.compare_digest(value, self.server.token)
+        ):
+            raise Invalid(401, "运行时认证失败。")
+
+    def run(self):
+        try:
+            if self.headers.get_all("Host", []) != [self.server.permit]:
+                raise Invalid(403, "请使用 127.0.0.1 访问本机地址。")
+            if self.headers.get_all("Origin", []) not in (
+                [],
+                ["http://" + self.server.permit],
+            ):
+                raise Invalid(403, "仅接受同源访问。")
+            path, _, query = self.path.partition("?")
+            if len(query) > 2048:
+                raise Invalid(400, "查询参数过长。")
+            if self.command == "GET":
+                match = re.fullmatch(r"/terminal/(slot[0-9]*)", path)
+                if match:
+                    if self.headers.get("Origin") != "http://" + self.server.permit:
+                        raise Invalid(403, "终端仅允许本机控制台使用。")
+                    params = parse_qs(query, strict_parsing=True, max_num_fields=3)
+                    m = self.server.take_ticket(match[1], params.get("ticket", [""])[0])
+                    from tui import serve_terminal
+
+                    with m.connection():
+                        return serve_terminal(
+                            self,
+                            m.spec["id"],
+                            int(params["cols"][0]),
+                            int(params["rows"][0]),
+                        )
+            self.admin()
+            if path.startswith("/control/slots"):
+                return self.control(path, query)
+            raise Invalid(404, "找不到该操作。")
+        except Invalid as e:
+            code, message = e.code, str(e)
+        except TimeoutError:
+            code, message = 504, "请求超时。"
+        except (ValueError, TypeError, KeyError, RecursionError):
+            code, message = 400, "请求格式无效。"
+        except (OSError, http.client.HTTPException):
+            code, message = 502, "无法连接虚拟机，请检查槽位状态。"
+        except Exception:  # noqa: BLE001 - conceal internal details at the HTTP boundary
+            code, message = 500, "控制台内部错误。"
+        if not self.sent:
+            with contextlib.suppress(OSError):
+                self.reply(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "authentication_error"
+                            if code == 401
+                            else "api_error",
+                            "message": message,
+                            "code": str(code),
+                        },
+                    },
+                    code,
+                )
+
+    do_GET = do_POST = do_DELETE = run
+
+    def control(self, path, query):
+        fleet = self.server.fleet
+        match = re.fullmatch(r"/control/slots/(slot[0-9]*)(/.*)", path)
+        selector = session_header(
+            self.headers,
+            self.command == "POST"
+            and match is not None
+            and match[2] in INFERENCE_PATHS,
+        )
+        if path == "/control/slots" and self.command == "GET":
+            return self.reply({"data": fleet.public()})
+        if path == "/control/slots" and self.command == "POST":
+            data = json.loads(self.body(4096))
+            if not isinstance(data, dict):
+                raise Invalid(400, "需要对象。")
+            if hasattr(fleet, "reserve_slot"):
+                m = fleet.reserve_slot(data)
+            else:
+                if (
+                    data.get("runtime_type", "docker") != "docker"
+                    or data.get("node_id", "local") != "local"
+                    or "machine" in data
+                ):
+                    raise Invalid(400, "此控制器不支持指定的部署位置。")
+                m = fleet.add(
+                    data.get("name"),
+                    data.get("mode"),
+                    data.get("upstream_key"),
+                    reserve=True,
+                    first=data.get("first", 1),
+                )
+            return self.reply({**m.public(), "reservation_id": m.reservation_id}, 202)
+        if not match:
+            raise Invalid(404, "找不到这项操作。")
+        action = match[2]
+        # Private two-phase creation. A reservation is invisible to /v1 and
+        # cannot start a VM until the gateway has issued its own native key.
+        if action in ("/commit", "/abort") and self.command == "POST":
+            data = json.loads(self.body(4096) or b"{}")
+            if not isinstance(data, dict):
+                raise Invalid(400, "需要对象。")
+            m = fleet.finish(
+                match[1],
+                action == "/commit",
+                data.get("reservation_id"),
+                data.get("upstream_key"),
+                retry=data.get("retry") is True,
+            )
+            return self.reply(m.public() if m else {}, 202)
+        m = fleet.select(match[1])
+        if action.startswith("/v1/"):
+            return self.forward(m, action, query, selector)
+        if action == "/snapshot" and self.command == "GET":
+            return self.reply({"report": m.offline_usage()})
+        if self.command != "POST":
+            raise Invalid(404, "找不到这项操作。")
+        data = json.loads(self.body(4096) or b"{}")
+        if not isinstance(data, dict):
+            raise Invalid(400, "需要对象。")
+        if action == "/delete" and hasattr(fleet, "retire"):
+            if query or set(data) != {"confirm"} or data["confirm"] is not True:
+                raise Invalid(400, "移除前需要明确确认。")
+            return self.reply(fleet.retire(m))
+        if action == "/ticket":
+            if m.state != "ready":
+                raise Invalid(409, "槽位尚未就绪。")
+            return self.reply({"ticket": self.server.ticket(m)})
+        if action == "/start":
+            m.start(data.get("upstream_key"))
+        elif action == "/stop":
+            if data.get("confirm") is not True:
+                raise Invalid(400, "关机前需要确认。")
+            m.stop()
+        else:
+            raise Invalid(404, "找不到这项操作。")
+        return self.reply(m.public(), 202)
+
+    def forward(self, m, path, query, selector):
+        if not ROUTES[self.command].fullmatch(path):
+            raise Invalid(404, "找不到接口。")
+        if path == "/v1/runtime":
+            info = m.public()
+            media = info["mode"] != "deepseek"
+            info["capabilities"] = {
+                "protocols": sorted(INFERENCE_PATHS),
+                "input": ["text", "image", "pdf", "text_document"]
+                if media
+                else ["text"],
+                "inline_only": True,
+                "max_request_bytes": INFERENCE_LIMIT,
+                "max_attachment_bytes": 24 * 1024 * 1024 if media else 0,
+                "max_image_base64_bytes": 10_000_000 if media else 0,
+                "max_attachments": 100 if media else 0,
+                "stream": True,
+                "client_tools": True,
+                "max_tools": 256,
+                "max_generation_options_bytes": 96 * 1024,
+                "max_options_with_tools_bytes": 2 * 1024 * 1024,
+                "parallel_tools": True,
+                "model_backend": "offline" if info["mode"] == "demo" else "provider",
+                "token_counts": "local_estimate",
+                "idle_timeout_seconds": 180,
+                "turn_timeout_seconds": 900,
+            }
+            return self.reply(info)
+        limit = INFERENCE_LIMIT if path in INFERENCE_PATHS else LIMIT
+        data = self.body(limit) if self.command == "POST" else None
+        headers = {
+            "x-api-key": m.spec["key"],
+            "Content-Type": "application/json",
+            **selector,
+        }
+        target = path + ("?" + query if query else "")
+        with (
+            m.connection(http=True) as pool,
+            pool.response(self.command, target, data, headers) as response,
+        ):
+            self.send_response(response.status)
+            sessions = response.headers.get_all("X-Session-ID", [])
+            if len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
+                self.send_header("X-Session-ID", sessions[0])
+            for k in (
+                "Content-Type",
+                "Content-Length",
+                "X-Request-ID",
+                "X-Accel-Buffering",
+            ):
+                if k in response.headers:
+                    self.send_header(k, response.headers[k])
+            self.end_headers()
+            # read1 returns the first available bytes, even for a single
+            # partial text delta. Do not wait to fill a buffer or for EOF.
+            while chunk := response.read1(65536):
+                self.wfile.write(chunk)
+                self.wfile.flush()

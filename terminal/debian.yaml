@@ -1,0 +1,38 @@
+vmType: vz
+arch: aarch64
+images:
+  - location: "IMAGE_URL"
+    arch: aarch64
+cpus: 2
+memory: 3GiB
+disk: 10GiB
+plain: true
+mounts: []
+propagateProxyEnv: false
+user:
+  name: slot
+  comment: "Local slot"
+  uid: 1101
+  home: /home/slot
+  shell: /bin/bash
+  passwordlessSudo: false
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  overVsock: false
+containerd:
+  system: false
+  user: false
+# Lima reads macOS proxy preferences independently of process environment.
+env:
+  http_proxy: ""
+  https_proxy: ""
+  ftp_proxy: ""
+  no_proxy: ""
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  FTP_PROXY: ""
+  NO_PROXY: ""
+networkOpts:
+  hostLoopback: false

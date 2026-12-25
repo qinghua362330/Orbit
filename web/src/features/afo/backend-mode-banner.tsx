@@ -27,7 +27,7 @@ export function BackendModeBanner() {
         AFO 协同后端模式
       </span>
       <span className='text-muted-foreground'>
-        主业务管理与供应商操作位于 AFO 面板；当前 vm2api
+        主业务管理与供应商操作位于 AFO 面板；当前 Orbit
         提供全局槽位视图与底层设施观测。
       </span>
       <Badge

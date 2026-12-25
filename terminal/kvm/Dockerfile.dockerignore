@@ -1,0 +1,12 @@
+**
+!kvm/
+!kvm/Dockerfile
+!kvm/runner.py
+!kvm/guest-init
+!kvm/orbit-sshd.service
+!kvm/sshd_config
+!kvm/guest-command.py
+!slot/
+!slot/*.py
+!slot/kin-terminal-guest
+!slot/claude

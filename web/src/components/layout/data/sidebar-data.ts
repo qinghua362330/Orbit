@@ -145,7 +145,7 @@ export const sidebarData: SidebarData = {
   },
   teams: [
     {
-      name: 'vm2api',
+      name: 'Orbit',
       logo: LayoutDashboard,
       plan: 'Console API',
     },

@@ -1,0 +1,1027 @@
+"""Exercise the private worker over loopback. No VM, gateway, database or real credentials."""
+
+import http.client
+import io
+import json
+import os
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import fleet
+import guest_http
+
+import worker
+
+ROOT = "/control/slots"
+UPSTREAM = "fixture-only-upstream-value"
+SESSION = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+@contextmanager
+def serving(server):
+    with server:
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+class Guest(BaseHTTPRequestHandler):
+    """Capture only test requests on an ephemeral localhost socket."""
+
+    def log_message(self, *_):
+        pass
+
+    def respond(self):
+        body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        self.server.calls.append((self.command, self.path, self.headers, body))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.send_header("X-Session-ID", getattr(self.server, "session", SESSION))
+        if self.headers.get("X-Conversation-ID"):
+            self.send_header("X-Conversation-ID", self.headers["X-Conversation-ID"])
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = do_DELETE = respond
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = root / "console"
+        self.enterContext(patch.object(fleet.vm, "STATE", root))
+        self.guest = self.enterContext(
+            serving(ThreadingHTTPServer(("127.0.0.1", 0), Guest))
+        )
+        self.guest.calls = []
+        self.starts = []
+
+        def start(machine, upstream=None):
+            self.starts.append((machine.spec["id"], upstream))
+            machine.port = self.guest.server_port
+            machine.process = SimpleNamespace(poll=lambda: None)
+            machine.state = "ready"
+            machine.since = len(self.starts)
+
+        self.enterContext(patch.object(fleet.Machine, "start", start))
+        self.runtime = self.enterContext(ExitStack())
+        self.restart()
+
+    def restart(self):
+        self.runtime.close()
+        self.registry = fleet.Fleet(self.directory)
+        self.server = self.runtime.enter_context(serving(worker.Server(self.registry)))
+
+    def request(
+        self, method, path=ROOT, body=None, *, admin=True, headers=(), host=None
+    ):
+        data = b"" if body is None else json.dumps(body).encode()
+        with closing(
+            http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        ) as conn:
+            conn.putrequest(method, path, skip_host=True)
+            conn.putheader("Host", host or self.server.permit)
+            if admin:
+                conn.putheader("X-Slot-Admin", self.server.token)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.putheader("Content-Length", str(len(data)))
+            conn.endheaders(data)
+            with conn.getresponse() as res:
+                self.assertEqual(res.getheader("Cache-Control"), "no-store")
+                self.assertIsNone(res.getheader("X-Conversation-ID"))
+                self.assertIsNone(res.getheader("X-Claude-Code-Session-ID"))
+                self.assertIn(res.getheader("X-Session-ID"), (None, SESSION))
+                raw = res.read()
+                self.assertFalse(self.server.token.encode() in raw)
+                self.assertFalse(UPSTREAM.encode() in raw)
+                return res.status, json.loads(raw)
+
+    def expect(self, code, *args, **kwargs):
+        status, value = self.request(*args, **kwargs)
+        self.assertEqual(status, code)
+        return value
+
+    def reserve(self, name="first", mode="demo", **extra):
+        body = dict(name=name, mode=mode, **extra)
+        row = self.expect(202, "POST", ROOT, body)
+        self.assertRegex(row["reservation_id"], r"^[A-Za-z0-9_-]{43}$")
+        self.assertNotIn("key", row)
+        return row
+
+    def finish(self, row, action="commit", code=202, **extra):
+        return self.expect(
+            code,
+            "POST",
+            f"{ROOT}/{row['id']}/{action}",
+            {"reservation_id": row["reservation_id"], **extra},
+        )
+
+    def listing(self):
+        return self.expect(200, "GET")["data"]
+
+    def test_reserve_abort_reuse_and_commit_are_separate(self):
+        first = self.reserve()
+        self.assertEqual(first["id"], "slot")
+        self.assertFalse(self.registry.file.exists())
+        self.assertEqual(self.listing(), [])
+        self.expect(404, "GET", ROOT + "/slot/v1/runtime")
+        self.expect(404, "POST", ROOT + "/slot/start", {})
+        self.assertEqual(self.starts, [])
+        self.finish(first, "abort")
+        self.finish(first, "commit", 409)
+        self.assertFalse(self.registry.file.exists())
+        second = self.reserve("second")
+        self.assertEqual(second["id"], first["id"])
+        self.assertFalse(first["reservation_id"] == second["reservation_id"])
+        for action in ("abort", "commit"):
+            self.finish(first, action, 409)
+        self.assertEqual(self.starts, [])
+        ready = self.finish(second)
+        self.assertEqual(ready["name"], "second")
+        self.assertNotIn("reservation_id", ready)
+        self.assertEqual(self.listing(), [ready])
+        self.assertEqual(self.starts, [("slot", None)])
+        self.finish(second, "commit", 409)
+        self.finish(second, "abort", 409)
+        self.assertEqual(self.starts, [("slot", None)])
+
+    def test_lost_commit_response_can_be_recovered_without_a_second_vm(self):
+        row = self.reserve("one")
+        initial = self.finish(row)
+        self.assertEqual(initial, self.finish(row, retry=True))
+        self.finish(row, "commit", 409, retry=True, reservation_id="stale")
+        self.finish(row, "abort", 409, retry=True)
+        self.assertEqual(self.starts, [("slot", None)])
+        with patch.object(fleet, "time", SimpleNamespace(monotonic=lambda: last)):
+            last = self.registry.committed["slot"][1] + 1
+            self.finish(row, "commit", 409, retry=True)
+        self.assertNotIn(row["reservation_id"], self.registry.file.read_text())
+
+    def test_malformed_expired_or_cross_slot_reservations_are_rejected(self):
+        a = self.reserve()
+        b = self.reserve("second")
+        for action in ("commit", "abort"):
+            path = f"{ROOT}/{a['id']}/{action}"
+            self.expect(400, "POST", path, [])
+            self.expect(409, "POST", path, {})
+            self.finish(a, action, 409, reservation_id="incorrect")
+            self.finish(a, action, 409, reservation_id=b["reservation_id"])
+        self.assertFalse(self.registry.file.exists())
+        self.assertEqual(self.starts, [])
+        later = time.monotonic() + 121
+        with patch.object(fleet, "time", SimpleNamespace(monotonic=lambda: later)):
+            self.finish(a, "commit", 409)
+            self.finish(b, "abort", 409)
+            fresh = self.reserve()
+            self.assertEqual(fresh["id"], a["id"])
+            self.finish(a, "abort", 409)
+            self.finish(fresh)
+        self.assertEqual(self.starts, [("slot", None)])
+
+    def test_concurrent_reserve_and_commit_have_one_winner(self):
+        def race(operation):
+            barrier = threading.Barrier(8, timeout=5)
+
+            def run(_):
+                barrier.wait()
+                return operation()
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(run, range(8)))
+            self.assertEqual(sorted(code for code, _ in results), [202] + [409] * 7)
+            return next(row for code, row in results if code == 202)
+
+        row = race(
+            lambda: self.request("POST", ROOT, {"name": "shared", "mode": "demo"})
+        )
+        self.assertEqual(self.starts, [])
+        race(
+            lambda: self.request(
+                "POST",
+                f"{ROOT}/{row['id']}/commit",
+                {"reservation_id": row["reservation_id"]},
+            )
+        )
+        self.assertEqual(self.starts, [("slot", None)])
+        self.assertEqual(len(self.listing()), 1)
+        self.assertEqual(len(json.loads(self.registry.file.read_text())), 1)
+
+    def test_failed_inventory_write_does_not_publish_or_launch_the_new_slot(self):
+        first = self.finish(self.reserve())
+        before = self.registry.file.read_bytes()
+        second = self.reserve("second")
+        with patch.object(fleet, "write_private", side_effect=OSError("fixture error")):
+            self.finish(second, code=502)
+        self.assertTrue(self.registry.file.read_bytes() == before)
+        self.assertEqual(self.listing(), [first])
+        self.assertEqual(self.starts, [("slot", None)])
+        self.finish(second)
+        self.assertEqual(self.starts, [("slot", None), ("slot2", None)])
+        self.assertEqual([row["id"] for row in self.listing()], ["slot", "slot2"])
+
+    def test_skips_db_ids_reserved_by_previous_interrupted_creation(self):
+        first = self.reserve()
+        self.finish(first, "abort")
+        row = self.reserve("retry", first=2)
+        self.assertEqual(row["id"], "slot2")
+        self.finish(row)
+        for value in (0, True, 10000, "2"):
+            self.expect(
+                400, "POST", ROOT, {"mode": "native", "name": "bad", "first": value}
+            )
+
+    def test_issued_slot_skips_existing_disks_and_ignores_identity_overrides(self):
+        disks = self.directory.parent / "vm"
+        (disks / "slot").mkdir(parents=True)
+        (disks / "slot2").symlink_to(disks / "missing")
+        supplied_key = "slot-" + "A" * 43
+        row = self.reserve(id="slot", key=supplied_key)
+        self.assertEqual(row["id"], "slot3")
+        ready = self.finish(
+            row, id="slot", name="other", mode="native", key=supplied_key
+        )
+        self.assertEqual(
+            (ready["id"], ready["name"], ready["mode"]), ("slot3", "first", "demo")
+        )
+        self.assertFalse(self.registry.select("slot3").spec["key"] == supplied_key)
+        self.assertEqual(self.starts, [("slot3", None)])
+
+    def test_restart_only_restores_committed_inventory_and_private_guest_keys(self):
+        row = self.reserve("private", "deepseek", upstream_key=UPSTREAM)
+        self.finish(row, code=400)
+        self.assertFalse(self.registry.file.exists())
+        committed = self.finish(row, upstream_key=UPSTREAM)
+        self.assertTrue(self.starts == [("slot", UPSTREAM)])
+        pending = self.reserve("not committed")
+        previous = self.server.token
+        local = self.registry.select("slot").spec["key"]
+        self.assertTrue(fleet.LOCAL_KEY.fullmatch(local))
+        self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.registry.file.stat().st_mode), 0o600)
+        for file in self.directory.rglob("*"):
+            if file.is_file():
+                raw = file.read_bytes()
+                for secret in (
+                    previous,
+                    UPSTREAM,
+                    row["reservation_id"],
+                    pending["reservation_id"],
+                ):
+                    self.assertFalse(secret.encode() in raw)
+        self.assertEqual(
+            set(json.loads(self.registry.file.read_text())[0]),
+            {"id", "key", "name", "mode"},
+        )
+        self.assertFalse(local in json.dumps([committed, self.listing()]))
+        self.restart()
+        self.expect(401, "GET", admin=False, headers=[("X-Slot-Admin", previous)])
+        self.finish(pending, code=409)
+        self.assertEqual(len(self.starts), 1)
+        (restored,) = self.listing()
+        self.assertEqual(
+            (restored["id"], restored["name"], restored["mode"], restored["state"]),
+            ("slot", "private", "deepseek", "stopped"),
+        )
+        self.assertTrue(self.registry.select("slot").spec["key"] == local)
+        self.assertFalse(local in json.dumps(restored))
+        self.expect(202, "POST", ROOT + "/slot/start", {"upstream_key": UPSTREAM})
+        self.assertEqual(len(self.starts), 2)
+
+    def test_registry_rejects_corrupt_ids_duplicate_credentials_and_public_permissions(
+        self,
+    ):
+        self.finish(self.reserve())
+        original = json.loads(self.registry.file.read_text())[0]
+        for rows in (
+            [dict(original, id="../slot")],
+            [dict(original, mode="unknown")],
+            [dict(original, key="invalid")],
+            [original, original],
+            [original, dict(original, id="slot2", name="other")],
+        ):
+            self.registry.file.write_text(json.dumps(rows))
+            with self.assertRaises(fleet.Invalid):
+                fleet.Fleet(self.directory)
+        self.registry.file.write_text(json.dumps([original]))
+        self.registry.file.chmod(0o644)
+        with self.assertRaises(fleet.Invalid):
+            fleet.Fleet(self.directory)
+
+    def test_bad_host_origin_or_admin_cannot_read_or_reserve(self):
+        same = "http://" + self.server.permit
+        self.expect(200, "GET", headers=[("Origin", same)])
+        for code, options in (
+            (403, {"host": "other.invalid"}),
+            (403, {"headers": [("Host", self.server.permit)]}),
+            (403, {"headers": [("Origin", "http://other.invalid")]}),
+            (403, {"headers": [("Origin", same), ("Origin", same)]}),
+            (401, {"admin": False}),
+            (401, {"admin": False, "headers": [("X-Slot-Admin", "wrong")]}),
+            (401, {"headers": [("X-Slot-Admin", self.server.token)]}),
+        ):
+            self.expect(code, "GET", **options)
+            self.expect(
+                code, "POST", ROOT, {"name": "invalid", "mode": "demo"}, **options
+            )
+        self.assertFalse(self.registry.pending)
+        self.assertFalse(self.registry.file.exists())
+
+    def test_public_routes_are_never_worker_routes(self):
+        self.finish(self.reserve())
+        guest_key = self.registry.select("slot").spec["key"]
+        headers = [("X-Api-Key", guest_key), ("Authorization", "Bearer " + guest_key)]
+        for method, path in (
+            ("GET", "/v1/models"),
+            ("GET", "/v1/slots"),
+            ("POST", "/v1/messages"),
+            ("POST", "/v1/chat/completions"),
+            ("POST", "/v1/responses"),
+            ("GET", "/api/panel/terminal-slots"),
+        ):
+            self.expect(401, method, path, admin=False, headers=headers)
+            self.expect(404, method, path)
+        self.expect(401, "GET", ROOT + "/slot/v1/models", admin=False, headers=headers)
+        self.expect(
+            401, "POST", ROOT + "/slot/v1/messages", {}, admin=False, headers=headers
+        )
+        self.assertEqual(self.guest.calls, [])
+
+    def test_slot_paths_route_get_and_post_to_the_right_guest(self):
+        for name in ("first", "second"):
+            self.finish(self.reserve(name))
+        for bad in ("slot0", "slot01", "slot3", "slot10000", "SLOT", "..", "slot%32"):
+            self.expect(404, "GET", f"{ROOT}/{bad}/v1/runtime")
+            self.expect(404, "POST", f"{ROOT}/{bad}/v1/messages", {})
+        self.assertEqual(self.guest.calls, [])
+        for slot in ("slot", "slot2"):
+            prefix = f"{ROOT}/{slot}/v1"
+            runtime = self.expect(200, "GET", prefix + "/runtime")
+            self.assertEqual(runtime["id"], slot)
+            features = runtime["capabilities"]
+            self.assertEqual(features["max_request_bytes"], 32 * 1024 * 1024)
+            self.assertEqual(features["max_generation_options_bytes"], 96 * 1024)
+            self.assertEqual(features["max_options_with_tools_bytes"], 2 * 1024 * 1024)
+            self.assertEqual(features["max_tools"], 256)
+            self.assertEqual(features["token_counts"], "local_estimate")
+            self.assertEqual("pdf" in features["input"], runtime["mode"] != "deepseek")
+            self.assertIn("/v1/responses", features["protocols"])
+            self.expect(200, "GET", prefix + "/usage?limit=3")
+            self.expect(
+                200,
+                "POST",
+                prefix + "/messages",
+                {"model": "sonnet"},
+                headers=[
+                    ("X-Session-ID", SESSION),
+                    ("X-Api-Key", "ignored"),
+                    ("Cookie", "unused"),
+                ],
+            )
+            get, post = self.guest.calls[-2:]
+            self.assertEqual(get[:2], ("GET", "/v1/usage?limit=3"))
+            self.assertEqual(post[:2], ("POST", "/v1/messages"))
+            self.assertEqual(post[2]["X-Session-ID"], SESSION)
+            self.assertEqual(json.loads(post[3]), {"model": "sonnet"})
+            for _, _, headers, _ in (get, post):
+                self.assertTrue(
+                    headers["x-api-key"] == self.registry.select(slot).spec["key"]
+                )
+                self.assertNotIn("X-Slot-Admin", headers)
+                self.assertNotIn("Cookie", headers)
+        self.assertEqual(len(self.guest.calls), 4)
+
+    def test_unknown_guest_paths_and_ambiguous_session_headers_stop_at_worker(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1"
+        self.expect(404, "GET", prefix + "/messages")
+        self.expect(404, "POST", prefix + "/runtime", {})
+        self.expect(404, "POST", prefix + "/messages/../admin", {})
+        for values in (["not/a-session"], [SESSION, SESSION]):
+            self.expect(
+                400,
+                "POST",
+                prefix + "/messages",
+                {},
+                headers=[("X-Session-ID", value) for value in values],
+            )
+        self.assertEqual(self.guest.calls, [])
+
+    def test_guest_receives_only_one_typed_conversation_selector(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/"
+        names = ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID")
+        label = "user.123_session:@+-"
+        cases = [([(name, label)], "X-Conversation-ID", label) for name in names] + [
+            ([(name, label) for name in names], "X-Conversation-ID", label),
+            ([(name, SESSION) for name in names], "X-Session-ID", SESSION),
+            ([("X-Conversation-ID", SESSION)], "X-Conversation-ID", SESSION),
+            ([("X-Session-ID", "z" * 128)], "X-Conversation-ID", "z" * 128),
+        ]
+        # A broken guest echoing a label as X-Session-ID must not expose it.
+        self.guest.session = label
+        for route in ("messages", "chat/completions", "responses"):
+            for fields, name, value in cases:
+                self.expect(200, "POST", prefix + route, {}, headers=fields)
+                guest = self.guest.calls.pop()[2]
+                self.assertEqual(guest.get_all(name), [value])
+                for other in names:
+                    if other != name:
+                        self.assertNotIn(other, guest)
+
+    def test_guest_labels_reject_conflicts_duplicates_and_non_inference_routes(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/"
+        names = ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID")
+        for name in names:
+            for bad in ("", "a b", "a/b", "a,b", "a%20b", "é", "b" * 129):
+                self.expect(400, "POST", prefix + "messages", {}, headers=[(name, bad)])
+            self.expect(
+                400, "POST", prefix + "messages", {}, headers=[(name, "same")] * 2
+            )
+            for method, path in (
+                ("GET", prefix + "usage"),
+                ("GET", prefix + "runtime"),
+                ("POST", prefix + "sessions"),
+                ("POST", ROOT + "/slot/ticket"),
+            ):
+                self.expect(400, method, path, {}, headers=[(name, "conv-1")])
+        for a, b in ((0, 1), (0, 2), (1, 2)):
+            self.expect(
+                400,
+                "POST",
+                prefix + "messages",
+                {},
+                headers=[(names[a], SESSION), (names[b], "conv-1")],
+            )
+        self.assertEqual(self.guest.calls, [])
+        self.assertEqual(self.server.tickets, {})
+
+    def test_large_inline_attachments_are_limited_to_inference_routes(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/"
+        body = {"content": "x" * (4 * 1024 * 1024)}
+        for path in ("messages", "chat/completions", "responses"):
+            self.expect(200, "POST", prefix + path, body)
+            _, forwarded, _, data = self.guest.calls.pop()
+            self.assertEqual(forwarded, "/v1/" + path)
+            self.assertTrue(json.loads(data) == body)
+
+        # Issue the length alone, without sending a large body. A request
+        # exceeding its budget must fail before trying to read the body.
+        for path, limit in (
+            (prefix + "messages", 32 * 1024 * 1024),
+            (prefix + "chat/completions", 32 * 1024 * 1024),
+            (prefix + "responses", 32 * 1024 * 1024),
+            (prefix + "sessions", 4 * 1024 * 1024),
+            (prefix + "slots", 4 * 1024 * 1024),
+            (ROOT, 4096),
+        ):
+            with closing(
+                http.client.HTTPConnection(
+                    "127.0.0.1", self.server.server_port, timeout=5
+                )
+            ) as conn:
+                conn.putrequest("POST", path)
+                conn.putheader("X-Slot-Admin", self.server.token)
+                conn.putheader("Content-Length", str(limit + 1))
+                conn.endheaders()
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 413)
+        self.assertFalse(self.guest.calls)
+
+
+class PersistentGuest(BaseHTTPRequestHandler):
+    """HTTP/1.1 fixture. TCP peer ports identify the actual SSH-side connections."""
+
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    first = b"data: one\n\n"
+    last = b"data: two\n\n"
+
+    def log_message(self, *_):
+        pass
+
+    def handle(self):
+        peer = self.client_address[1]
+        self.server.peers[peer] = (self.connection, threading.Event())
+        try:
+            super().handle()
+        except ConnectionError:
+            pass
+        finally:
+            self.server.peers[peer][1].set()
+
+    def respond(self):
+        action = self.path.partition("?")[2]
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.calls.append((self.client_address[1], action, self.headers, body))
+        if action == "lost":
+            self.close_connection = True
+            return
+        if action == "stall":
+            self.server.release.wait(6)
+            self.close_connection = True
+            return
+        self.send_response(200)
+        if action == "stream":
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Session-ID", SESSION)
+            self.end_headers()
+            for piece in (self.first, self.last):
+                self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.flush()
+                if piece == self.first and not self.server.release.wait(6):
+                    self.close_connection = True
+                    return
+            self.wfile.write(b"0\r\n\r\n")
+            return
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "20" if action == "short" else "2")
+        if action == "short":
+            self.close_connection = True
+        if action == "ambiguous":
+            self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = respond
+
+
+class GuestPoolTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(fleet.vm, "STATE", root))
+        self.guest = self.make_guest()
+        self.registry = fleet.Fleet(root / "console")
+        self.addCleanup(self.registry.close)
+        self.addCleanup(self.guest.release.set)
+        self.m = self.machine("first")
+        self.server = self.enterContext(serving(worker.Server(self.registry)))
+
+    def make_guest(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), PersistentGuest)
+        server.calls, server.peers, server.release = [], {}, threading.Event()
+        return self.enterContext(serving(server))
+
+    def machine(self, name):
+        m = self.registry.add(name, "demo", start=False)
+        m.state, m.since, m.port = "ready", 1, self.guest.server_port
+        m.process = SimpleNamespace(poll=lambda: None)
+        m.snapshot = None
+        return m
+
+    @contextmanager
+    def response(self, action="", machine=None, body=b"{}"):
+        machine = machine or self.m
+        path = f"{ROOT}/{machine.spec['id']}/v1/messages?{action}"
+        with closing(
+            http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        ) as conn:
+            conn.request(
+                "POST",
+                path,
+                body,
+                {"X-Slot-Admin": self.server.token, "X-Api-Key": "outside"},
+            )
+            with conn.getresponse() as response:
+                yield response
+
+    def post(self, action="", machine=None, status=200):
+        machine = machine or self.m
+        with self.response(action, machine) as response:
+            self.assertEqual(response.status, status)
+            self.assertEqual(response.version, 10)
+            json.loads(response.read())
+        with machine.idle:
+            self.assertTrue(
+                machine.idle.wait_for(lambda: not machine.active, timeout=2)
+            )
+        return self.guest.calls[-1][0] if self.guest.calls else None
+
+    def test_reuses_only_the_same_machine_and_tunnel_generation(self):
+        other = self.machine("second")
+        a = self.post()
+        b = self.post(machine=other)
+        self.assertNotEqual(a, b)
+        self.assertEqual(self.post(), a)
+        self.assertEqual(self.post(machine=other), b)
+        for peer, _, headers, _ in self.guest.calls:
+            owner = self.m if peer == a else other
+            self.assertTrue(headers["X-Api-Key"] == owner.spec["key"])
+            self.assertNotIn("X-Slot-Admin", headers)
+        self.m.process = SimpleNamespace(poll=lambda: None)
+        c = self.post()
+        self.assertNotEqual(c, a)
+        self.assertTrue(self.guest.peers[a][1].wait(2))
+        self.m.since += 1
+        d = self.post()
+        self.assertNotEqual(d, c)
+        self.assertTrue(self.guest.peers[c][1].wait(2))
+        new_guest = self.make_guest()
+        self.m.port = new_guest.server_port
+        self.post()
+        self.assertEqual(len(new_guest.calls), 1)
+        self.assertTrue(self.guest.peers[d][1].wait(2))
+        other.stop()
+        other.thread.join(2)
+        self.assertTrue(self.guest.peers[b][1].wait(2))
+        self.registry.close()
+        self.assertTrue(new_guest.peers[new_guest.calls[0][0]][1].wait(2))
+
+    def test_chunked_first_delta_is_immediate_and_busy_stream_is_not_shared(self):
+        original = self.post()
+        with self.response("stream") as response:
+            self.assertEqual(self.guest.calls[-1][0], original)
+            self.assertEqual(response.getheader("X-Session-ID"), SESSION)
+            self.assertIsNone(response.getheader("Transfer-Encoding"))
+            # The guest cannot send its final chunk until this test releases it.
+            first = PersistentGuest.first
+            self.assertEqual(response.read(len(first)), first)
+            with self.response("parallel") as other:
+                self.assertEqual(other.read(), b"{}")
+                self.assertNotEqual(self.guest.calls[-1][0], original)
+            with self.m.idle:
+                self.assertTrue(self.m.idle.wait_for(lambda: self.m.active == 1, 2))
+            self.guest.release.set()
+            self.assertEqual(response.read(), PersistentGuest.last)
+        self.assertEqual(self.post(), original)
+
+    def test_retirement_drains_active_stream_without_putting_its_socket_back(self):
+        with self.response("stream") as response:
+            first = PersistentGuest.first
+            self.assertEqual(response.read(len(first)), first)
+            peer = self.guest.calls[0][0]
+            self.m.stop(shutdown=True)
+            self.assertEqual(self.m.state, "stopping")
+            with self.response() as denied:
+                self.assertEqual(denied.status, 503)
+                denied.read()
+            self.guest.release.set()
+            self.assertEqual(response.read(), PersistentGuest.last)
+        self.m.thread.join(2)
+        self.assertEqual(self.m.state, "stopped")
+        self.assertTrue(self.guest.peers[peer][1].wait(2))
+
+    def test_replaces_peer_fin_or_unsolicited_data_before_sending(self):
+        for dirty in (False, True):
+            with self.subTest(dirty=dirty):
+                peer = self.post()
+                sock, done = self.guest.peers[peer]
+                if dirty:
+                    sock.sendall(b"unexpected")
+                else:
+                    sock.shutdown(socket.SHUT_RDWR)
+                    self.assertTrue(done.wait(2))
+                self.assertNotEqual(self.post(), peer)
+                self.assertTrue(done.wait(2))
+
+    def test_no_replay_after_a_post_or_reuse_after_partial_or_ambiguous_body(self):
+        peer = self.post()
+        self.assertEqual(self.post("lost", status=502), peer)
+        self.assertEqual([action for _, action, *_ in self.guest.calls], ["", "lost"])
+        self.assertNotEqual(self.post(), peer)
+        with (
+            self.response("short") as response,
+            self.assertRaises(http.client.IncompleteRead),
+        ):
+            response.read()
+        with self.m.idle:
+            self.assertTrue(self.m.idle.wait_for(lambda: not self.m.active, 2))
+        self.assertEqual(len(self.m._guest_pool._idle), 0)
+        self.post("ambiguous", status=502)
+        self.assertEqual(len(self.m._guest_pool._idle), 0)
+        with self.m.connection(http=True) as pool:
+            with pool.response("GET", "/v1/models", None, {}) as response:
+                self.assertEqual(response.read1(1), b"{")
+            self.assertEqual(len(pool._idle), 0)
+            with pool.response("POST", "/v1/messages?stream", b"{}", {}) as response:
+                response.close()
+            self.guest.release.set()
+            self.assertEqual(len(pool._idle), 0)
+
+    def test_timeout_never_replays_and_dead_process_gets_no_secret(self):
+        with patch.object(guest_http, "RESPONSE_SECONDS", 0.5):
+            self.post("stall", status=504)
+        self.guest.release.set()
+        self.assertEqual(len(self.guest.calls), 1)
+        self.assertEqual(len(self.m._guest_pool._idle), 0)
+        # First poll allows the lease, second notices SSH exited during connect.
+        answers = iter((None, 1))
+        self.m.process = SimpleNamespace(poll=lambda: next(answers))
+        self.post("stale", status=502)
+        self.assertEqual(len(self.guest.calls), 1)
+        self.m.process = SimpleNamespace(poll=lambda: None)
+        self.m.port = None
+        with (
+            self.assertRaises(http.client.NotConnected),
+            self.m.connection(http=True),
+        ):
+            self.fail("an unbound guest must not default to HTTP port 80")
+
+    def test_idle_bound_and_automatic_expiry_without_another_request(self):
+        with (
+            patch.object(guest_http, "IDLE_SECONDS", 0.4),
+            self.m.connection(http=True) as pool,
+        ):
+            with ExitStack() as stack:
+                responses = [
+                    stack.enter_context(pool.response("GET", "/v1/models", None, {}))
+                    for _ in range(guest_http.MAX_IDLE + 2)
+                ]
+                for response in responses:
+                    self.assertEqual(response.read(), b"{}")
+            self.assertEqual(len(pool._idle), guest_http.MAX_IDLE)
+            for _, done in self.guest.peers.values():
+                self.assertTrue(done.wait(2))
+            self.assertEqual(len(pool._idle), 0)
+
+    def test_api_is_buffered_but_early_terminal_bytes_reach_the_raw_socket(self):
+        body = b'{"input":"' + b"x" * 65536 + b'"}'
+        seen = []
+        original = worker.Handler.body
+
+        def capture(handler, limit):
+            seen.append(isinstance(handler.rfile, io.BufferedReader))
+            return original(handler, limit)
+
+        with (
+            patch.object(worker.Handler, "body", capture),
+            self.response(body=body) as response,
+        ):
+            self.assertEqual(response.read(), b"{}")
+        self.assertEqual(seen, [True])
+        self.assertTrue(self.guest.calls[0][3] == body)
+        ticket = self.server.ticket(self.m)
+        path = f"/terminal/slot?ticket={ticket}&cols=80&rows=25"
+        request = (
+            f"GET {path} HTTP/1.1\r\nHost: {self.server.permit}\r\n"
+            f"Origin: http://{self.server.permit}\r\n\r\n"
+        ).encode()
+
+        def raw(handler, *_):
+            handler.connection.settimeout(1)
+            packet = handler.connection.recv(5, socket.MSG_WAITALL)
+            handler.reply({"raw": packet == b"early"})
+
+        with (
+            patch("tui.serve_terminal", raw),
+            socket.create_connection(self.server.server_address, timeout=3) as s,
+        ):
+            s.sendall(request + b"early")
+            with http.client.HTTPResponse(s) as result:
+                result.begin()
+                self.assertEqual(json.load(result), {"raw": True})
+
+
+class LifecycleTest(unittest.TestCase):
+    """Only run the temporary script below, never the real VM launcher."""
+
+    LAUNCHER = r'''
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+signal.alarm(12)
+root = Path(os.environ["SLOT_VM_HOME"]) / "vm" / os.environ["SLOT_INSTANCE"]
+if sys.argv[1] == "stop":
+    with (root / "stop").open("a") as dest:
+        dest.write("stop\n")
+    sys.exit(0)
+
+(root / "entered").touch()
+if (root / "download").exists() or (root / "hold-pipe").exists():
+    # This writer inherits stdout, ignores TERM and survives its parent.
+    subprocess.Popen([sys.executable, "-B", "-c", """
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+root = Path(os.environ["SLOT_VM_HOME"]) / "vm" / os.environ["SLOT_INSTANCE"]
+(root / "group").write_text(str(os.getpgrp()))
+with (root / "disk.part").open("wb", buffering=0) as dest:
+    for _ in range(500):
+        dest.write(b"x")
+        time.sleep(.02)
+"""])
+    while not (root / "disk.part").exists():
+        time.sleep(.01)
+    if (root / "crash").exists():
+        sys.exit(1)
+    if (root / "download").exists():
+        time.sleep(10)
+        sys.exit(1)
+
+if not (root / "attached").exists():
+    print("@slot:poweron", flush=True)
+    assert sys.stdin.buffer.readline() == b"start\n"
+    (root / "lima.yaml").touch()
+if (root / "fail").exists():
+    sys.exit(1)
+if (root / "provision").exists():
+    time.sleep(10)
+print(("0.0" if (root / "wrong-version").exists() else "CLI_VERSION") + " (Claude Code)", flush=True)
+if not (root / "missing-digest").exists():
+    print("@slot:verified " + ("0"*64 if (root / "wrong-digest").exists() else "CLI_DIGEST"), flush=True)
+print("@slot:config", flush=True)
+config = sys.stdin.buffer.readline()
+if config:
+    (root / "configured").touch()
+assert json.loads(config)["client_key"].startswith("slot-")
+print("@slot:ready", flush=True)
+sys.stdin.buffer.read()
+(root / "eof").touch()
+'''
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "vm.py").write_text(
+            self.LAUNCHER.replace("CLI_VERSION", fleet.CLI_VERSION).replace(
+                "CLI_DIGEST", fleet.CLI_SHA
+            )
+        )
+        self.enterContext(patch.object(fleet.vm, "BASE", self.root))
+        self.enterContext(patch.object(fleet.vm, "STATE", self.root))
+        self.enterContext(
+            patch.object(
+                fleet,
+                "slot_env",
+                lambda slot: {
+                    "SLOT_INSTANCE": slot,
+                    "SLOT_VM_HOME": str(self.root),
+                    "HOME": str(self.root),
+                    "PATH": "/usr/bin:/bin",
+                },
+            )
+        )
+        self.capture = self.enterContext(patch("offline.capture", return_value={}))
+        self.registry = fleet.Fleet(self.root / "console")
+        self.addCleanup(self.registry.close)
+
+    def machine(self, *flags):
+        name = "local-" + str(len(self.registry.machines))
+        m = self.registry.add(name, "demo", start=False)
+        folder = self.root / "vm" / m.spec["id"]
+        folder.mkdir(parents=True)
+        for flag in flags:
+            (folder / flag).touch()
+        return m, folder
+
+    def until(self, predicate):
+        deadline = time.monotonic() + 4
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("temporary launcher did not reach the expected state")
+            time.sleep(0.01)
+
+    def test_cancel_or_crash_reaps_the_group_despite_inherited_pipe(self):
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                m, folder = self.machine("download")
+                if crash:
+                    (folder / "crash").touch()
+                partial = folder / "disk.part"
+                m.start()
+                self.until(partial.exists)
+                group = int((folder / "group").read_text())
+                self.assertNotEqual(group, os.getpgrp())
+                if not crash:
+                    self.assertEqual(group, m.process.pid)
+                    self.assertTrue(self.registry.installer.locked())
+                    m.stop()
+                m.thread.join(4)
+                self.assertFalse(m.thread.is_alive())
+                self.assertEqual(m.state, "error" if crash else "stopped")
+                self.assertIsNone(m.process)
+                self.assertFalse(self.registry.installer.locked())
+                size = partial.stat().st_size
+                time.sleep(0.15)
+                self.assertEqual(partial.stat().st_size, size)
+                self.assertFalse((folder / "stop").exists())
+
+    def test_queued_cancel_never_touches_existing_guest(self):
+        m, folder = self.machine("lima.yaml")
+        with self.registry.installer:
+            m.start()
+            m.stop()
+            m.thread.join(2)
+            self.assertEqual(m.state, "stopped")
+        self.assertFalse((folder / "entered").exists())
+        self.assertFalse((folder / "stop").exists())
+
+    def test_cli_pin_required_before_config_and_scoped_to_ready_boot(self):
+        for reason in ("missing-digest", "wrong-version", "wrong-digest"):
+            with self.subTest(reason=reason):
+                m, folder = self.machine(reason)
+                m.start()
+                self.until(lambda m=m: m.state == "error")
+                self.assertIn("原版校验失败", m.detail)
+                self.assertFalse((folder / "configured").exists())
+                self.assertIsNone(m.public()["cli_sha256"])
+        m, folder = self.machine()
+        m.start()
+        self.until(lambda: m.state == "ready")
+        self.assertEqual(m.public()["cli_sha256"], fleet.CLI_SHA)
+        self.assertTrue((folder / "configured").is_file())
+        m.stop()
+        self.until(lambda: m.state == "stopped")
+        self.assertIsNone(m.public()["cli_sha256"])
+        (folder / "missing-digest").touch()
+        m.start()
+        self.until(lambda: m.state == "error")
+        self.assertIsNone(m.public()["cli_sha256"])
+
+    def test_close_drains_requests_before_snapshot_and_owned_poweroff(self):
+        m, folder = self.machine("hold-pipe")
+        untouched, existing = self.machine("lima.yaml")
+        pending = self.registry.add("pending", "demo", reserve=True)
+        m.start()
+        self.until(lambda: m.state == "ready")
+        with m.connection():
+            with self.assertRaises(fleet.Invalid) as manual:
+                m.stop()
+            self.assertEqual(manual.exception.code, 409)
+            shutdown = threading.Thread(target=self.registry.close, daemon=True)
+            shutdown.start()
+            self.until(lambda: m.state == "stopping" and untouched.closed)
+            self.assertTrue(shutdown.is_alive())
+            self.capture.assert_not_called()
+            self.assertFalse((folder / "eof").exists())
+            self.assertFalse((folder / "stop").exists())
+            with self.assertRaises(fleet.Invalid), m.connection():
+                pass
+            with self.assertRaises(fleet.Invalid):
+                untouched.start()
+            with self.assertRaises(fleet.Invalid):
+                self.registry.add("late", "demo")
+            with self.assertRaises(fleet.Invalid):
+                self.registry.finish(pending.spec["id"], True, pending.reservation_id)
+        shutdown.join(4)
+        self.assertFalse(shutdown.is_alive())
+        self.capture.assert_called_once_with(m.port, m.spec["key"])
+        self.assertEqual(m.state, "stopped")
+        self.assertTrue((folder / "eof").exists())
+        size = (folder / "disk.part").stat().st_size
+        time.sleep(0.15)
+        self.assertEqual((folder / "disk.part").stat().st_size, size)
+        self.assertFalse((existing / "stop").exists())
+        self.registry.close()
+        self.assertEqual((folder / "stop").read_text(), "stop\n")
+
+    def test_close_preserves_preexisting_guest_and_stops_failed_or_booting(self):
+        attached, external = self.machine("lima.yaml", "attached")
+        failed, provisioned = self.machine("fail")
+        booting, waiting = self.machine("provision")
+        attached.start()
+        self.until(lambda: attached.state == "ready")
+        failed.start()
+        self.until(lambda: failed.state == "error")
+        booting.start()
+        self.until((waiting / "lima.yaml").exists)
+        self.registry.close()
+        self.assertTrue((external / "eof").exists())
+        self.assertFalse((external / "stop").exists())
+        self.assertEqual((provisioned / "stop").read_text(), "stop\n")
+        self.assertEqual((waiting / "stop").read_text(), "stop\n")
+
+    def test_managed_lima_poweron_requires_ownership_acknowledgement(self):
+        _, folder = self.machine("lima.yaml")
+        self.enterContext(patch.object(fleet.vm, "VM", folder))
+        self.enterContext(patch.object(fleet.vm, "INSTANCE", "slot"))
+        lima = self.enterContext(patch.object(fleet.vm, "lima"))
+        stdin = SimpleNamespace(buffer=io.BytesIO(b""))
+        self.enterContext(patch.object(fleet.vm, "sys", SimpleNamespace(stdin=stdin)))
+        control = self.enterContext(redirect_stdout(io.StringIO()))
+        lima.return_value.stdout = "Running\n"
+        fleet.vm.prepare({}, managed=True)
+        self.assertEqual(control.getvalue(), "")
+        lima.return_value.stdout = "Stopped\n"
+        with self.assertRaises(SystemExit):
+            fleet.vm.prepare({}, managed=True)
+        self.assertEqual(control.getvalue(), "@slot:poweron\n")
+        stdin.buffer = io.BytesIO(b"start\n")
+        fleet.vm.prepare({}, managed=True)
+        self.assertEqual(
+            [call.args[1] for call in lima.call_args_list],
+            ["list", "list", "list", "start"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

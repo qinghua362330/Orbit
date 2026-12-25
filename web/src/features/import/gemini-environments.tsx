@@ -32,6 +32,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
+import { linuxTerminals } from '@/lib/deployment'
 import type { GeminiPanelEvidence } from '@/lib/gemini-account-status'
 import {
   type GeminiModelCatalogEntry,
@@ -79,6 +80,7 @@ import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
+import { isTerminalPanel } from '@/features/vm/terminal-slots'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
@@ -2126,17 +2128,34 @@ export function GeminiReauthPanel({
   )
 }
 
-export function GeminiEnvironments({
-  environmentId,
-  initialTab,
-  initialReauthOpen = false,
-  onDisable,
-}: {
+type GeminiEnvironmentsProps = {
   environmentId?: string
   initialTab?: 'account' | 'proxy' | 'test'
   initialReauthOpen?: boolean
   onDisable?: (trigger: HTMLElement) => void
-}) {
+}
+
+export function GeminiEnvironments(props: GeminiEnvironmentsProps) {
+  if (!props.environmentId && !linuxTerminals && isTerminalPanel()) {
+    return (
+      <p className='text-sm text-muted-foreground' role='status'>
+        本机新建槽位已切换为 Claude Code 终端。请在
+        <Link to='/vm' className='text-primary underline'>
+          槽位列表
+        </Link>
+        创建终端槽位或管理已有的 Gemini 环境。
+      </p>
+    )
+  }
+  return <GeminiEnvironmentBody {...props} />
+}
+
+function GeminiEnvironmentBody({
+  environmentId,
+  initialTab,
+  initialReauthOpen = false,
+  onDisable,
+}: GeminiEnvironmentsProps) {
   const isImport = !environmentId
   const client = useQueryClient()
   const perms = useVmPerms()

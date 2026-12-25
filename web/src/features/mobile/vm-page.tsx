@@ -5,10 +5,12 @@ import {
   ArrowRight,
   LayoutGrid,
   LayoutList,
+  Plus,
   Search,
   SlidersHorizontal,
   X,
 } from 'lucide-react'
+import { linuxTerminals } from '@/lib/deployment'
 import { slotCodeOf } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
@@ -20,6 +22,11 @@ import {
 import { capabilitiesFor } from '@/features/auth/capabilities'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
+import { TerminalSlotList } from '@/features/vm/terminal-slot-list'
+import {
+  terminalClusterWarning,
+  useTerminalSlots,
+} from '@/features/vm/terminal-slots'
 import { useVmSlots } from '@/features/vm/use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from '@/features/vm/vm-batch'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
@@ -71,14 +78,21 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const [opened, setOpened] = useState<OpenedSlot | null>(null)
   const [ordering, setOrdering] = useState(false)
   const [orderingId, setOrderingId] = useState<string | null>(null)
-  const dialogs = useVmListDialogs()
+  const {
+    slots: allTerminals,
+    failed: terminalFailed,
+    clusterUnavailable,
+  } = useTerminalSlots()
   const role = me.data?.role
   const board = prefs.view === 'board'
   const { metric, filter, sort, dir, supplier, pin, showCode } = prefs
   // Google 只对管理员开放。
   const kind = prefs.platform === 'gemini' && !isAdmin ? 'all' : prefs.platform
+  const dialogs = useVmListDialogs(kind, (next) => patch({ platform: next }))
+  const showTerminals = kind === 'all' || kind === 'claude'
+  const terminalSlots = showTerminals ? allTerminals : undefined
   useEffect(() => {
-    document.title = '虚拟机 · vm2api'
+    document.title = '虚拟机 · Orbit'
   }, [])
   // 别的页面带着平台链过来时按它看。
   useEffect(() => {
@@ -199,7 +213,11 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
       {(['all', ...VM_PLATFORMS] as const)
         .filter((key) => key !== 'gemini' || isAdmin)
         .map((key) => {
-          const count = scoped.filter((vm) => matchesKind(vm, key)).length
+          const count =
+            scoped.filter((vm) => matchesKind(vm, key)).length +
+            (key === 'all' || key === 'claude'
+              ? (allTerminals?.length ?? 0)
+              : 0)
           return (
             <button
               key={key}
@@ -237,34 +255,79 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
     onClick: () => changeRange({ filter: filter === key ? 'all' : key }),
   })
 
+  const views = (
+    <div role='group' aria-label='视图' className='m-view'>
+      {(
+        [
+          ['list', '列表', LayoutList],
+          ['board', '全景图', LayoutGrid],
+        ] as const
+      ).map(([key, label, Icon]) => (
+        <button
+          key={key}
+          type='button'
+          aria-label={label}
+          aria-pressed={prefs.view === key}
+          onClick={() => {
+            if (prefs.view === key) return
+            patch({ view: key })
+            setOpened(null)
+            setOrdering(false)
+            window.scrollTo(0, 0)
+          }}
+        >
+          <Icon aria-hidden />
+        </button>
+      ))}
+    </div>
+  )
+  if (terminalSlots && !readOnly && !slots.length && !vmsQ.isError) {
+    return (
+      <Main fluid className='vm-ed ve-page m-page m-vms grow'>
+        <h1 className='sr-only'>虚拟机</h1>
+        <HeaderActions>{views}</HeaderActions>
+        {linuxTerminals && <div className='px-4 pt-2'>{platforms}</div>}
+        {clusterUnavailable && (
+          <p role='alert' className='px-4 py-2 text-sm text-destructive'>
+            {terminalClusterWarning}
+          </p>
+        )}
+        <div className='flex items-center justify-between px-4 pt-3'>
+          <h2 className='font-semibold'>终端槽位</h2>
+          <Button size='sm' aria-label='创建槽位' onClick={dialogs.openCreate}>
+            <Plus />
+            创建槽位
+          </Button>
+        </div>
+        <SlotStage
+          data={data}
+          dialogs={dialogs}
+          order={[]}
+          opened={null}
+          onOpen={setOpened}
+        >
+          <div className='min-w-0 px-4'>
+            <TerminalSlotList slots={terminalSlots} grid={board} standalone />
+          </div>
+        </SlotStage>
+      </Main>
+    )
+  }
   return (
     <Main fluid className='vm-ed ve-page m-page m-vms grow'>
       <h1 className='sr-only'>虚拟机</h1>
       <HeaderActions>
-        <div role='group' aria-label='视图' className='m-view'>
-          {(
-            [
-              ['list', '列表', LayoutList],
-              ['board', '全景图', LayoutGrid],
-            ] as const
-          ).map(([key, label, Icon]) => (
-            <button
-              key={key}
-              type='button'
-              aria-label={label}
-              aria-pressed={prefs.view === key}
-              onClick={() => {
-                if (prefs.view === key) return
-                patch({ view: key })
-                setOpened(null)
-                setOrdering(false)
-                window.scrollTo(0, 0)
-              }}
-            >
-              <Icon aria-hidden />
-            </button>
-          ))}
-        </div>
+        {views}
+        {linuxTerminals && canCreate && !readOnly && (
+          <button
+            type='button'
+            className='m-x'
+            aria-label='创建槽位'
+            onClick={dialogs.openCreate}
+          >
+            <Plus aria-hidden />
+          </button>
+        )}
         <button
           type='button'
           className='m-x'
@@ -274,6 +337,21 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
           <SlidersHorizontal aria-hidden />
         </button>
       </HeaderActions>
+      {showTerminals && clusterUnavailable && (
+        <p role='alert' className='px-4 py-2 text-sm text-destructive'>
+          {terminalClusterWarning}
+        </p>
+      )}
+      {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
+        <p className='px-4 py-2 text-sm text-destructive' role='alert'>
+          Claude Code 终端服务暂时不可用，请稍后重试。
+        </p>
+      )}
+      {!readOnly && terminalSlots?.length ? (
+        <div className='min-w-0 px-4'>
+          <TerminalSlotList slots={terminalSlots} grid={board} />
+        </div>
+      ) : null}
       <QueryGate
         loading={
           kind === 'gemini'
@@ -359,7 +437,9 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
           opened={opened}
           onOpen={setOpened}
         >
-          {list.length || (board && ordering) ? null : (
+          {list.length ||
+          terminalSlots?.length ||
+          (board && ordering) ? null : (
             <div className='m-empty'>
               <p>
                 {slots.length ? '没有符合条件的虚拟机。' : '还没有虚拟机。'}
@@ -470,6 +550,7 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
             me.data?.afo_mode?.enabled === true
           }
           isAdmin={isAdmin}
+          terminalMode={!!allTerminals && !linuxTerminals}
           readOnly={readOnly}
           canCreate={canCreate}
           canBatch={canBatch}

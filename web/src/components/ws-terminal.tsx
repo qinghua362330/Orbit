@@ -10,6 +10,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { api } from '@/lib/api'
+import { panelSocketUrl } from '@/lib/deployment'
 import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
@@ -343,9 +344,10 @@ export const WsTerminal = forwardRef<
       .then(({ ticket, cli_bin }) => {
         if (disposed) return
         if (cli_bin) onCliBinRef.current?.(cli_bin)
-        const base = new URL(apiBase() || window.location.origin)
-        base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
-        base.pathname = socketPath
+        const base = panelSocketUrl(
+          apiBase() || window.location.origin,
+          socketPath
+        )
         base.search = new URLSearchParams({
           ticket,
           cols: String(term.cols),

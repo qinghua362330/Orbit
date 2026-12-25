@@ -81,6 +81,7 @@ function render(subject: ClaudeTranslationPlugin) {
   const client = new QueryClient()
   client.setQueryData(apiKeysQueryOptions().queryKey, {
     keys: [
+      { id: 'key_terminal_slot2', name: 'Terminal slot' },
       {
         id: 'key-one',
         name: 'Deploy key',
@@ -196,11 +197,13 @@ it('sets a direction per key, masked, with the provider a rule needs', () => {
       config: {
         mode: 's2t',
         rule_scope: 'api_key',
-        api_key_rules: { 'key-one': 'zh-en' },
+        api_key_rules: { 'key-one': 'zh-en', key_terminal_slot2: 's2t' },
       },
     })
   )
   expect(html).toContain('sk-vm-example…9876')
+  expect(html).not.toContain('Terminal slot')
+  expect(html).not.toContain('key_terminal_slot2')
   expect(html).not.toContain('raw-secret-that-must-not-render')
   expect(html).not.toContain('Taiwan')
   expect(html).toContain('DeepSeek 模型')

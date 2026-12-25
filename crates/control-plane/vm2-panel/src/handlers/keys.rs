@@ -35,6 +35,12 @@ use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
 
 pub mod image;
 mod resources;
+mod terminal_slots;
+
+pub use terminal_slots::{
+    import_terminal_owner, is_terminal_key_id, issue_terminal_key, reveal_terminal_key, terminal_key_exists,
+    terminal_key_id, terminal_slot_id,
+};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -604,6 +610,9 @@ fn is_delegated(auth: &AuthContext) -> bool {
 
 /// `panelOwnsKey(req, rec)`.
 fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
+    if rec["id"].as_str().is_some_and(is_terminal_key_id) && !terminal_slots::admin(auth) {
+        return false;
+    }
     let owner = normalize_owner_id(get(rec, "user_id"));
     panel_owns_row(auth, rec["key_mode"] == "image_only", owner.as_deref())
 }
@@ -642,6 +651,18 @@ async fn owned(data: &PanelData, auth: &AuthContext, id: &str) -> Result<Value, 
         Some(rec) if panel_owns_key(auth, &rec) => Ok(rec),
         _ => Err(Box::new(not_found())),
     }
+}
+
+async fn owned_for_request(
+    data: &PanelData,
+    auth: &AuthContext,
+    meta: &RequestMeta,
+    id: &str,
+) -> Result<Value, Box<Response>> {
+    if is_terminal_key_id(id) && !terminal_slots::local_admin(auth, meta) {
+        return Err(Box::new(not_found()));
+    }
+    owned(data, auth, id).await
 }
 
 /// `vmPoolHttpStatus(code)`.
@@ -1007,9 +1028,15 @@ async fn list_keys(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    list_keys_with_loader(data, &auth, &meta, |data, auth, filter_owner| async move {
-        build_key_list(&data, &auth, filter_owner.as_deref()).await
-    })
+    let show_terminal = terminal_slots::local_admin(&auth, &meta);
+    list_keys_with_loader(
+        data,
+        &auth,
+        &meta,
+        move |data, auth, filter_owner| async move {
+            build_key_list(&data, &auth, filter_owner.as_deref(), show_terminal).await
+        },
+    )
     .await
 }
 
@@ -1037,6 +1064,7 @@ where
     let bypass = search_param(&meta.search, "refresh").as_deref() == Some("1");
     let cache_params = json!({
         "delegated": is_delegated(auth),
+        "showTerminal": terminal_slots::local_admin(auth, meta),
         "apiKeyKind": if auth.has_api_key_kind() { json!("master") } else { Value::Null },
         "role": ident.role.as_str(),
         "panelUserId": normalize_owner_id(auth.user_id.as_ref().map(|s| json!(s)).as_ref()),
@@ -1071,6 +1099,7 @@ async fn build_key_list(
     data: &PanelData,
     auth: &AuthContext,
     filter_owner: Option<&str>,
+    show_terminal: bool,
 ) -> Result<Value, NoData> {
     // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
     let live_inflight = data.key_inflight.live_inflight_by_key();
@@ -1088,7 +1117,9 @@ async fn build_key_list(
     for (r, pools) in &rows {
         // Apply the detail endpoint's ownership rule before materializing the
         // entire row, including the secrets of unrelated tenants, as JSON.
-        if !panel_owns_row(auth, r.key_mode == "image_only", r.user_id.as_deref()) {
+        if (!show_terminal && is_terminal_key_id(&r.id))
+            || !panel_owns_row(auth, r.key_mode == "image_only", r.user_id.as_deref())
+        {
             continue;
         }
         let rec = rec_json(r);
@@ -1156,13 +1187,14 @@ async fn build_key_list(
 async fn key_stats(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let rec = match owned(data, &auth, &id).await {
+    let rec = match owned_for_request(data, &auth, &meta, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
@@ -1194,42 +1226,67 @@ async fn key_stats(
 async fn reveal_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let rec = match owned(data, &auth, &id).await {
+    let rec = match owned_for_request(data, &auth, &meta, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
-    match plain_api_key(&rec, data) {
-        None => json(
-            StatusCode::CONFLICT,
-            &json!({ "ok": false, "error": { "message": "该密钥只留了哈希，无法还原明文；请换新", "code": "key_not_recoverable" } }),
-        ),
-        Some(key) => json(
+    match reveal_plain(&rec, data) {
+        Err(response) => response,
+        Ok(key) => no_store(json(
             StatusCode::OK,
             &json!({ "ok": true, "id": rec["id"], "name": rec["name"], "key": key }),
-        ),
+        )),
     }
+}
+
+fn reveal_plain(rec: &Value, data: &PanelData) -> Result<String, Response> {
+    if rec["id"].as_str().is_some_and(is_terminal_key_id) {
+        terminal_slots::require_active(rec)?;
+    }
+    plain_api_key(rec, data).ok_or_else(|| {
+        json(
+            StatusCode::CONFLICT,
+            &json!({ "ok": false, "error": { "message": "该密钥只留了哈希，无法还原明文；请换新", "code": "key_not_recoverable" } }),
+        )
+    })
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// `POST /api/panel/api-keys/:id/rotate`.
 async fn rotate_key(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let rec = match owned(data, &auth, &id).await {
+    let rec = match owned_for_request(data, &auth, &meta, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
+    if is_terminal_key_id(&id)
+        && let Err(r) = terminal_slots::require_active(&rec)
+            .and_then(|_| terminal_slots::require_encryption(data))
+            .and_then(|_| terminal_slots::require_rotatable(&id))
+    {
+        return r;
+    }
     let repo = data.store.api_keys();
     let key = generate_api_key();
     let key_hash = hash_key(&hash_secret(&state.config.env), &key);
@@ -1263,23 +1320,25 @@ async fn rotate_key(
         o.insert("key".into(), json!(key));
         o.insert("_plain_key".into(), json!(key));
     }
-    json(
+    data.key_list_cache.clear();
+    no_store(json(
         StatusCode::OK,
         &json!({ "ok": true, "item": Value::Object(public_key_view(&out, true, data)) }),
-    )
+    ))
 }
 
 /// `POST /api/panel/api-keys/:id/reset-quota`.
 async fn reset_quota(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
     Path(id): Path<String>,
 ) -> Response {
     let data = match data_of(&state) {
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let rec = match owned(data, &auth, &id).await {
+    let rec = match owned_for_request(data, &auth, &meta, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
@@ -1328,10 +1387,13 @@ async fn delete_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let current = match owned(data, &auth, &id).await {
+    let current = match owned_for_request(data, &auth, &meta, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
+    if let Err(e) = terminal_slots::check_delete(&id) {
+        return key_failure(e, None);
+    }
     let data = match prepare_key_write(&state, data, &auth, Some(&current), &mut Value::Null, true)
     {
         Ok(d) => d,
@@ -1370,6 +1432,7 @@ async fn delete_key(
     {
         c.publish(data.store.cache().as_ref());
     }
+    data.key_list_cache.clear();
     json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
 }
 
@@ -1493,8 +1556,12 @@ async fn create_record(
     data: &PanelData,
     input: &Value,
     binding: Option<&PoolBinding>,
+    terminal_id: Option<String>,
 ) -> Result<(ApiKeyRecord, String), KeyError> {
     let (mut rec_t, key) = build_record(state, data, input)?;
+    if let Some(id) = terminal_id {
+        rec_t.id = id;
+    }
     let key_hash = rec_t
         .key_hash
         .as_deref()
@@ -1845,8 +1912,14 @@ async fn create_inner(
             .filter(|p| admin && scope.group_type != "gemini" && sched_exists(p))
             .map(|p| resources::legacy_binding(Some(p), "legacy_scope"))
     });
-    let (latest, plain) =
-        create_record(state, data, &Value::Object(create_in), binding.as_ref()).await?;
+    let (latest, plain) = create_record(
+        state,
+        data,
+        &Value::Object(create_in),
+        binding.as_ref(),
+        None,
+    )
+    .await?;
     data.key_list_cache.clear();
     let mut latest_json = rec_json(&latest);
     if let Some(o) = latest_json.as_object_mut() {
@@ -2107,7 +2180,7 @@ async fn update_key(
         snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
         (&snapshot_data, current, Some(ids))
     } else {
-        let current = match owned(data, &auth, &id).await {
+        let current = match owned_for_request(data, &auth, &meta, &id).await {
             Ok(r) => r,
             Err(r) => return *r,
         };
@@ -2122,6 +2195,9 @@ async fn update_key(
         Err(e) => return key_failure(e, None),
     };
     let data = &prepared;
+    if let Err(e) = terminal_slots::check_limits(&id, &body) {
+        return key_failure(e, None);
+    }
     if body
         .get("key_mode")
         .is_some_and(|mode| mode != &current["key_mode"])
@@ -2235,6 +2311,13 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
+    if is_terminal_key_id(id) && touches_scope {
+        return Err(KeyError::new(
+            "terminal_scope_locked",
+            "本机终端密钥只能用于原槽位，不能修改平台或资源池",
+        )
+        .with_status(409));
+    }
     let read_bindings;
     let ids: &[String] = if let Some(bound) = bound {
         bound

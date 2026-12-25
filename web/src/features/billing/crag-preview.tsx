@@ -80,7 +80,7 @@ export function CragPreviewPage() {
   const latestSeq = useRef<number | undefined>(undefined)
 
   useLayoutEffect(() => {
-    document.title = 'CRAG 订阅预览 · vm2api'
+    document.title = 'CRAG 订阅预览 · Orbit'
     const root = document.documentElement
     const originalThemes = ['light', 'dark'].filter((theme) =>
       root.classList.contains(theme)

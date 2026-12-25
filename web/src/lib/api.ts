@@ -12,6 +12,7 @@ import type {
   VmActiveHours,
   VmQuotaOverride,
 } from '@/types/panel-vm'
+import { fixedPanel, panelPrefix } from '@/lib/deployment'
 import {
   apiBase,
   expirePanelSession,
@@ -179,6 +180,7 @@ export async function panelFetch(
   const url = `${apiBase() || ''}${path}`
   const res = await fetch(url, {
     ...opts,
+    ...(fixedPanel && { mode: 'same-origin', redirect: 'error' }),
     credentials: 'include',
     headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
   })
@@ -188,7 +190,8 @@ export async function panelFetch(
 
 export async function api<T = unknown>(
   path: string,
-  opts: RequestInit = {}
+  opts: RequestInit = {},
+  onHeaders?: (headers: Headers) => void
 ): Promise<T> {
   if (!hasSession()) throw new ApiError('未登录', 401)
   const res = await panelFetch(path, opts)
@@ -203,11 +206,13 @@ export async function api<T = unknown>(
       transportFailure(res.status, res.statusText)
     )
   }
-  return unwrapEnvelope(json, res.status) as T
+  const data = unwrapEnvelope(json, res.status) as T
+  onHeaders?.(res.headers)
+  return data
 }
 
 export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {
-  const res = await fetch(`/api/panel/crag-shop/device${path}`, {
+  const res = await fetch(`${panelPrefix}/api/panel/crag-shop/device${path}`, {
     ...opts,
     credentials: 'same-origin',
     cache: 'no-store',
@@ -412,11 +417,12 @@ async function postLogin(
   path: string,
   body: Record<string, unknown>
 ): Promise<{ res: Response; json: LoginPayload; url: string }> {
-  const url = `${base || ''}${path}`
+  const url = `${fixedPanel ? apiBase() : base || ''}${path}`
   let res: Response
   try {
     res = await fetch(url, {
       method: 'POST',
+      ...(fixedPanel && { mode: 'same-origin', redirect: 'error' }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

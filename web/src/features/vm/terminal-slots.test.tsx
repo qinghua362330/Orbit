@@ -1,0 +1,287 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CreateVmBody } from './create-vm-dialog'
+import { TerminalIntegrity } from './terminal-integrity'
+import { TerminalSessionList } from './terminal-session-list'
+import { TerminalSlotUsage } from './terminal-slot-usage'
+import {
+  localTerminalPanel,
+  terminalPath,
+  type TerminalSlot,
+} from './terminal-slots'
+import type { TerminalHistory } from './terminal-summary'
+
+const origin = 'http://127.0.0.1:8787'
+const vm: TerminalSlot = {
+  id: 'slot2',
+  name: '测试槽',
+  mode: 'demo',
+  state: 'ready',
+  model: 'sonnet',
+  detail: '',
+  cli: 'Claude Code',
+  active: 0,
+}
+
+function renderCreate(
+  rows: TerminalSlot[] | null | undefined,
+  role = 'admin',
+  hostname = '127.0.0.1'
+) {
+  vi.stubGlobal('location', { origin, hostname })
+  vi.stubGlobal('localStorage', { getItem: () => null })
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { user: 'test', role })
+  if (rows !== undefined) client.setQueryData(['panel', 'terminal-slots'], rows)
+  return renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <CreateVmBody onDone={() => undefined} />
+    </QueryClientProvider>
+  )
+}
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('本机终端槽', () => {
+  it('只在当前启动完成校验后展示完整 SHA-256 和对应版本的官方清单', () => {
+    const hash = '2a'.repeat(32)
+    const row: TerminalSlot = { ...vm, cli: '2.1.357', cli_sha256: hash }
+    const render = (overrides: Partial<TerminalSlot> = {}) =>
+      renderToStaticMarkup(<TerminalIntegrity vm={{ ...row, ...overrides }} />)
+    const html = render()
+    expect(html).toContain('原版启动校验通过')
+    expect(html).toContain(hash)
+    expect(html).toContain(
+      'https://downloads.claude.ai/claude-code-releases/2.1.357/manifest.json'
+    )
+    expect(html).toContain('离线模拟模型')
+    expect(render({ mode: 'native' })).toContain('工具由调用端执行')
+    expect(render({ mode: 'deepseek' })).toContain('DeepSeek Flash')
+    expect(render({ state: 'stopped' })).toBe('')
+    expect(render({ state: 'error' })).toBe('')
+    expect(render({ cli_sha256: null })).toBe('')
+    expect(render({ cli_sha256: 'x'.repeat(64) })).toBe('')
+    expect(render({ cli: '2/../../../1' })).toBe('')
+    expect(render({ cli: null })).toBe('')
+  })
+
+  it('只向同源本机请求管理员数据', () => {
+    expect(localTerminalPanel('127.0.0.1', origin, '')).toBe(true)
+    expect(localTerminalPanel('127.0.0.1', origin, origin)).toBe(true)
+    expect(
+      localTerminalPanel('127.0.0.1', origin, 'https://remote.example')
+    ).toBe(false)
+    expect(localTerminalPanel('localhost.example', origin, '')).toBe(false)
+    expect(terminalPath('a/b')).toBe('/api/panel/terminal-slots/a%2Fb')
+  })
+
+  it('启用但尚无槽位时也直接用原生 CLI 表单', () => {
+    const html = renderCreate([])
+    expect(html).toContain('Claude Code 终端')
+    expect(html).toMatch(/<input[^>]*checked=""[^>]*value="native"/)
+    expect(html).toContain('DeepSeek Flash')
+    expect(html).toContain('离线演示')
+    expect(html).toContain('创建并启动')
+    expect(html).not.toContain('推理内核')
+    expect(html).not.toContain('terminal-upstream')
+  })
+
+  it('配置仍在请求或扩展不可用时，不退回旧表单', () => {
+    expect(renderCreate(undefined)).toContain('正在获取槽位配置')
+    expect(renderCreate(null)).toContain('无法获取槽位配置')
+    expect(renderCreate([vm], 'user')).not.toContain('<form')
+    const remote = renderCreate([vm], 'admin', 'remote.example')
+    expect(remote).toContain('只能在本机创建')
+    expect(remote).not.toContain('<form')
+  })
+
+  const stats = {
+    requests: 2,
+    reused: 1,
+    errors: 0,
+    unknown_usage: 0,
+    input_tokens: 9,
+    cache_read_input_tokens: 30,
+    cache_creation_input_tokens: 1,
+    output_tokens: 4,
+    total_tokens: 44,
+    cache_hit_rate: 0.75,
+    p50_first_ms: 32,
+  }
+
+  it('用量区分未缓存、读缓存、写缓存和输出', () => {
+    const client = new QueryClient()
+    const midnight = new Date().setHours(0, 0, 0, 0)
+    client.setQueryData(
+      ['panel', 'terminal-usage', terminalPath(vm.id), true, midnight],
+      {
+        today: stats,
+        totals: stats,
+        recent: [
+          {
+            ...stats,
+            request_id: 'req_0123456789abcdef0123456789abcdef',
+            created_ms: Date.now(),
+            route: '/v1/messages',
+            status: 'ok',
+            first_ms: 32,
+            elapsed_ms: 46,
+          },
+        ],
+        sessions: [],
+      }
+    )
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <TerminalSlotUsage vm={vm} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('模拟计数')
+    expect(html).toContain('包含槽内终端对话')
+    expect(html).toContain('缓存读')
+    expect(html).toContain('缓存写')
+    expect(html).toContain('75%')
+    expect(html).toContain('32 ms')
+    expect(html).toContain('>44<')
+    expect(html).toContain('后台终端')
+    expect(html).toContain('会话 0 个')
+    expect(html).toContain('按请求 ID 筛选最近记录')
+    expect(html).toContain('>req_01234567<')
+  })
+
+  it('停机快照只展示恢复汇总，不读取会话详情，兼容未保存历史的旧快照', () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const history: TerminalHistory = {
+      enabled: true,
+      total: 63,
+      saved: 59,
+      archived: 57,
+      interrupted: 4,
+      waiting_tool: 0,
+      resumed: 22,
+      errors: 0,
+    }
+    function renderOffline(summary?: TerminalHistory) {
+      const client = new QueryClient()
+      const midnight = new Date().setHours(0, 0, 0, 0)
+      client.setQueryData(
+        ['panel', 'terminal-usage', terminalPath(vm.id), false, midnight],
+        {
+          today: stats,
+          totals: stats,
+          snapshot_ms: Date.now(),
+          recent: [],
+          sessions: [{ id: 'private-id', name: '不应展示的会话名' }],
+          history: summary,
+        }
+      )
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <TerminalSlotUsage vm={{ ...vm, state: 'stopped' }} />
+        </QueryClientProvider>
+      )
+    }
+    const html = renderOffline(history)
+    expect(html).toContain('已保存，可续聊 59 个')
+    expect(html).toContain('中断需核对 4 个')
+    expect(html).toContain('累计恢复 22 次')
+    expect(html).not.toMatch(
+      /后台终端|最近会话|已归档|等待工具|private-id|不应展示的会话名/
+    )
+    for (const legacy of [
+      renderOffline(),
+      renderOffline({ ...history, enabled: false }),
+    ]) {
+      expect(legacy).toContain('离线记录')
+      expect(legacy).toContain('75%')
+      expect(legacy).not.toContain('会话恢复')
+    }
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('空白备用仅显示预热状态及进程，不提供固定会话 ID', () => {
+    const standby = {
+      id: 'internal',
+      name: 'internal standby',
+      model: 'sonnet',
+      turns: 0,
+      pid: 122,
+      state: 'idle',
+      standby: true,
+      warm: true,
+      last_use_ms: 50,
+    }
+    const html = renderToStaticMarkup(
+      <TerminalSessionList
+        sessions={[
+          standby,
+          {
+            ...standby,
+            id: 'starting',
+            pid: null,
+            warm: false,
+            state: 'starting',
+          },
+        ]}
+      />
+    )
+    expect(html).toContain('空白备用 2 个')
+    expect(html).toContain('会话 0 个')
+    expect(html).toContain('预热可用 · PID 122')
+    expect(html).toContain('预热中')
+    expect(html).toContain('自动预热不会向模型发送消息')
+    expect(html).not.toContain('复制 X-Session-ID')
+    expect(html).not.toContain('internal')
+    expect(html).not.toContain('<details')
+  })
+
+  it('真实会话按最近使用时间折叠展示，保留旧会话与等待状态，不显示正文', () => {
+    const base = {
+      id: 'one',
+      name: '较早会话',
+      model: 'sonnet',
+      turns: 0,
+      pid: 123,
+      state: 'idle',
+      warm: true,
+      last_use_ms: 10,
+      prompt: 'private prompt',
+    }
+    const sessions = [
+      base,
+      {
+        ...base,
+        id: 'two',
+        name: '最新会话',
+        turns: 2,
+        pid: null,
+        warm: false,
+        last_use_ms: 100,
+      },
+      { ...base, id: 'three', name: '运行', state: 'running', pid: 124 },
+      { ...base, id: 'four', name: '工具', state: 'waiting_tool', pid: 125 },
+    ]
+    const html = renderToStaticMarkup(
+      <TerminalSessionList sessions={sessions} />
+    )
+    expect(html).toContain('会话 4 个')
+    expect(html).toContain('<summary')
+    expect(html).not.toMatch(/<details[^>]* open/)
+    expect(html).toContain('overflow-y-auto')
+    expect(html.indexOf('最新会话')).toBeLessThan(html.indexOf('较早会话'))
+    expect(sessions[0]).toBe(base)
+    for (const label of [
+      '运行中',
+      '等待工具',
+      '进程就绪',
+      '暂无进程，可恢复',
+      'PID 123',
+      '2 轮',
+    ])
+      expect(html).toContain(label)
+    expect(html.match(/aria-label="复制 X-Session-ID"/g)).toHaveLength(4)
+    expect(html).not.toContain('private prompt')
+  })
+})

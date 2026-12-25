@@ -2,12 +2,14 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
+import { linuxTerminals } from '@/lib/deployment'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { isTerminalPanel } from '@/features/vm/terminal-slots'
 import { VmPackageImportCard } from './vm-package-card'
 
 // 两个页签各自很大，只下载当前打开的那个。
@@ -21,6 +23,29 @@ const GeminiEnvironments = lazy(() =>
 )
 
 export function ImportPage() {
+  if (!linuxTerminals && isTerminalPanel())
+    return (
+      <PageHeader
+        title={VIEW_TITLES.import}
+        description='新建 Claude Code 终端槽位，或为已有的空槽补充账号。'
+      >
+        <Suspense
+          fallback={
+            <SectionSkeleton
+              titleWidth='w-28'
+              showDescription={false}
+              rows={8}
+            />
+          }
+        >
+          <OnboardFlow />
+        </Suspense>
+      </PageHeader>
+    )
+  return <ImportTabs />
+}
+
+function ImportTabs() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const meResolved = me.data !== undefined || me.isError
@@ -52,7 +77,11 @@ export function ImportPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.import}
-      description='从一台空槽到可调度：建槽、绑出口、导入账号、初装。'
+      description={
+        linuxTerminals
+          ? '新建 Claude Code 终端或 Codex 槽，导入 Gemini，或为已有空槽补充账号。'
+          : '从一台空槽到可调度：建槽、绑出口、导入账号、初装。'
+      }
     >
       <Tabs
         value={activeTab}

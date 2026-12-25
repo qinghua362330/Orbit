@@ -32,7 +32,11 @@ impl ExtBuilder {
     }
 }
 
-pub fn install(_builder: &mut ExtBuilder, _host: Arc<dyn SlotHost>) {}
+pub fn install(builder: &mut ExtBuilder, _host: Arc<dyn SlotHost>) {
+    if crate::terminal_slots::backend_configured() {
+        builder.panel = Some(Arc::new(crate::terminal_panel::TerminalPanel));
+    }
+}
 
 pub(crate) struct HostPorts {
     pub slots: Arc<SlotPlane>,

@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
 #
-# vm2api 一键安装 / 更新
-# 更新流程：
-#   查 GitHub Release → 停服务 → 换版本 → 保留配置 → 拉起。
-#
-# 安装:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
-# 更新:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
-# 检查:
-#   sudo bash /opt/vm2api/deploy/install.sh check
+# 保留上游 vm2api 安装器，供原有部署维护。
+# Orbit 部署说明见 deploy/terminal-linux/README.md。
 #
 set -euo pipefail
 
@@ -181,6 +173,9 @@ need_root() {
 
 usage() {
   cat <<EOF
+Orbit 使用独立部署模板，详见 https://github.com/qinghua362330/Orbit/blob/orbit/deploy/terminal-linux/README.md
+以下命令仅用于上游 vm2api。安装和升级上游版本需显式设置 ORBIT_ALLOW_UPSTREAM_INSTALL=1。
+
 用法: $(basename "$0") [命令] [选项]
 
 命令:
@@ -4111,6 +4106,22 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# This compatibility installer resolves upstream releases, even with
+# --from-source. Stop before root checks, downloads, or changes to a host.
+case "$COMMAND" in
+  install|upgrade|update)
+    if [ "${ORBIT_ALLOW_UPSTREAM_INSTALL:-}" != 1 ]; then
+      cat >&2 <<'ORBIT_HELP'
+已停止。此脚本会安装或升级上游 vm2api，可能覆盖已有的 Orbit 部署。
+部署 Orbit 请使用仓库内的 deploy/terminal-linux/README.md。
+https://github.com/qinghua362330/Orbit/blob/orbit/deploy/terminal-linux/README.md
+只有明确需要维护上游 vm2api 时，才为这一次运行设置 ORBIT_ALLOW_UPSTREAM_INSTALL=1。
+ORBIT_HELP
+      exit 2
+    fi
+    ;;
+esac
 
 case "$COMMAND" in
   install) cmd_install ;;

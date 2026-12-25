@@ -1,25 +1,25 @@
-name: Bug 报告
-description: 部署、VM 创建、请求失败等问题。提交前请先阅读 ISSUE_GUIDE.md
+name: Orbit Bug 报告
+description: 反馈 Orbit 部署、创建槽位、终端或 API 请求问题
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈。请先阅读 [Issue 提交指南](https://github.com/dofastted/vm2api/blob/main/ISSUE_GUIDE.md)，里面有版本、环境、日志的收集命令。
+        请先阅读 [Orbit 问题反馈指南](https://github.com/qinghua362330/Orbit/blob/orbit/.github/ISSUE_GUIDE.md)。
 
-        > ⚠️ Issue 公开可见。API Key、OAuth / setup-token、sessionKey、Cookie、代理账号密码、公网 IP **全部打码**；不要上传 `.env`、`vms/*.json`、数据库。
+        > Issue 公开可见。请遮盖密钥、Cookie、个人信息和主机地址。不要上传配置、数据库、登录文件或磁盘镜像。
 
   - type: checkboxes
     id: preflight
     attributes:
       label: 提交前自查
       options:
-        - label: 已升级到最新 Release，问题仍存在（或无法升级，已在下方说明原因）
+        - label: 已确认使用 Orbit，并记录了出现问题的版本
           required: true
         - label: 已搜索现有 Issues，没有重复
           required: true
-        - label: 已阅读 ISSUE_GUIDE.md，并对贴出的所有内容做了脱敏
+        - label: 已阅读 Orbit 问题反馈指南，并对公开内容做了脱敏
           required: true
 
   - type: dropdown
@@ -44,8 +44,8 @@ body:
     id: version
     attributes:
       label: 1. 使用的版本
-      description: "`cat /opt/vm2api/VERSION`；升级后出现的问题写“旧版本 → 新版本”"
-      placeholder: "1.3.102（从 1.3.100 升级后出现）"
+      description: "请填写 `git rev-parse --short HEAD` 的结果，或源码包下载日期。升级后出现的问题请注明前后版本。"
+      placeholder: "orbit 分支，提交号或日期"
     validations:
       required: true
 
@@ -54,9 +54,10 @@ body:
     attributes:
       label: 部署方式
       options:
-        - 一键脚本 install.sh（预构建镜像）
-        - 手动 Docker Compose
-        - install.sh --from-source 源码构建
+        - Linux 网关本机 Docker
+        - Linux 已登记节点 Docker
+        - Linux 已登记节点 KVM
+        - Apple Silicon Mac 本机虚拟机
         - systemd 本机运行
         - 其他
     validations:
@@ -76,9 +77,8 @@ body:
       label: 2. 可复现路线
       description: 照做就能复现的最小步骤。请求类问题附最小 curl（密钥替换为 $VM2API_API_KEY）。
       placeholder: |
-        前置：2 个 VM，Claude Max OAuth，Docker 槽位，每 VM 独立 SOCKS5
-        1. 管理台 → 虚拟机 → 新建 …
-        2. curl -sS -D - http://127.0.0.1:8787/v1/messages -H "Authorization: Bearer $VM2API_API_KEY" …
+        1. 在 Claude 槽位页新建一个离线演示槽。
+        2. 等待进入运行中，打开接口页并发送一条测试消息。
         3. …
     validations:
       required: true
@@ -109,14 +109,14 @@ body:
     id: host_env
     attributes:
       label: 3. 运行环境（VPS / 宿主机）
-      description: 可直接粘贴 ISSUE_GUIDE.md §3.1 一键收集命令的输出
+      description: 仅填写适用的项目，请勿粘贴含主机名、IP 或个人目录的原始命令输出
       value: |
         - 云厂商 / 地区：
         - 规格（CPU / 内存 / 磁盘）：
         - 系统与内核：
         - 虚拟化（KVM 母机 / OpenVZ / LXC / 物理机），/dev/kvm 是否存在：
         - Docker 版本：
-        - 槽位运行时（Docker 容器 / KVM-QEMU）：
+        - 槽位运行时（Docker 容器 / KVM-QEMU / Mac 本机虚拟机）：
         - VM 数量 / 是否多 VPS 集群：
     validations:
       required: true
@@ -152,8 +152,7 @@ body:
     attributes:
       label: 4.1 VM 创建 / 槽位日志
       description: |
-        管理台报错原文或接口响应体；`docker logs --since 30m --timestamps vm2api 2>&1 | tail -n 300`；
-        `docker logs --since 30m --timestamps kin-01 2>&1 | tail -n 300`（vm-01 → kin-01）。日志较长请上传附件。
+        只贴管理台错误码和脱敏后的相关报错。涉及 KVM 时请附上预检失败项。请不要上传整个日志文件。
       render: shell
     validations:
       required: false
@@ -163,8 +162,7 @@ body:
     attributes:
       label: 4.2 请求日志
       description: |
-        响应头 `x-request-id`，以及管理台 → 日志 中该请求的 attempts
-        （或 `GET /api/panel/request-logs/<request_id>/attempts`）。debug body 含提示词，贴出前自查。
+        可填写接口路径、HTTP 状态码和脱敏后的错误信息。不要粘贴请求正文、授权头或终端会话内容。
       render: text
     validations:
       required: false

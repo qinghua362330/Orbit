@@ -1,2 +1,2 @@
-export const REPO_URL = 'https://github.com/dofastted/vm2api'
-export const DOCS_URL = 'https://vm2api.fkcodex.com/zh/'
+export const REPO_URL = 'https://github.com/qinghua362330/Orbit'
+export const DOCS_URL = `${REPO_URL}#readme`

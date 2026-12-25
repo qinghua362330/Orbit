@@ -36,6 +36,7 @@ use crate::ssh::session::BoxIo;
 use crate::ssh::text::js_trim;
 
 mod kvm;
+mod terminal;
 
 /// The host id of the control plane's own daemon.
 pub const LOCAL: &str = "local";

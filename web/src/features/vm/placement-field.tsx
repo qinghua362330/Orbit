@@ -137,22 +137,22 @@ function NodeOption({ node }: { node: ClusterApiNode }) {
   )
 }
 
-/** 目标节点选择 + 远端预检 + 镜像准备。`placement.visible` 为 false 时不渲染。 */
-export function PlacementField({
-  placement,
-  kernel,
-  runtimeType = 'docker',
-}: {
-  placement: Placement
-  kernel: string
-  runtimeType?: RuntimeType
+/** 终端槽和普通槽共用集群中的节点选择。各自执行对应的预检。 */
+export function PlacementNodeSelect({
+  nodes,
+  nodeId,
+  setNodeId,
+  disabled,
+  localLabel = '本机',
+}: Pick<Placement, 'nodes' | 'nodeId' | 'setNodeId'> & {
+  disabled?: boolean
+  localLabel?: string
 }) {
-  const { visible, nodes, nodeId, setNodeId, preflight } = placement
-  if (!visible) return null
   return (
-    <div className='space-y-1'>
+    <>
       <Label>目标节点</Label>
       <Select
+        disabled={disabled}
         value={nodeId || LOCAL}
         onValueChange={(v) => setNodeId(v === LOCAL ? '' : v)}
       >
@@ -160,7 +160,7 @@ export function PlacementField({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={LOCAL}>本机</SelectItem>
+          <SelectItem value={LOCAL}>{localLabel}</SelectItem>
           {nodes.map((n) => (
             <SelectItem key={n.id} value={n.id}>
               <NodeOption node={n} />
@@ -168,7 +168,40 @@ export function PlacementField({
           ))}
         </SelectContent>
       </Select>
-      {nodeId ? (
+    </>
+  )
+}
+
+/** 目标节点选择 + 远端预检 + 镜像准备。`placement.visible` 为 false 时不渲染。 */
+export function PlacementField({
+  placement,
+  kernel,
+  runtimeType = 'docker',
+  disabled = false,
+  localLabel,
+  showPreflight = true,
+  prepareImage = true,
+}: {
+  placement: Placement
+  kernel: string
+  runtimeType?: RuntimeType
+  disabled?: boolean
+  localLabel?: string
+  showPreflight?: boolean
+  prepareImage?: boolean
+}) {
+  const { visible, nodes, nodeId, setNodeId, preflight } = placement
+  if (!visible) return null
+  return (
+    <div className='space-y-1'>
+      <PlacementNodeSelect
+        nodes={nodes}
+        nodeId={nodeId}
+        setNodeId={setNodeId}
+        localLabel={localLabel}
+        disabled={disabled}
+      />
+      {nodeId && showPreflight ? (
         <div className='space-y-2 rounded-md border p-2'>
           <div className='flex items-center justify-between gap-2'>
             <span className='text-xs text-muted-foreground'>
@@ -187,7 +220,7 @@ export function PlacementField({
               size='sm'
               variant='ghost'
               className='h-6 px-2 text-xs'
-              disabled={preflight.isFetching}
+              disabled={disabled || preflight.isFetching}
               onClick={() => void preflight.refetch()}
             >
               <RefreshCw className='size-3' aria-hidden='true' />
@@ -202,7 +235,7 @@ export function PlacementField({
           {preflight.data ? (
             <PreflightCheckList checks={preflight.data.checks} />
           ) : null}
-          {preflight.data && !preflight.data.image.present ? (
+          {prepareImage && preflight.data && !preflight.data.image.present ? (
             <SlotImagePrep
               nodeId={nodeId}
               kernel={kernel}

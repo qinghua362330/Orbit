@@ -45,7 +45,7 @@ export function LoginPage() {
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.title = `${needsCode ? '两步验证' : '登录'} · vm2api`
+      document.title = `${needsCode ? '两步验证' : '登录'} · Orbit`
     }
   }, [needsCode])
 
@@ -90,7 +90,9 @@ export function LoginPage() {
       const result = await loginRequest({
         username: username.trim(),
         password,
-        base: hideBase ? '' : base.trim().replace(/\/$/, '') || apiBase(),
+        base: hideBase
+          ? apiBase()
+          : base.trim().replace(/\/$/, '') || apiBase(),
       })
       if (result.kind === 'totp') {
         setChallenge(result.challenge)
@@ -165,7 +167,7 @@ export function LoginPage() {
           <span className='grid size-7 place-items-center rounded-lg bg-foreground text-background transition-transform duration-300 group-hover:scale-105'>
             <Logo aria-hidden className='size-4' />
           </span>
-          <span className='text-sm font-semibold tracking-tight'>vm2api</span>
+          <span className='text-sm font-semibold tracking-tight'>Orbit</span>
         </Link>
         <ThemeSwitch />
       </header>
@@ -190,7 +192,7 @@ export function LoginPage() {
               <p className='mt-2 text-sm text-muted-foreground'>
                 第一次使用？看
                 <a
-                  href={`${DOCS_URL}guide/install`}
+                  href={DOCS_URL}
                   target='_blank'
                   rel='noreferrer'
                   className='text-foreground underline underline-offset-4'

@@ -9,6 +9,7 @@ import type { HostStats } from '@/types/panel-overview'
 import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
+import { linuxTerminals, terminalKvm } from '@/lib/deployment'
 import { isHostRuntimeVm } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
@@ -17,6 +18,7 @@ import {
   poolStatus,
   restrictionBadgeText,
 } from '@/lib/vm-status'
+import type { TerminalSlot } from '@/features/vm/terminal-slots'
 
 /**
  * 链路只在真慢时才黄。量的是一次往返（SSH 开通道 / 直连握手），跨洋节点本来就
@@ -37,7 +39,7 @@ export const NEW_SLOT_MEMORY_BYTES = 2 * GiB
 export const NEW_SLOT_QUOTA_BYTES = NEW_SLOT_MEMORY_BYTES + KVM_OVERHEAD_BYTES
 
 /** 通用的本机名称；部署地址单独展示。 */
-export const LOCAL_MACHINE_NAME = '本机 VPS'
+export const LOCAL_MACHINE_NAME = linuxTerminals ? '网关服务器' : '本机 VPS'
 
 export type ClusterLink = 'ok' | 'caution' | 'bad' | 'none'
 
@@ -294,6 +296,38 @@ export type ClusterMachine = {
   remote?: ClusterApiNode
 }
 
+/** 终端槽按节点单独统计，避免进入旧槽的调度、迁移及内存估算。 */
+export type ClusterTerminals = {
+  slots: TerminalSlot[]
+  clusterUnavailable?: boolean
+  running: number
+}
+
+export function machineTerminals(
+  m: Pick<ClusterMachine, 'role' | 'id'>,
+  terminals?: ClusterTerminals
+): ClusterTerminals | undefined {
+  if (!terminals || (terminals.clusterUnavailable && m.role === 'remote'))
+    return undefined
+  const slots = terminals.slots.filter((slot) =>
+    m.role === 'local'
+      ? !slot.node_id || slot.node_id === 'local'
+      : slot.node_id === m.id
+  )
+  if (m.role === 'remote' && !terminalKvm && !slots.length) return undefined
+  return {
+    slots,
+    running: slots.filter((slot) => slot.state === 'ready').length,
+  }
+}
+
+export function machineSlotCount(
+  m: ClusterMachine,
+  terminals?: ClusterTerminals
+) {
+  return m.slots.length + (machineTerminals(m, terminals)?.slots.length ?? 0)
+}
+
 function pressureOf(
   p: HostMemoryPressure | null | undefined
 ): HostMemoryPressure | null {
@@ -349,7 +383,7 @@ export function buildLocalMachine(input: {
     address: input.status?.nat.public_ip || input.hostname,
     link,
     tone: { ...LINK_TONE[link], text, label: text },
-    linkSub: '本机',
+    linkSub: linuxTerminals ? '网关' : '本机',
     cpu: h ? hostCpu(h) : null,
     mem:
       h && memTotal

@@ -1366,6 +1366,14 @@ impl ControlPlaneRuntime {
         let boot_state = self.panel_state.clone();
         handles.push(tokio::spawn(async move {
             crate::cp_wire::panelwb::boot(&boot_store, &boot_state).await;
+            // On first boot the named administrator doesn't exist until boot()
+            // finishes. Reserve the import for that user, never the master key.
+            if let Err(reason) = crate::terminal_slots::linux::restore_owner(&boot_state).await {
+                tracing::error!(
+                    reason,
+                    "Personal terminal key is unavailable. Reserved slot remains closed"
+                );
+            }
         }));
 
         let local_egress = Arc::clone(&self.slots.local_egress);

@@ -275,7 +275,7 @@ export function NotifyPreviewCard({
           <div className='mb-2 flex items-center justify-between text-[11px] text-muted-foreground'>
             <span className='inline-flex items-center gap-1.5 font-medium text-foreground'>
               <Send className='h-3 w-3' aria-hidden='true' />
-              vm2api-bot
+              Orbit Bot
             </span>
             <span className='tabular-nums'>
               {data?.parse_mode || 'HTML'}

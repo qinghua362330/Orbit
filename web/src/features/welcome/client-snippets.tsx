@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ArrowUpRight, Check } from 'lucide-react'
+import { publicApiBase } from '@/lib/deployment'
 import { cn } from '@/lib/utils'
 import { CopyButton, CopyChip } from '@/components/copy-chip'
 import { Reveal } from './reveal'
@@ -9,17 +10,17 @@ import { WelcomeTabs } from './welcome-tabs'
 const NOTES = [
   '密钥用控制台签发的 sk-vm-…，明文只显示一次。',
   'Master 的 VM2API_API_KEY 能改面板，不要写进客户端。',
-  'Claude Code 的 base URL 填主机；Codex 与 OpenAI SDK 填主机加 /v1。',
+  'Claude Code 填完整 Base URL。Codex 与 OpenAI SDK 在结尾加 /v1。',
 ] as const
 
 export function WelcomeClientSnippets({ baseUrl }: { baseUrl: string }) {
-  const base = baseUrl.replace(/\/$/, '') || location.origin
+  const base = publicApiBase(baseUrl)
   const tabs = [
     {
       id: 'claude',
       label: 'Claude Code',
       file: 'shell',
-      hint: 'ANTHROPIC_BASE_URL 是主机，不要带 /v1',
+      hint: 'ANTHROPIC_BASE_URL 保留路径，不带 /v1',
       code: [
         `export ANTHROPIC_BASE_URL=${base}`,
         'export ANTHROPIC_AUTH_TOKEN=sk-vm-xxxx',
@@ -36,7 +37,7 @@ export function WelcomeClientSnippets({ baseUrl }: { baseUrl: string }) {
         'model_provider = "vm2api"',
         '',
         '[model_providers.vm2api]',
-        'name = "vm2api"',
+        'name = "Orbit"',
         `base_url = "${base}/v1"`,
         'env_key = "VM2API_KEY"',
         'wire_api = "responses"',

@@ -38,6 +38,7 @@ import { StatusMark } from '@/components/status-mark'
 import { keyStatusTone, maskApiKeyItem } from '@/features/keys/key-format'
 import {
   convertedScope,
+  isTerminalKeyId,
   keyScopeOf,
   keyScopeView,
   resourceCountText,
@@ -71,7 +72,10 @@ async function convertIfLegacy(key: ApiKeyItem) {
 export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   const qc = useQueryClient()
   const keysQ = useQuery(apiKeysQueryOptions())
-  const allKeys = useMemo(() => keysQ.data?.keys || [], [keysQ.data?.keys])
+  const allKeys = useMemo(
+    () => keysQ.data?.keys?.filter((k) => !isTerminalKeyId(k.id)) ?? [],
+    [keysQ.data?.keys]
+  )
 
   const [bindOpen, setBindOpen] = useState(false)
   const [selectedKeyId, setSelectedKeyId] = useState('')
@@ -96,6 +100,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
     >()
 
     for (const k of pool.bound_keys || []) {
+      if (isTerminalKeyId(k.api_key_id)) continue
       byId.set(k.api_key_id, {
         id: k.api_key_id,
         name: k.name || k.api_key_id,

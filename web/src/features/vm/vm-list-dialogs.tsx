@@ -25,7 +25,10 @@ const LazyCreateVmBody = lazy(() =>
 )
 
 /** 列表页的创建、重置和删除弹窗：开着哪个，关掉后焦点还给谁。 */
-export function useVmListDialogs() {
+export function useVmListDialogs(
+  kind: 'all' | 'claude' | 'gpt' | 'gemini' = 'all',
+  onPlatformChange?: (created: 'claude' | 'gpt') => void
+) {
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
@@ -49,6 +52,12 @@ export function useVmListDialogs() {
     setDeleteTarget(vm)
   }, [])
   return {
+    preferCodex: kind === 'gpt',
+    onCreateDone: (created?: 'claude' | 'gpt') => {
+      setCreateOpen(false)
+      if (created && kind !== 'all' && kind !== created)
+        onPlatformChange?.(created)
+    },
     openCreate,
     openReset,
     openDelete,
@@ -80,7 +89,6 @@ export function renderVmListDialogs({
 }) {
   const {
     createOpen,
-    setCreateOpen,
     closeCreate,
     createTriggerRef,
     resetTarget,
@@ -132,9 +140,7 @@ export function renderVmListDialogs({
         >
           <DialogHeader>
             <DialogTitle>创建槽位</DialogTitle>
-            <DialogDescription>
-              只建槽。完整导入请用「导入」页。
-            </DialogDescription>
+            <DialogDescription>创建后可在槽位列表中管理。</DialogDescription>
           </DialogHeader>
           {createOpen ? (
             <Suspense
@@ -147,7 +153,10 @@ export function renderVmListDialogs({
                 </p>
               }
             >
-              <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
+              <LazyCreateVmBody
+                preferCodex={dialogs.preferCodex}
+                onDone={dialogs.onCreateDone}
+              />
             </Suspense>
           ) : null}
         </DialogContent>

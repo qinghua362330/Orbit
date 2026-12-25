@@ -1,4 +1,5 @@
-import type { RefObject } from 'react'
+import { lazy, Suspense, useState, type RefObject } from 'react'
+import { linuxTerminals, terminalKvm } from '@/lib/deployment'
 import {
   Dialog,
   DialogContent,
@@ -6,14 +7,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { BlockLeave } from '@/components/block-leave'
-import { CreateVmForm, useCreateVmDraft } from '@/features/vm/create-vm-form'
-import { useCloseGuard } from '@/features/vm/vm-write-guard'
+import { Segmented } from '@/components/choice-tiles'
+import { useCloseGuard, useWriteBusy } from '@/features/vm/vm-write-guard'
+import { TerminalSlotForm } from './terminal-slot-form'
+import { useTerminalSlots } from './terminal-slots'
 
-/**
- * 槽位页的快捷创建。完整的「创建 → 出口 → 账号 → 上线」在导入页；
- * 这里只建槽，可选创建后直接开机 / 分配出口。
- */
+const CodexCreate = lazy(() => import('./codex-create'))
+
+/** 所有新建的 Claude 槽均由终端表单和网关接口创建。 */
 export function CreateVmDialog({
   open,
   onOpenChange,
@@ -22,7 +23,7 @@ export function CreateVmDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
+  /** 从集群进入时预选对应的远端节点。 */
   nodeId?: string
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
@@ -39,9 +40,7 @@ export function CreateVmDialog({
       >
         <DialogHeader>
           <DialogTitle>创建槽位</DialogTitle>
-          <DialogDescription>
-            只建槽。要一路导入账号到上线，用「导入」页。
-          </DialogDescription>
+          <DialogDescription>创建后可在槽位列表中管理。</DialogDescription>
         </DialogHeader>
         {open ? (
           <CreateVmBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
@@ -55,15 +54,69 @@ export function CreateVmDialog({
 export function CreateVmBody({
   nodeId,
   onDone,
+  preferCodex = false,
 }: {
   nodeId?: string
-  onDone: () => void
+  onDone: (platform?: 'claude' | 'gpt') => void
+  preferCodex?: boolean
 }) {
-  const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
+  const [platform, setPlatform] = useState<'claude' | 'gpt'>(
+    linuxTerminals && preferCodex && !nodeId ? 'gpt' : 'claude'
+  )
+  const busy = useWriteBusy()
+  if (nodeId && !terminalKvm)
+    return <p role='alert'>请在运行面板的服务器上创建 Claude Code 终端。</p>
   return (
-    <>
-      {draft.create.isPending ? <BlockLeave /> : null}
-      <CreateVmForm draft={draft} variant='dialog' onCancel={onDone} />
-    </>
+    <div className='space-y-3'>
+      {linuxTerminals && !nodeId && (
+        <Segmented
+          label='槽位平台'
+          value={platform}
+          onChange={(next) => {
+            if (!busy('切换平台')) setPlatform(next)
+          }}
+          options={[
+            { value: 'claude', label: 'Claude Code' },
+            { value: 'gpt', label: 'Codex' },
+          ]}
+        />
+      )}
+      {platform === 'gpt' ? (
+        <Suspense fallback={<p role='status'>正在读取 Codex 配置…</p>}>
+          <CodexCreate onDone={onDone} />
+        </Suspense>
+      ) : (
+        <ClaudeCreate nodeId={nodeId} onDone={onDone} />
+      )}
+    </div>
+  )
+}
+
+function ClaudeCreate({
+  nodeId,
+  onDone,
+}: {
+  nodeId?: string
+  onDone: (created?: 'claude') => void
+}) {
+  const { slots, pending, failed } = useTerminalSlots()
+  if (pending) return <p role='status'>正在获取槽位配置…</p>
+  if (!slots && !failed)
+    return (
+      <p role='alert'>
+        {linuxTerminals
+          ? '请在同源 HTTPS 管理面板创建 Claude Code 终端。'
+          : 'Claude Code 终端只能在本机创建。'}
+      </p>
+    )
+  if (failed || !slots)
+    return <p role='alert'>无法获取槽位配置，请稍后重试。</p>
+  return (
+    <TerminalSlotForm
+      slots={slots}
+      nodeId={nodeId}
+      onDone={() => onDone('claude')}
+      onCancel={() => onDone()}
+    />
   )
 }

@@ -8,6 +8,7 @@ import { claudeTier } from '@/lib/vm-status'
 import { sumVmLifetimeUsage } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { DEGRADATION_LABEL, degradationKey } from './openai-degradation-state'
+import type { TerminalSlot } from './terminal-slots'
 import {
   average,
   fleetSummary,
@@ -55,11 +56,13 @@ const percent = (n: number | null) => (n == null ? '—' : `${Math.round(n)}%`)
 
 export function VmPlatformTabs({
   vms,
+  terminals,
   kind,
   showGoogle,
   onChange,
 }: {
   vms: Vm[]
+  terminals?: TerminalSlot[]
   kind: VmKindFilter
   /** Google 只对管理员开放。 */
   showGoogle: boolean
@@ -73,14 +76,23 @@ export function VmPlatformTabs({
           const items = vms.filter((vm) => matchesKind(vm, key))
           const counts = { normal: 0, restricted: 0, unavailable: 0 }
           for (const vm of items) counts[vmListState(vm)] += 1
+          const selected =
+            key === 'all' || key === 'claude' ? (terminals ?? []) : []
+          for (const terminal of selected) {
+            if (terminal.state === 'ready') counts.normal++
+            else if (terminal.state === 'error') counts.unavailable++
+            else counts.restricted++
+          }
           return {
             key,
             counts,
-            total: items.length,
-            attention: items.filter(needsAttention).length,
+            total: items.length + selected.length,
+            attention:
+              items.filter(needsAttention).length +
+              selected.filter((slot) => slot.state === 'error').length,
           }
         }),
-    [vms, showGoogle]
+    [vms, terminals, showGoogle]
   )
   return (
     <div role='group' aria-label='平台' className='ve-tabs'>

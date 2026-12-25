@@ -264,7 +264,7 @@ export function MobileLogs({
   const [openKey, setOpenKey] = useState<string | null>(null)
   const [slot, setSlot] = useState<{ id: string; seq: number } | null>(null)
   useEffect(() => {
-    document.title = '日志 · vm2api'
+    document.title = '日志 · Orbit'
   }, [])
   // 在面板里点了会话、错误类或虚拟机，筛选就变了：收起面板，露出结果。
   const [seen, setSeen] = useState(filters)

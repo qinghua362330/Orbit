@@ -5,6 +5,7 @@ import type { ClusterLocalStatus } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { linuxTerminals, terminalKvm } from '@/lib/deployment'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -35,6 +36,7 @@ import { MigrateSlotDialog } from '@/features/cluster/migrate-slot-dialog'
 import {
   buildMachines,
   clusterSummary,
+  machineTerminals,
   type ClusterMachine,
 } from '@/features/cluster/model'
 import {
@@ -48,6 +50,10 @@ import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
 import { FilterCombobox } from '@/features/logs/filters/filter-combobox'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
+import {
+  terminalClusterWarning,
+  useTerminalSlots,
+} from '@/features/vm/terminal-slots'
 
 const SELECTED_KEY = 'vm2api.cluster.machine'
 
@@ -110,6 +116,12 @@ export function ClusterPage() {
   const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const canManage = me.data?.role === 'admin'
+  const { slots, clusterUnavailable } = useTerminalSlots()
+  const terminals = slots && {
+    slots,
+    clusterUnavailable,
+    running: slots.filter((slot) => slot.state === 'ready').length,
+  }
   const creatorAccount = canManage ? me.data?.user : undefined
   const cluster = useQuery(clusterNodesQueryOptions('adaptive', creatorAccount))
   const localLink = useQuery(clusterLocalQueryOptions())
@@ -177,6 +189,10 @@ export function ClusterPage() {
     null
   )
   const [dropTarget, setDropTarget] = useState<ClusterMachine | null>(null)
+  const dropBlocked =
+    !!dropTarget &&
+    (clusterUnavailable ||
+      !!machineTerminals(dropTarget, terminals)?.slots.length)
   const [moveVm, setMoveVm] = useState<Vm | null>(null)
   const [createOn, setCreateOn] = useState<ClusterMachine | null>(null)
   const panelNode = apiNodes.find((n) => n.id === panel?.id) || null
@@ -244,6 +260,11 @@ export function ClusterPage() {
         skeleton={<ClusterSkeleton />}
       >
         <div className='space-y-3'>
+          {clusterUnavailable && (
+            <p role='alert' className='py-2 text-sm text-destructive'>
+              {terminalClusterWarning}
+            </p>
+          )}
           {dash.error || dash.data?.error ? (
             <Alert variant='destructive'>
               <AlertTitle>本机指标加载失败</AlertTitle>
@@ -280,26 +301,54 @@ export function ClusterPage() {
             />
             <MiniStat
               label='槽位'
-              value={String(summary.slots)}
-              hint={[
-                `可用 ${summary.available}`,
-                summary.unavailable ? `不可用 ${summary.unavailable}` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            />
-            <MiniStat
-              label='还能放'
-              value={summary.fit == null ? '—' : `${summary.fit} 台`}
+              value={String(summary.slots + (terminals?.slots.length ?? 0))}
               hint={
-                summary.fit == null
-                  ? '内存读数还没到'
-                  : summary.fitBy.length
-                    ? `按 2G 槽算，${summary.fitBy.map((x) => `${x.name} ${x.fit}`).join(' · ')}`
-                    : '按 2G 槽算，每台都满了'
+                terminals
+                  ? summary.slots
+                    ? `终端 ${terminals.slots.length} · 其他 ${summary.slots}`
+                    : linuxTerminals
+                      ? 'Claude Code 终端'
+                      : '本机 Claude Code 终端'
+                  : [
+                      `可用 ${summary.available}`,
+                      summary.unavailable
+                        ? `不可用 ${summary.unavailable}`
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
               }
-              tone={summary.fit === 0 ? 'caution' : undefined}
             />
+            {terminals ? (
+              <MiniStat
+                label={
+                  linuxTerminals ? 'Claude Code 终端运行中' : '本机终端运行中'
+                }
+                value={`${terminals.running} / ${terminals.slots.length}`}
+                hint={
+                  linuxTerminals
+                    ? terminalKvm ||
+                      terminals.slots.some((s) => s.platform === 'kvm')
+                      ? '原版 Claude Code + Rust 终端'
+                      : '独立容器 · 原版 Claude Code + Rust 终端'
+                    : '每台 3 GiB 内存 · 仅本机可创建'
+                }
+                wrapHint
+              />
+            ) : (
+              <MiniStat
+                label='还能放'
+                value={summary.fit == null ? '—' : `${summary.fit} 台`}
+                hint={
+                  summary.fit == null
+                    ? '内存读数还没到'
+                    : summary.fitBy.length
+                      ? `按 2G 槽算，${summary.fitBy.map((x) => `${x.name} ${x.fit}`).join(' · ')}`
+                      : '按 2G 槽算，每台都满了'
+                }
+                tone={summary.fit === 0 ? 'caution' : undefined}
+              />
+            )}
             <MiniStat
               label='今日花费 · 北京时间'
               value={fmtUsd(today, 2)}
@@ -338,6 +387,7 @@ export function ClusterPage() {
             {current ? (
               <MachineTable
                 machines={visibleMachines}
+                terminals={terminals}
                 selectedId={current.id}
                 onSelect={select}
                 showCreator={!!creatorAccount}
@@ -368,6 +418,7 @@ export function ClusterPage() {
             <Card className='gap-0 overflow-hidden py-0 shadow-none'>
               <MachineDetail
                 machines={visibleMachines}
+                terminals={terminals}
                 selectedId={current.id}
                 onSelect={select}
                 poolNameOf={(id) => poolOf.get(id) || null}
@@ -435,16 +486,21 @@ export function ClusterPage() {
         }}
         title='移除节点'
         desc={
-          dropTarget
-            ? `${dropTarget.name} · ${dropTarget.address}。断开 SSH、删除本地凭证与 Docker 桥；远端容器保持运行。`
-            : ''
+          clusterUnavailable
+            ? '远端终端槽列表暂不可用，请稍后重试。'
+            : dropBlocked
+              ? '此节点仍有 Claude Code 终端槽位，不能移除。'
+              : dropTarget
+                ? `${dropTarget.name} · ${dropTarget.address}。断开 SSH、删除本地凭证与 Docker 桥；远端容器保持运行。`
+                : ''
         }
         confirmText='移除节点'
         cancelBtnText='取消'
         destructive
         isLoading={remove.isPending}
+        disabled={dropBlocked}
         handleConfirm={() => {
-          if (!dropTarget) return
+          if (!dropTarget || dropBlocked) return
           remove.mutate(dropTarget.id)
         }}
       />

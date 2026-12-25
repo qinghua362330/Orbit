@@ -4,6 +4,7 @@ import type { ComputerOsOption } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
@@ -17,6 +18,7 @@ import {
 } from '@/features/vm/create-options'
 import { kvmAvailabilityFromLocal } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { isTerminalPanel } from '@/features/vm/terminal-slots'
 import {
   readPackageFacts,
   type PackageRead,
@@ -195,6 +197,17 @@ export function packageImportBody(input: {
 }
 
 export function VmPackageImportCard() {
+  if (!linuxTerminals && isTerminalPanel())
+    return (
+      <p className='text-sm text-muted-foreground'>
+        本机使用独立 Claude Code
+        终端，无法从旧槽包创建。请在槽位列表中选择「创建槽位」。
+      </p>
+    )
+  return <PackageImportBody />
+}
+
+function PackageImportBody() {
   const qc = useQueryClient()
   const createOptions = useQuery(vmCreateOptionsQueryOptions())
   const fileRef = useRef<HTMLInputElement>(null)
@@ -251,6 +264,8 @@ export function VmPackageImportCard() {
   const facts = parseError ? null : readPackageFacts(text)
   const geminiPackage = !!(facts && facts.ok && facts.isGemini)
   const codexPackage = !!(facts && facts.ok && facts.isCodex)
+  const legacyClaude =
+    linuxTerminals && !!facts?.ok && !codexPackage && !geminiPackage
   const kvmAvail = kvmAvailabilityFromLocal({
     fetching: createOptions.isFetching,
     error: createOptions.error,
@@ -272,6 +287,10 @@ export function VmPackageImportCard() {
         : '容器 (Docker)'
 
   const submit = () => {
+    if (linuxTerminals && !codexPackage && !geminiPackage) {
+      toast.error('此处仅导入 Codex 或 Gemini。Claude 请使用「新建终端槽位」。')
+      return
+    }
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
@@ -327,9 +346,9 @@ export function VmPackageImportCard() {
   return (
     <div className='space-y-4'>
       <p className='max-w-[62ch] text-sm leading-relaxed text-muted-foreground'>
-        用一份无状态 JSON 包导入 Anthropic（Docker / KVM）、Gemini 或 Codex
-        的整套凭证、邮箱、代理与环境指纹；导入时自动按顺序分配新槽位（兼容旧版
-        v1 包）。
+        {linuxTerminals
+          ? '上传 Codex 或 Gemini 的 JSON 包。Claude Code 请在「上线一台」中创建终端槽并登录。'
+          : '用一份无状态 JSON 包导入 Anthropic（Docker / KVM）、Gemini 或 Codex 的整套凭证、邮箱、代理与环境指纹；导入时自动按顺序分配新槽位（兼容旧版 v1 包）。'}
       </p>
       <div className='space-y-1.5'>
         <Label htmlFor={packageFieldId}>虚拟机包 JSON</Label>
@@ -351,6 +370,11 @@ export function VmPackageImportCard() {
         <p className='text-xs text-destructive'>{parseError}</p>
       ) : facts && !facts.ok ? (
         <p className='text-xs text-destructive'>{facts.error}</p>
+      ) : legacyClaude ? (
+        <p className='text-sm text-destructive' role='alert'>
+          旧 Claude 包不能创建终端槽。请切换至「上线一台」，新建后通过原版
+          Claude Code 登录。
+        </p>
       ) : summary ? (
         <div className='space-y-3'>
           <p className='truncate font-mono text-xs text-muted-foreground'>
@@ -479,7 +503,7 @@ export function VmPackageImportCard() {
         <Button
           size='sm'
           loading={busy}
-          disabled={!text.trim() || busy}
+          disabled={!text.trim() || busy || legacyClaude}
           onClick={submit}
         >
           {busy

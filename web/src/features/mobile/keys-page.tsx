@@ -48,6 +48,7 @@ import {
   keyStatusTone,
   maskApiKeyItem,
 } from '@/features/keys/key-format'
+import { isTerminalKeyId } from '@/features/keys/key-scope'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { quotaLevel } from '@/features/vm/vm-brief-model'
 import { LeftTrack } from '@/features/vm/vm-brief-parts'
@@ -104,7 +105,11 @@ function KeyRow({
         </span>
         <span className='l3'>
           {left == null ? (
-            `已用 ${fmtUsd(item.quota_usd_used || 0, 2)}，不限额`
+            isTerminalKeyId(item.id) ? (
+              `已用 ${fmtNum(item.quota_used || 0)} 次，不限额`
+            ) : (
+              `已用 ${fmtUsd(item.quota_usd_used || 0, 2)}，不限额`
+            )
           ) : (
             <>
               <LeftTrack left={left} />
@@ -135,6 +140,8 @@ function KeySheet({
   const footRef = useRef<HTMLButtonElement>(null)
   if (!shown) return null
   const active = shown.status !== 'disabled'
+  const terminal = isTerminalKeyId(shown.id)
+  const secretDisabled = terminal && !active
   const busy = !actions || actions.busy
   const models = keyModelsText(shown)
   const act = (
@@ -183,7 +190,7 @@ function KeySheet({
           ?.focus({ preventScroll: true })
       }}
       footer={
-        shown.revealable ? (
+        secretDisabled ? null : shown.revealable ? (
           <Button
             type='button'
             loading={actions?.copying}
@@ -216,7 +223,7 @@ function KeySheet({
               <dd>{value}</dd>
             </div>
           ))}
-          {shown.key_mode === 'image_only' ? null : (
+          {shown.key_mode === 'image_only' || terminal ? null : (
             <div>
               <dt>模型</dt>
               <dd className='whitespace-pre-line'>
@@ -227,14 +234,18 @@ function KeySheet({
         </dl>
         <ul className='m-acts mt-3'>
           {act('查看统计', BarChart3, actions?.onStats)}
-          {shown.revealable ? act('查看密钥', Eye, actions?.onView) : null}
+          {shown.revealable && !secretDisabled
+            ? act('查看密钥', Eye, actions?.onView)
+            : null}
           {act('编辑密钥', Pencil, actions?.onEdit)}
-          {shown.revealable
+          {shown.revealable && !secretDisabled
             ? act('换新密钥', RefreshCw, actions?.onRotate)
             : null}
           {act(active ? '停用密钥' : '启用密钥', Power, actions?.onToggle)}
           {act('清零配额', RotateCcw, actions?.onReset, true)}
-          {act('删除密钥', Trash2, actions?.onDelete, true)}
+          {actions?.onDelete
+            ? act('删除密钥', Trash2, actions.onDelete, true)
+            : null}
         </ul>
       </div>
     </BottomSheet>
@@ -259,7 +270,7 @@ export function MobileKeys({
   const [openId, setOpenId] = useState<string | null>(null)
   const opened = shown.find((item) => item.id === openId) ?? null
   useEffect(() => {
-    document.title = '密钥 · vm2api'
+    document.title = '密钥 · Orbit'
   }, [])
   return (
     <Main fluid className='vm-ed ve-page m-page m-keys grow'>

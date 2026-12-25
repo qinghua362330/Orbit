@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { CopyButton } from '@/components/copy-chip'
 import { EmptyState } from '@/components/empty-state'
 import { StatusMark } from '@/components/status-mark'
 import { vmDiagnoseQueryOptions } from '@/features/vm/use-vm-recovery'
@@ -34,7 +35,7 @@ function fmtNum(n: unknown): string {
  * 测试对话的结果面板：状态头 → 回复正文 → usage → 错误 → 阶段化执行日志。
  * 镜像 index.html `renderVmTestPanel()` 的结果区（3880-3891）。
  *
- * 端点不是流式的，拿到的是一次性的完整结果，所以这里展示的是「回放」而非实时进度。
+ * 仅在有阶段日志时回放。终端槽直接请求流式 API，只提供单笔回执。
  */
 export function TestChatResultCard({
   result,
@@ -138,7 +139,7 @@ export function TestChatResultCard({
       </CardHeader>
       <CardContent className='space-y-3 pt-0'>
         {answer ? (
-          <div className='rounded-md border border-border/60 bg-muted/30 p-3 text-sm whitespace-pre-wrap'>
+          <div className='rounded-md border border-border/60 bg-muted/30 p-3 text-sm wrap-anywhere whitespace-pre-wrap'>
             {answer}
           </div>
         ) : null}
@@ -215,9 +216,18 @@ export function TestChatResultCard({
           </div>
         ) : null}
 
-        <div className='space-y-2'>
-          <p className='text-xs font-medium text-muted-foreground'>执行日志</p>
-          {stages.length ? (
+        {result.ok && result.request_id ? (
+          <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+            <span>请求 ID</span>
+            <code className='break-all'>{result.request_id}</code>
+            <CopyButton label='复制请求 ID' text={result.request_id} />
+          </div>
+        ) : null}
+        {stages.length ? (
+          <div className='space-y-2'>
+            <p className='text-xs font-medium text-muted-foreground'>
+              执行日志
+            </p>
             <div className='space-y-2'>
               {stages.map((stage) => (
                 <div key={stage.key} className='space-y-0.5'>
@@ -242,12 +252,8 @@ export function TestChatResultCard({
                 </div>
               ))}
             </div>
-          ) : (
-            <p className='text-xs text-muted-foreground'>
-              没有日志（请求在进入测试流程前就被拒了）。
-            </p>
-          )}
-        </div>
+          </div>
+        ) : null}
       </CardContent>
       {vm ? (
         <VmRecoveryDialog

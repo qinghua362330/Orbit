@@ -553,6 +553,11 @@ pub async fn post_package(
         Ok(s) => s,
         Err(e) => return pkg_fail(&e),
     };
+    if crate::terminal_origin::linux_docker()
+        && !vm2_slot::kind::is_codex_vm(&JsValue::Object(spec.vm.clone()))
+    {
+        return fail(409, "terminal_package_unsupported", "Claude 槽请在新建终端槽后使用官方 Claude Code 登录。");
+    }
     let actor = ident
         .user
         .clone()

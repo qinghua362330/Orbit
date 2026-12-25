@@ -18,6 +18,19 @@ hypervisor/*.env
 **/.env.*
 !.env.example
 *.bak*
+# Orbit deployment state, private controller settings and staged releases.
+/deploy/terminal-linux/config/
+/deploy/terminal-linux/state/
+/deploy/terminal-linux/release/
+/deploy/terminal-linux/*.env
+/terminal/state/
+# The official CLI and the locally built guest are inputs to private builds.
+# Keep terminal/release/ tracked for offline signature verification.
+/terminal/slot/claude
+/terminal/slot/kin-terminal-guest
+/terminal/kvm/*.qcow2
+/terminal/rust-host/target/
+/terminal/rust-guest/target/
 # Build output and slot payloads stay out of git. Go helpers and web/dist build
 # from source; the rest is pinned in deploy/payload.json (npm run fetch:payload).
 /bin/

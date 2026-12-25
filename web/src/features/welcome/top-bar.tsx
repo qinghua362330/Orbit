@@ -69,7 +69,7 @@ export function WelcomeTopBar({
             <span className='grid size-7 place-items-center rounded-lg bg-foreground text-background transition-transform duration-300 group-hover:scale-105'>
               <Logo aria-hidden className='size-4' />
             </span>
-            <span className='text-sm font-semibold tracking-tight'>vm2api</span>
+            <span className='text-sm font-semibold tracking-tight'>Orbit</span>
           </button>
 
           <div className='flex items-center gap-0.5'>

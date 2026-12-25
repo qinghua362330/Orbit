@@ -5,7 +5,14 @@ import { tanstackRouter } from '@tanstack/router-plugin/vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// Keep the generated module graph, icons and API on the same installation.
+// Accept a path, never an external origin, query string or parent traversal.
+const panelBase = (process.env.VITE_PANEL_BASE || '').replace(/\/$/, '')
+if (panelBase && !/^(\/[A-Za-z0-9_-]+)+$/.test(panelBase)) {
+  throw new Error('VITE_PANEL_BASE 必须是站内路径，例如 /vm2api')
+}
 export default defineConfig({
+  base: panelBase + '/',
   plugins: [
     tanstackRouter({
       target: 'react',

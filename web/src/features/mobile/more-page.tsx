@@ -54,7 +54,7 @@ export function MorePage() {
   const [q, setQ] = useState('')
   const [leaving, setLeaving] = useState(false)
   useEffect(() => {
-    document.title = '更多 · vm2api'
+    document.title = '更多 · Orbit'
   }, [])
   const needle = q.trim().toLowerCase()
   const groups = pageGroups(me)

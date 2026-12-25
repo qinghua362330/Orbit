@@ -1,0 +1,131 @@
+/* 复用原槽位页的主题、状态色与卡片，只替换终端独有的列。 */
+.terminal-list .ve-gh {
+  position: static;
+}
+.terminal-list .terminal-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 1fr) minmax(310px, 1.35fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+}
+.terminal-list .ve-tree[data-detail] .terminal-tiles {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  gap: 14px;
+}
+.terminal-list .terminal-tile {
+  padding: 14px;
+  gap: 12px;
+}
+.terminal-list .ve-who {
+  grid-template-columns: 10px minmax(0, 1fr);
+  row-gap: 3px;
+}
+.terminal-list .ve-who .l1 {
+  color: var(--foreground);
+  font-size: 14px;
+  font-weight: 600;
+}
+.terminal-list .ve-sh h2 small {
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.terminal-counts {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1fr;
+  gap: 8px;
+  color: var(--foreground);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.terminal-counts dt,
+.terminal-counts small {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 400;
+}
+.terminal-counts dd {
+  font-weight: 600;
+}
+.terminal-buttons {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--foreground);
+}
+.terminal-tile .terminal-buttons {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.terminal-list .ve-sh,
+.terminal-list .ve-kv {
+  overflow-wrap: anywhere;
+}
+@container vm-page (max-width: 950px) {
+  .terminal-list .terminal-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .terminal-list .terminal-row > .ve-who {
+    grid-column: 1;
+  }
+  .terminal-row .terminal-buttons {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+}
+@container vm-page (max-width: 700px) {
+  .terminal-list .terminal-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 14px;
+  }
+  .terminal-list .terminal-buttons {
+    justify-content: space-between;
+  }
+  .terminal-buttons button {
+    padding-inline: 8px;
+    gap: 4px;
+    min-height: 40px;
+  }
+  .terminal-list .ve-pos {
+    padding: 12px 0;
+    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .terminal-list .ve-pos > section {
+    padding: 0;
+    border: 0;
+  }
+  .terminal-list .ve-pos > section:first-child {
+    grid-column: 1 / -1;
+  }
+  .terminal-list .ve-sh {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .terminal-list .ve-sh > span {
+    font-size: 11px;
+  }
+  .terminal-list .ve-kv {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px;
+  }
+  .terminal-list .ve-kv dd {
+    font-size: 14px;
+  }
+  .terminal-list .ve-big {
+    font-size: 20px;
+    overflow-wrap: anywhere;
+  }
+  .terminal-list .ve-seg {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .terminal-list .ve-seg button {
+    height: 36px;
+    padding-inline: 8px;
+  }
+}

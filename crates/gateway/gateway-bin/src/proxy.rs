@@ -412,6 +412,16 @@ async fn handle_gateway_request(
     if let Some(key) = image_key {
         return image_key::dispatch(&state, req, key, operation).await;
     }
+    if let Some(key) = req.extensions().get::<gateway_store::ApiKeyAuthRecord>()
+        && vm2_panel::handlers::keys::is_terminal_key_id(key.id.as_str())
+    {
+        // Never dispatch a terminal credential into the regular scheduler, including
+        // alternate URLs, WebSocket upgrades, and aliases of unrelated API methods.
+        if let Some(kind) = crate::terminal_slots::payload::endpoint(&method, &path) {
+            return handle_unified_http(&state, kind, req, inflight).await;
+        }
+        return crate::terminal_slots::aux(&state, req).await;
+    }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {

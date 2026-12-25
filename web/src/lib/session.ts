@@ -1,15 +1,23 @@
-const LS_TOKEN = 'kin_console_token'
-const LS_USER = 'kin_console_user'
-const LS_BASE = 'kin_api_base'
+import {
+  fixedPanel,
+  panelCookiePath,
+  panelStorageSuffix,
+  publicApiBase,
+} from './deployment'
+
+const LS_TOKEN = 'kin_console_token' + panelStorageSuffix
+const LS_USER = 'kin_console_user' + panelStorageSuffix
+const LS_BASE = 'kin_api_base' + panelStorageSuffix
 const COOKIE = 'kin_panel_token'
 
 export { LS_TOKEN, LS_USER, LS_BASE, COOKIE }
 
 export function sameOriginPanel(host = location.hostname): boolean {
-  return /^kin\.fkcodex\.com$/i.test(host || '')
+  return fixedPanel || /^kin\.fkcodex\.com$/i.test(host || '')
 }
 
 export function apiBase(): string {
+  if (fixedPanel) return publicApiBase()
   const host = location.hostname || ''
   if (sameOriginPanel(host)) return ''
   const saved = (localStorage.getItem(LS_BASE) || '').replace(/\/$/, '')
@@ -28,7 +36,7 @@ export function setApiBase(base: string) {
 }
 
 function clearClientCookie(name: string) {
-  document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax`
+  document.cookie = `${name}=; Path=${panelCookiePath}; Max-Age=0; SameSite=Lax`
 }
 
 export function sessionToken(): string {

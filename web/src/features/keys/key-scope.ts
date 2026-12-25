@@ -10,6 +10,13 @@ import type {
 
 export const KEY_PLATFORMS: KeyPlatform[] = ['anthropic', 'openai', 'google']
 
+const TERMINAL_KEY_PREFIX = 'key_terminal_'
+
+/** 终端密钥通过固定 ID 绑定槽位，改名不会改变路由。 */
+export function isTerminalKeyId(id?: string): boolean {
+  return id?.startsWith(TERMINAL_KEY_PREFIX) ?? false
+}
+
 export const KEY_PLATFORM_LABELS: Record<KeyPlatform, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI',
@@ -48,6 +55,7 @@ const LEGACY_TEXT: Record<KeyConversionReason, [now: string, why: string]> = {
 }
 
 export type KeyScopeView =
+  | { kind: 'terminal'; slot: string }
   | { kind: 'image' }
   | { kind: 'unknown' }
   | {
@@ -75,6 +83,8 @@ function isUserAll(s: KeyScopeSummary, isAdmin: boolean): boolean {
 
 /** 一把密钥该怎么显示。与新规则完全一致的旧密钥按新样式显示。 */
 export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
+  if (isTerminalKeyId(k.id))
+    return { kind: 'terminal', slot: k.id.slice(TERMINAL_KEY_PREFIX.length) }
   if (k.key_mode === 'image_only') return { kind: 'image' }
   const s = k.scope_summary
   if (!s) return { kind: 'unknown' }
@@ -101,8 +111,9 @@ export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
   }
 }
 
-/** 编辑窗口的初始范围。null = 旧配置，点「改用新规则」之前不动范围。 */
+/** 编辑窗口的初始范围。终端专属和未转换的旧配置不编辑普通资源范围。 */
 export function keyScopeOf(k: ApiKeyItem, isAdmin = true): KeyScope | null {
+  if (isTerminalKeyId(k.id)) return null
   const s = k.scope_summary
   if (!s || s.kind === 'image_only') return null
   if (s.kind === 'legacy')

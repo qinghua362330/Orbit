@@ -3,12 +3,12 @@
 # exact name); native ARM64 helpers carry a `-linux-arm64` suffix.
 # Images: `<ref>-amd64` and `<ref>-arm64` are single-arch; `<ref>` (and
 # `latest` on tags) is a manifest list over both.
-name: release
+# Kept for upstream compatibility. Orbit does not publish vm2api binaries
+# or tags. No push or dispatch entry point, no enabled builds or write grant.
+name: Upstream vm2api release (disabled)
 
 on:
-  push:
-    tags: ['v*']
-  workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,10 +19,11 @@ permissions:
 
 jobs:
   linux-amd64:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,12 +76,13 @@ jobs:
           files: dist/*
 
   image-amd64:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: linux-amd64
     permissions:
-      contents: write
-      packages: write
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -141,12 +143,13 @@ jobs:
         run: gh release upload "${GITHUB_REF_NAME}" dist-amd64/kin-proxy-linux-amd64 --clobber
 
   image-arm64:
+    if: ${{ false }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     needs: linux-amd64
     permissions:
-      contents: write
-      packages: write
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
       - name: prepare pinned x86 QEMU handler for the smoke test
@@ -238,7 +241,7 @@ jobs:
     if: ${{ !cancelled() && needs.image-amd64.result == 'success' }}
     permissions:
       contents: read
-      packages: write
+      packages: read
     steps:
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4

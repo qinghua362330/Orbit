@@ -292,6 +292,13 @@ async fn keys_bind(
             &json!({ "ok": false, "error": { "code": "missing_api_key_id", "message": "api_key_id 不能为空" } }),
         );
     }
+    // This endpoint edits bindings independently of the key editor.
+    if super::keys::is_terminal_key_id(&api_key_id) {
+        return json(
+            StatusCode::CONFLICT,
+            &json!({ "ok": false, "error": { "code": "terminal_scope_locked", "message": "本机终端密钥不能绑定普通分组池" } }),
+        );
+    }
     let Some(scoped) = db!(has_resource_scope(&deps, &api_key_id).await) else {
         return key_not_found();
     };

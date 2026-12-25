@@ -128,7 +128,7 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
         <AlertTitle>维护服务没有连接</AlertTitle>
         <AlertDescription>
           {endpointMissing
-            ? '当前版本不支持在这里维护宿主，请先升级 vm2api。'
+            ? '当前版本不支持在这里维护宿主，请先升级 Orbit。'
             : '在宿主机（Linux amd64）运行下面任意一条命令，完成后点「刷新状态」。'}
         </AlertDescription>
       </Alert>
@@ -215,7 +215,7 @@ function HostBundleDriftNotice({
         <AlertTitle>宿主组件需要更新</AlertTitle>
         <AlertDescription className='space-y-1'>
           <p>
-            宿主组件是 <code>{hostVerLabel}</code>，vm2api 是{' '}
+            宿主组件是 <code>{hostVerLabel}</code>，Orbit 是{' '}
             <code>{controlVerLabel}</code>。更新前不能安装或修复 CRAGGemini。
           </p>
           <p>在宿主机运行下面的命令，只更新 Google 宿主，不影响其他厂牌。</p>
@@ -298,7 +298,7 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
               </span>
               {snapshot.control_plane_version ? (
                 <span className='text-xs text-muted-foreground'>
-                  （vm2api v{snapshot.control_plane_version}）
+                  （Orbit v{snapshot.control_plane_version}）
                 </span>
               ) : null}
               {bundleOutdated ? (

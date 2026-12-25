@@ -165,6 +165,7 @@ export function KeyLimitsDialog({
   }, [scope])
 
   const view = initial ? keyScopeView(initial, isAdmin) : null
+  const terminal = view?.kind === 'terminal'
   // 后端不允许普通用户改动带分组池或 Google 的范围。
   const locked =
     !isAdmin &&
@@ -175,12 +176,15 @@ export function KeyLimitsDialog({
 
   const pools = useQuery({
     ...schedulerPoolsQueryOptions(),
-    enabled: open && isAdmin,
+    enabled: open && isAdmin && !terminal,
   })
-  const users = useQuery({ ...usersQueryOptions(), enabled: open && isAdmin })
+  const users = useQuery({
+    ...usersQueryOptions(),
+    enabled: open && isAdmin && !terminal,
+  })
   const groups = useQuery({
     ...keyGroupsQueryOptions(),
-    enabled: open && isAdmin && !image && more,
+    enabled: open && isAdmin && !image && !terminal && more,
   })
   const preview = useQuery({
     ...keyScopePreviewQueryOptions(
@@ -276,7 +280,7 @@ export function KeyLimitsDialog({
       return
     }
     const values = {} as Record<AmountField, number>
-    for (const field of AMOUNT_FIELDS) {
+    for (const field of terminal ? [] : AMOUNT_FIELDS) {
       const value = parseAmount(amounts[field])
       if (value === null) {
         fail(field, AMOUNT_ERROR)
@@ -360,8 +364,9 @@ export function KeyLimitsDialog({
           : '保存后能用的账号和渠道和现在一样。'
         : '暂时算不出保存后的增减。'
       : ''
-  const windows = WINDOWS.filter(([f]) => parseAmount(amounts[f])).length
-  const usd = parseAmount(amounts.quota_usd)
+  const windows =
+    !terminal && WINDOWS.filter(([f]) => parseAmount(amounts[f])).length
+  const usd = !terminal && parseAmount(amounts.quota_usd)
   const models = parseModelList(draft.allowed_models).length
   const moreText = [
     draft.expires_in_days === null
@@ -383,8 +388,8 @@ export function KeyLimitsDialog({
         : '并发不限',
     draft.rpm ? `每分钟 ${fmtNum(draft.rpm)} 次` : '',
     windows ? `${windows} 个时段上限` : '',
-    image ? '' : models ? `限 ${models} 个模型` : '模型不限',
-    draft.device_id_trust === 'untrusted' ? '中转' : '',
+    image || terminal ? '' : models ? `限 ${models} 个模型` : '模型不限',
+    !terminal && draft.device_id_trust === 'untrusted' ? '中转' : '',
     scope?.owner_id ? `归属 ${userName(scope.owner_id)}` : '',
   ]
     .filter(Boolean)
@@ -409,7 +414,9 @@ export function KeyLimitsDialog({
         <DialogHeader className='px-4 pt-4 pb-3 text-start sm:px-6 sm:pt-5'>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription className='sr-only'>
-            设置密钥的名称、能用的资源、额度和限速
+            {terminal
+              ? '设置终端密钥的名称、有效期、请求次数和限速'
+              : '设置密钥的名称、能用的资源、额度和限速'}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -455,6 +462,10 @@ export function KeyLimitsDialog({
                   />
                 </Suspense>
               </div>
+            ) : terminal ? (
+              <p className='rounded-lg border bg-card p-3 text-sm'>
+                绑定终端槽位 <code>{view.slot}</code>，仅按请求次数限额。
+              </p>
             ) : !scope || locked ? (
               <section className='space-y-2'>
                 <h3 className='text-sm font-semibold'>能用什么</h3>
@@ -644,9 +655,9 @@ export function KeyLimitsDialog({
                       ]),
                     ]}
                   />
-                  {amount('quota_usd', '总金额上限（美元）')}
+                  {terminal ? null : amount('quota_usd', '总金额上限（美元）')}
                   {number('quota_requests', '总请求次数', REQUESTS)}
-                  {isAdmin && !image ? (
+                  {isAdmin && !image && !terminal ? (
                     <Pick
                       id={`${uid}-group`}
                       label='计费分组'
@@ -711,19 +722,21 @@ export function KeyLimitsDialog({
                     ]}
                   />
                   {number('rpm', '每分钟请求', RPM)}
-                  <fieldset className='sm:col-span-2'>
-                    <legend className='mb-2 text-sm font-medium'>
-                      时段金额上限（美元）
-                    </legend>
-                    <div className='grid gap-3 sm:grid-cols-3'>
-                      {WINDOWS.map(([field, label]) => (
-                        <div key={field}>{amount(field, label)}</div>
-                      ))}
-                    </div>
-                  </fieldset>
+                  {terminal ? null : (
+                    <fieldset className='sm:col-span-2'>
+                      <legend className='mb-2 text-sm font-medium'>
+                        时段金额上限（美元）
+                      </legend>
+                      <div className='grid gap-3 sm:grid-cols-3'>
+                        {WINDOWS.map(([field, label]) => (
+                          <div key={field}>{amount(field, label)}</div>
+                        ))}
+                      </div>
+                    </fieldset>
+                  )}
                 </Group>
 
-                {image ? null : (
+                {image || terminal ? null : (
                   <Group title='模型与客户端'>
                     <div className='space-y-1.5 sm:col-span-2'>
                       <Label htmlFor={`${uid}-models`}>只允许这些模型</Label>
@@ -788,7 +801,7 @@ export function KeyLimitsDialog({
                   </Group>
                 )}
 
-                {isAdmin && !image ? (
+                {isAdmin && !image && !terminal ? (
                   <Group title='归属'>
                     <Pick
                       id={`${uid}-owner`}
@@ -819,7 +832,7 @@ export function KeyLimitsDialog({
                   </Group>
                 ) : null}
 
-                {isAdmin && initial && onReissue ? (
+                {isAdmin && initial && onReissue && !terminal ? (
                   <Group title='用途'>
                     <div className='flex flex-wrap items-center gap-3 text-sm sm:col-span-2'>
                       {image ? '生图专属密钥' : '普通密钥'}

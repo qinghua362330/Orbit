@@ -1,11 +1,11 @@
 import type { ApiKeyItem, ImagePolicy, KeyScope } from '@/types/panel-keys'
-import { keyScopeOf, scopeIsEmpty } from './key-scope'
+import { isTerminalKeyId, keyScopeOf, scopeIsEmpty } from './key-scope'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 
 export type KeyDraft = {
   name: string
-  /** null = 旧配置，不动范围。 */
+  /** null = 不改普通资源范围。 */
   scope: KeyScope | null
   image?: ImagePolicy
   imageVersion?: string
@@ -99,6 +99,7 @@ export function keyPayload(
   options: { isAdmin: boolean; initial?: ApiKeyItem | null }
 ): Record<string, unknown> {
   const { isAdmin, initial } = options
+  const terminal = isTerminalKeyId(initial?.id)
   const before = initial ? keyDraftOf(initial, isAdmin) : null
   const body: Record<string, unknown> = {}
 
@@ -107,6 +108,7 @@ export function keyPayload(
   if (name !== before?.name) body.name = name
 
   for (const [field, label] of AMOUNTS) {
+    if (terminal && field !== 'quota_requests' && field !== 'rpm') continue
     const value = draft[field]
     if (!Number.isFinite(value) || value < 0)
       throw new Error(`${label}要填 0 或更大的数字`)
@@ -132,6 +134,9 @@ export function keyPayload(
         : null
     }
   }
+
+  // 槽位固定，终端只接受名称、有效期、次数、并发和 RPM 的变更。
+  if (terminal) return body
 
   if (draft.image) {
     if (!isAdmin) throw new Error('仅管理员可签发生图专属密钥')

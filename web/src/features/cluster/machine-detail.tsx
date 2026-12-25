@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { Container, RefreshCw, Trash2 } from 'lucide-react'
+import { linuxTerminals, terminalKvm } from '@/lib/deployment'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
@@ -20,14 +21,23 @@ import {
   capacityTitle,
   gib,
   gibFloor,
+  machineSlotCount,
+  machineTerminals,
   memoryBytes,
   removeNodeHint,
   slotStatusTone,
   type ClusterMachine,
+  type ClusterTerminals,
 } from '@/features/cluster/model'
 import type { SshPanelTab } from '@/features/cluster/ssh-panel'
 import { CardMore } from '@/features/mobile/card-more'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import {
+  isTerminalPanel,
+  terminalModes,
+  terminalRuntimeLabel,
+  terminalStates,
+} from '@/features/vm/terminal-slots'
 import { TierBadge } from '@/features/vm/tier-badge'
 
 const CLUSTER_ICON_NODES = {
@@ -190,6 +200,77 @@ function memText(vm: Vm): string {
   return b == null ? '—' : `${gib(b, b % 1024 ** 3 === 0 ? 0 : 1)}G`
 }
 
+const TERMINAL_TONE = {
+  ready: 'ok',
+  booting: 'caution',
+  stopping: 'caution',
+  stopped: 'off',
+  error: 'bad',
+}
+
+function TerminalRows({
+  terminals,
+  onCreate,
+}: {
+  terminals: ClusterTerminals
+  onCreate?: () => void
+}) {
+  return (
+    <section aria-label='Claude Code 终端槽位' className='border-t'>
+      <div className='flex flex-wrap items-center gap-2 bg-muted/30 px-4 py-2'>
+        <h4 className='text-[13px] font-semibold'>Claude Code 终端</h4>
+        <span className='text-xs text-muted-foreground'>
+          {terminals.slots.length
+            ? `${terminals.running} / ${terminals.slots.length} 运行中`
+            : '尚未创建终端槽位'}
+        </span>
+        <div className='ms-auto flex flex-wrap items-center gap-1.5'>
+          <Button size='sm' variant='outline' asChild>
+            <Link to='/vm' search={{ platform: 'claude' }}>
+              管理终端槽位
+            </Link>
+          </Button>
+          {onCreate ? (
+            <Button size='sm' onClick={onCreate}>
+              <ClusterPlusIcon />
+              在这台机器上新建槽
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <ul className='max-h-80 divide-y divide-border/40 overflow-y-auto'>
+        {terminals.slots.map((slot) => (
+          <li
+            key={slot.id}
+            className='flex items-center gap-3 px-4 py-2 text-[13px]'
+          >
+            <div className='min-w-0 flex-1'>
+              <div className='truncate font-semibold' title={slot.name}>
+                {slot.name}
+              </div>
+              <div className='truncate text-xs text-muted-foreground'>
+                {[slot.id, terminalRuntimeLabel(slot), terminalModes[slot.mode]]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            </div>
+            <span className='field-metric text-xs text-muted-foreground'>
+              连接 {slot.active}
+            </span>
+            <StatusMark
+              tone={{
+                key: slot.state,
+                cls: TERMINAL_TONE[slot.state],
+                text: terminalStates[slot.state],
+              }}
+            />
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
+
 function SlotTable({
   m,
   poolNameOf,
@@ -216,7 +297,7 @@ function SlotTable({
             台 2G 槽。
           </>
         ) : null}
-        {canManage ? (
+        {canManage && !(m.remote && isTerminalPanel()) ? (
           <div className='mt-2.5'>
             <Button size='sm' variant='outline' onClick={onCreate}>
               <ClusterPlusIcon />
@@ -476,6 +557,7 @@ function ConnectionDetails({
 /** 选中那台机器的页：动作、内存余量、它上面的槽、连接详情。 */
 export function MachineDetail({
   machines,
+  terminals,
   selectedId,
   onSelect,
   poolNameOf,
@@ -489,6 +571,7 @@ export function MachineDetail({
   onMigrate,
 }: {
   machines: ClusterMachine[]
+  terminals?: ClusterTerminals
   selectedId: string
   onSelect: (id: string) => void
   poolNameOf: (vmId: string) => string | null
@@ -510,6 +593,7 @@ export function MachineDetail({
 }) {
   const m = machines.find((x) => x.id === selectedId) || machines[0]
   if (!m) return null
+  const assigned = machineTerminals(m, terminals)
   return (
     <Tabs value={m.id} onValueChange={onSelect} className='gap-0'>
       <TabsList
@@ -524,7 +608,7 @@ export function MachineDetail({
           >
             {machine.name}
             <span className='field-metric rounded-full bg-muted px-1.5 text-[11px] font-semibold text-muted-foreground'>
-              {machine.slots.length}
+              {machineSlotCount(machine, terminals)}
             </span>
           </TabsTrigger>
         ))}
@@ -585,8 +669,18 @@ export function MachineDetail({
                         连接设置
                       </Button>
                       <span className='w-1' />
-                      {m.slots.length > 0 ? (
-                        <DisabledTooltip tip={removeNodeHint(m)}>
+                      {m.slots.length > 0 ||
+                      !!assigned?.slots.length ||
+                      terminals?.clusterUnavailable ? (
+                        <DisabledTooltip
+                          tip={
+                            terminals?.clusterUnavailable
+                              ? '远端终端槽列表暂不可用，请稍后重试。'
+                              : assigned?.slots.length
+                                ? '此节点仍有 Claude Code 终端槽位，不能移除。'
+                                : removeNodeHint(m)
+                          }
+                        >
                           <Button
                             size='sm'
                             variant='destructive-outline'
@@ -613,15 +707,37 @@ export function MachineDetail({
                   ) : null}
                 </div>
               </div>
-              <CapacityBar m={m} />
-              <SlotTable
-                m={m}
-                poolNameOf={poolNameOf}
-                poolsLoading={poolsLoading}
-                canManage={canManage}
-                onCreate={() => onCreate(m)}
-                onMigrate={onMigrate}
-              />
+              {terminals ? (
+                assigned ? (
+                  <TerminalRows
+                    terminals={assigned}
+                    onCreate={
+                      canManage && (!m.remote || terminalKvm)
+                        ? () => onCreate(m)
+                        : undefined
+                    }
+                  />
+                ) : !m.slots.length && !terminals.clusterUnavailable ? (
+                  <p className='border-t px-4 py-6 text-center text-[13px] text-muted-foreground'>
+                    该节点没有槽位。
+                    {linuxTerminals
+                      ? '请在运行管理面板的服务器上创建 Claude Code 终端。'
+                      : '终端槽位仅可在本机创建。'}
+                  </p>
+                ) : null
+              ) : (
+                <CapacityBar m={m} />
+              )}
+              {!terminals || m.slots.length > 0 ? (
+                <SlotTable
+                  m={m}
+                  poolNameOf={poolNameOf}
+                  poolsLoading={poolsLoading}
+                  canManage={canManage}
+                  onCreate={() => onCreate(m)}
+                  onMigrate={onMigrate}
+                />
+              ) : null}
               {m.role === 'local' ? (
                 <ConnectionDetails {...localDetails} />
               ) : null}

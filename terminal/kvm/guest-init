@@ -1,0 +1,70 @@
+"""Guest systemd boot hook, run as root before the private SSH listener."""
+import base64
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path("/run/orbit")
+CFG = Path("/sys/firmware/qemu_fw_cfg/by_name/opt/orbit/client/raw")
+
+
+def run(*args):
+    subprocess.run(args, stdin=subprocess.DEVNULL, check=True)
+
+
+def public(raw):
+    match = re.fullmatch(rb"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: orbit)?", raw.strip())
+    if not match or not base64.b64decode(match[1], validate=True).startswith(
+        b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+    ):
+        raise ValueError("Invalid Ed25519 public key")
+    return b"ssh-ed25519 " + match[1]
+
+
+def main():
+    os.umask(0o022)
+    ROOT.mkdir(mode=0o755, exist_ok=True)
+    # A raw ext4 disk is cloned once and grown before first use. Repeating
+    # resize2fs on a filesystem that already fills its disk is a no-op.
+    run("/usr/sbin/resize2fs", "/dev/vda")
+    for module in ("qemu_fw_cfg", "virtio_net", "button", "evdev"):
+        subprocess.run(
+            ["/usr/sbin/modprobe", "-q", module],
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    for _ in range(120):
+        if CFG.exists() and Path("/sys/class/net/eth0/address").exists():
+            break
+        time.sleep(0.05)
+    client = public(CFG.read_bytes())
+    (ROOT / "client.pub").write_bytes(client + b"\n")
+    run("/usr/sbin/ip", "link", "set", "lo", "up")
+    run("/usr/sbin/ip", "link", "set", "eth0", "up")
+    run("/usr/sbin/ip", "address", "replace", "10.0.2.15/24", "dev", "eth0")
+    run("/usr/sbin/ip", "route", "replace", "default", "via", "10.0.2.2")
+    metadata = {
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "uuid": Path("/sys/class/dmi/id/product_uuid").read_text().strip().lower(),
+        "mac": Path("/sys/class/net/eth0/address").read_text().strip().lower(),
+        "serial": Path("/sys/block/vda/serial").read_text().strip(),
+    }
+    (ROOT / "identity.json").write_text(json.dumps(metadata))
+    host = ROOT / "ssh_host_ed25519_key"
+    if not host.exists():
+        run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "orbit", "-f", str(host))
+    # Pin the freshly generated host key via this boot's private serial
+    # console. Neither VM nor wrapper sends its private key to the other.
+    key = public(host.with_suffix(".pub").read_bytes())
+    fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY | os.O_NOFOLLOW)
+    try:
+        os.write(fd, b"\n@orbit-host " + key + b"\n")
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    main()

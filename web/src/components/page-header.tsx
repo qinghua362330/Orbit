@@ -20,7 +20,7 @@ export function PageHeader({
 }: PageHeaderProps) {
   useEffect(() => {
     if (typeof document !== 'undefined' && title) {
-      document.title = `${title} · vm2api`
+      document.title = `${title} · Orbit`
     }
   }, [title])
 

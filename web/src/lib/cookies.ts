@@ -1,3 +1,5 @@
+import { panelCookiePath } from './deployment'
+
 /**
  * Cookie utility functions using manual document.cookie approach
  * Replaces js-cookie dependency for better consistency
@@ -13,6 +15,9 @@ export function getCookie(name: string): string | undefined {
 
   const value = `; ${document.cookie}`
   const parts = value.split(`; ${name}=`)
+  // Browsers send the more specific path before a same-named root cookie.
+  if (panelCookiePath !== '/' && parts.length > 2)
+    return parts[1]?.split(';').shift()
   if (parts.length === 2) {
     const cookieValue = parts.pop()?.split(';').shift()
     return cookieValue
@@ -30,7 +35,7 @@ export function setCookie(
 ): void {
   if (typeof document === 'undefined') return
 
-  document.cookie = `${name}=${value}; path=/; max-age=${maxAge}`
+  document.cookie = `${name}=${value}; path=${panelCookiePath}; max-age=${maxAge}`
 }
 
 /**
@@ -39,5 +44,5 @@ export function setCookie(
 export function removeCookie(name: string): void {
   if (typeof document === 'undefined') return
 
-  document.cookie = `${name}=; path=/; max-age=0`
+  document.cookie = `${name}=; path=${panelCookiePath}; max-age=0`
 }

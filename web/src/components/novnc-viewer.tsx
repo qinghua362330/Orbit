@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import RFB from '@novnc/novnc'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { panelSocketUrl } from '@/lib/deployment'
 import { apiBase } from '@/lib/session'
 import { Button } from '@/components/ui/button'
 
@@ -297,9 +298,10 @@ export function NoVncViewer({
       api<{ ticket: string }>(ticketPath, { method: 'POST' })
         .then(({ ticket }) => {
           if (disposed) return
-          const url = new URL(apiBase() || window.location.origin)
-          url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-          url.pathname = socketPath
+          const url = panelSocketUrl(
+            apiBase() || window.location.origin,
+            socketPath
+          )
           url.search = new URLSearchParams({ ticket }).toString()
           rfb = new RFB(host, url.toString(), {
             shared: true,

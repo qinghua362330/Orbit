@@ -1,3 +1,4 @@
+import { linuxTerminals } from '@/lib/deployment'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { StatusMark } from '@/components/status-mark'
@@ -7,9 +8,12 @@ import {
   gib,
   gibFloor,
   HOT_PCT,
+  machineSlotCount,
+  machineTerminals,
   meterColor,
   tierSummary,
   type ClusterMachine,
+  type ClusterTerminals,
   type Meter,
 } from '@/features/cluster/model'
 import { CardMore } from '@/features/mobile/card-more'
@@ -113,7 +117,7 @@ export function MachineChip({ role }: { role: ClusterMachine['role'] }) {
           : 'border-border/70 text-muted-foreground'
       )}
     >
-      {role === 'local' ? '本机' : '节点'}
+      {role === 'local' ? (linuxTerminals ? '网关' : '本机') : '节点'}
     </span>
   )
 }
@@ -126,15 +130,18 @@ const GRID_WITH_CREATOR =
 /** 每台机器一行，本机和节点同一口径；点一行切到下面那台的页签。 */
 export function MachineTable({
   machines,
+  terminals,
   selectedId,
   onSelect,
   showCreator = false,
 }: {
   machines: ClusterMachine[]
+  terminals?: ClusterTerminals
   selectedId: string
   onSelect: (id: string) => void
   showCreator?: boolean
 }) {
+  const capacityLabel = terminals ? '终端运行中' : '还能放'
   return (
     <div
       tabIndex={0}
@@ -165,7 +172,7 @@ export function MachineTable({
               '内存',
               '磁盘',
               '槽位',
-              '还能放',
+              capacityLabel,
               '今日花费 · 北京时间',
             ].map((h) => (
               <div
@@ -184,6 +191,7 @@ export function MachineTable({
           {machines.map((m) => {
             const sel = m.id === selectedId
             const fit = m.capacity?.fit
+            const assigned = machineTerminals(m, terminals)
             return (
               <div
                 key={m.id}
@@ -286,14 +294,30 @@ export function MachineTable({
                 </div>
                 <div role='cell' data-m='more' data-label='槽位'>
                   <span className='field-metric text-[13px] font-semibold'>
-                    {m.slots.length}
+                    {machineSlotCount(m, terminals)}
                   </span>
                   <div className='mt-0.5 truncate text-[11px] text-muted-foreground'>
-                    {tierSummary(m.slots)}
+                    {assigned?.slots.length
+                      ? `终端 ${assigned.slots.length}`
+                      : tierSummary(m.slots)}
                   </div>
                 </div>
-                <div role='cell' data-m='more' data-label='还能放'>
-                  {fit == null ? (
+                <div role='cell' data-m='more' data-label={capacityLabel}>
+                  {assigned ? (
+                    <span className='field-metric text-[13px] font-semibold'>
+                      {assigned.running} / {assigned.slots.length}
+                    </span>
+                  ) : terminals ? (
+                    <Dash
+                      sub={
+                        terminals.clusterUnavailable
+                          ? '暂不可用'
+                          : linuxTerminals
+                            ? '网关节点提供终端'
+                            : '仅限本机'
+                      }
+                    />
+                  ) : fit == null ? (
                     <Dash />
                   ) : (
                     <div title={capacityTitle(m)}>

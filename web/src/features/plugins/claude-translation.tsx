@@ -21,6 +21,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { maskApiKeyItem } from '@/features/keys/key-format'
+import { isTerminalKeyId } from '@/features/keys/key-scope'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { translationModeLabels } from './claude-translation-modes'
@@ -233,14 +234,17 @@ function RuleList({
           name: vm.name || vm.slot_code || vm.id,
           detail: vm.email || vm.id,
         }))
-    : (keys.data?.keys ?? []).map((item) => ({
-        id: item.id,
-        name: item.name || '未命名 Key',
-        detail: maskApiKeyItem({ ...item, key: undefined }),
-      }))
+    : (keys.data?.keys ?? [])
+        .filter((item) => !isTerminalKeyId(item.id))
+        .map((item) => ({
+          id: item.id,
+          name: item.name || '未命名 Key',
+          detail: maskApiKeyItem({ ...item, key: undefined }),
+        }))
   // A rule whose key or account is gone stays visible, so that it can be removed.
   const gone = source.data
     ? Object.keys(rules)
+        .filter((id) => account || !isTerminalKeyId(id))
         .filter((id) => !known.some((row) => row.id === id))
         .map((id) => ({ id, name: id, detail: '已删除或不可见' }))
     : []

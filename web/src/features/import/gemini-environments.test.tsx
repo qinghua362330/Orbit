@@ -2133,7 +2133,7 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       </QueryClientProvider>
     )
     expect(geminiHtml).toContain('Gemini 宿主环境')
-    expect(geminiHtml).not.toContain('将要创建')
+    expect(geminiHtml).not.toContain('Claude Code 终端只能在本机创建')
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
@@ -2176,20 +2176,56 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       )
     }
     const firstOnboardHtml = renderSticky()
-    expect(firstOnboardHtml).toContain('将要创建')
+    expect(firstOnboardHtml).toContain('Claude Code 终端只能在本机创建')
     // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
     geminiHarness.hooks.values[0] = { requested: undefined, tab: 'gemini' }
     geminiHarness.queries = []
     const switchedToGeminiHtml = renderSticky()
     // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders
     expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
-    expect(switchedToGeminiHtml).toContain('将要创建')
+    expect(switchedToGeminiHtml).toContain('Claude Code 终端只能在本机创建')
     expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
     expect(dashboardQueries()[0]?.enabled).toBe(true)
   } finally {
     geminiHarness.hooks = null
     routerSearch.tab = undefined
     geminiHarness.queries = []
+    client.clear()
+  }
+})
+
+test('本机导入页始终新建终端槽，旧标签链接不能创建其他类型的槽', async () => {
+  const { ImportPage } = await import('./index')
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  try {
+    vi.stubGlobal('location', {
+      hostname: '127.0.0.1',
+      origin: 'http://127.0.0.1:8787',
+    })
+    vi.stubGlobal('localStorage', { getItem: () => null })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'terminal-slots'], [])
+    const draw = () =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    draw()
+    await vi.dynamicImportSettled()
+    for (const tab of ['gemini', 'package', undefined]) {
+      routerSearch.tab = tab
+      const html = draw()
+      expect(html).toContain('新建终端槽位')
+      expect(html).toContain('创建并启动')
+      expect(html).not.toContain('导入 JSON 包')
+      expect(html).not.toContain('Gemini 宿主环境')
+    }
+  } finally {
+    vi.unstubAllGlobals()
+    routerSearch.tab = undefined
     client.clear()
   }
 })

@@ -78,8 +78,9 @@ export function isOnboardingStepId(id: string): id is OnboardingStepId {
   return id in STEP_META
 }
 
-/** Docs site is rooted at /zh/; pass a path like `guide/clients`. */
+/** The fork documents terminal setup in the repository README. */
 export function docsHref(relativePath: string): string {
-  const base = DOCS_URL.endsWith('/') ? DOCS_URL : `${DOCS_URL}/`
-  return `${base}${relativePath.replace(/^\//, '')}`
+  return relativePath.startsWith('guide/')
+    ? DOCS_URL
+    : 'https://github.com/qinghua362330/Orbit'
 }
