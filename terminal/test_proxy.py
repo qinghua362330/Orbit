@@ -64,6 +64,30 @@ class Registry(unittest.TestCase):
         )
         self.assertIsNone(machine.public()["proxy_id"])
 
+    def test_a_local_egress_row_is_a_binding_without_a_proxy_address(self):
+        # px-local / px-local-node-<node> are pool rows for a machine's own
+        # address: they bind with an empty url and are persisted like any other.
+        for proxy_id in ("px-local", "px-local-node-2281563d"):
+            with self.subTest(proxy_id=proxy_id):
+                machine = self.registry.add(
+                    "本机出口-" + proxy_id,
+                    "native",
+                    start=False,
+                    proxy_id=proxy_id,
+                    proxy_url="",
+                )
+                self.assertEqual(machine.spec["proxy_id"], proxy_id)
+                self.assertEqual(machine.spec["proxy_url"], "")
+                self.assertEqual(machine.public()["proxy_id"], proxy_id)
+                # reload keeps it valid
+                fleet.Fleet(self.root / "control").close()
+        # a local row must not carry a proxy url, and a real proxy id must
+        machine = self.registry.add("直连", "native", start=False)
+        with self.assertRaises(Invalid):
+            self.registry.set_proxy(machine.spec["id"], "px-local", URL)
+        with self.assertRaises(Invalid):
+            self.registry.set_proxy(machine.spec["id"], "px-7", "")
+
     def test_change_and_clear_only_touch_an_idle_slot(self):
         machine = self.registry.add("出口", "native", start=False)
         identity = machine.spec["id"]

@@ -745,17 +745,27 @@ fn proxy_url(protocol: &str, host: &str, port: i64, user: &str, pass: &str) -> O
     (url.len() <= 2040 && url.bytes().all(|b| (0x21..=0x7e).contains(&b))).then_some(url)
 }
 
+/// A local egress row (`px-local`, `px-local-node-<node>`) binds with no
+/// proxy address: the slot keeps that machine's own address.
+fn local_egress_binding(id: &str) -> Option<ProxyBinding> {
+    (valid_proxy_id(id) && vm2_slot::naming::is_local_egress_id(id)).then(|| ProxyBinding {
+        id: id.to_owned(),
+        url: String::new(),
+        expect: String::new(),
+    })
+}
+
 /// Validate one pool entry and turn it into the egress binding of a slot.
+///
+/// The local egress rows are pool entries too: choosing one keeps the slot on
+/// that machine's own address (no proxy environment is injected), exactly like
+/// the original panel's exit picker.
 async fn resolve_proxy(state: &PanelState, id: &str) -> Reply<ProxyBinding> {
     if !valid_proxy_id(id) {
         return Err(invalid());
     }
-    if vm2_slot::naming::is_local_egress_id(id) {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "terminal_proxy_local",
-            "本机出口不是代理，不能绑定到终端槽。",
-        ));
+    if let Some(local) = local_egress_binding(id) {
+        return Ok(local);
     }
     let row = state
         .data
@@ -940,6 +950,11 @@ async fn slot_binding(worker: &Backend, id: &str) -> Result<Option<(String, Stri
         .get("proxy_url")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if vm2_slot::naming::is_local_egress_id(proxy_id) && url.is_empty() {
+        // A local egress binding: the slot is meant to use this machine's
+        // own address, so there is nothing to probe and nothing to block.
+        return Ok(None);
+    }
     if !valid_proxy_id(proxy_id) || url.is_empty() || url.len() > 2040 {
         return Err(proxy_unavailable(
             "终端槽的出口代理配置无效，已拒绝请求（不会改用宿主 IP 发送）",
@@ -1648,6 +1663,18 @@ mod tests {
         ] {
             let config = json!({"name":"Orbit","proxy_id":bad});
             assert!(Provision::parse(&config, true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_local_egress_row_binds_without_a_proxy_address() {
+        for id in ["px-local", "px-local-node-2281563d"] {
+            let b = local_egress_binding(id).expect("local row is bindable");
+            assert_eq!(b.id, id);
+            assert!(b.url.is_empty() && b.expect.is_empty());
+        }
+        for id in ["px-7", "px 7", "", &"p".repeat(65)] {
+            assert!(local_egress_binding(id).is_none(), "{id}");
         }
     }
 

@@ -31,13 +31,33 @@ PROXY_URL = re.compile(r"(?:socks5h|socks5|http)://[!-~]{4,2040}")
 PROXY_EXPECT = re.compile(r"[0-9A-Fa-f:.]{0,45}")
 
 
+def local_egress_id(proxy_id):
+    """`px-local` / `px-local-node-<node>`: the machine's own egress row.
+
+    The original pool calls these local egress entries. They carry no proxy
+    address; binding one keeps the slot on that machine's address, so the
+    slot gets no proxy environment and the egress guard has nothing to probe.
+    """
+    return isinstance(proxy_id, str) and (
+        proxy_id == "px-local" or proxy_id.startswith("px-local-node-")
+    )
+
+
+def proxy_url_valid(proxy_id, proxy_url):
+    if not isinstance(proxy_url, str):
+        return False
+    if local_egress_id(proxy_id):
+        return proxy_url == ""
+    return PROXY_URL.fullmatch(proxy_url) is not None
+
+
 def proxy_spec(proxy_id, proxy_url, proxy_expect=None):
     """Validate one optional egress binding for a slot specification."""
     if proxy_id is None and proxy_url is None:
         return None, None, None
     if not isinstance(proxy_id, str) or not PROXY_ID.fullmatch(proxy_id):
         raise Invalid(400, "无效的出口代理编号。")
-    if not isinstance(proxy_url, str) or not PROXY_URL.fullmatch(proxy_url):
+    if not proxy_url_valid(proxy_id, proxy_url):
         raise Invalid(400, "无效的出口代理地址。")
     if proxy_expect is None:
         proxy_expect = ""
@@ -55,8 +75,7 @@ def valid_binding(spec):
     return (
         isinstance(spec.get("proxy_id"), str)
         and PROXY_ID.fullmatch(spec["proxy_id"]) is not None
-        and isinstance(spec.get("proxy_url"), str)
-        and PROXY_URL.fullmatch(spec["proxy_url"]) is not None
+        and proxy_url_valid(spec["proxy_id"], spec.get("proxy_url"))
         and isinstance(spec.get("proxy_expect", ""), str)
         and PROXY_EXPECT.fullmatch(spec.get("proxy_expect", "")) is not None
     )
