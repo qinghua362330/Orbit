@@ -1,16 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { apiBase, sessionToken } from '@/lib/session'
 import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
 
-/** 槽内浏览器登录的阶段。`awaiting_code` 表示等在等邮件里的链接或验证码。 */
+/** 槽内 Claude Code 登录的阶段。`awaiting_code` 表示等管理员粘贴一条授权的 code#state。 */
 export type TerminalLoginPhase =
   | 'idle'
   | 'starting'
@@ -32,8 +31,8 @@ export type TerminalLoginState = {
 
 const phaseLabel: Record<TerminalLoginPhase, string> = {
   idle: '未登录',
-  starting: '正在打开登录页…',
-  awaiting_code: '等待邮件里的链接或验证码',
+  starting: '正在生成授权链接…',
+  awaiting_code: '等待你粘贴授权码',
   verifying: '正在完成授权…',
   done: '已登录',
   error: '登录未完成',
@@ -44,71 +43,10 @@ function loginKey(id: string) {
 }
 
 /**
- * 槽位详情里的 Claude 自动登录：只填邮箱，槽自己出授权链接并用槽内浏览器打开，
- * 之后把邮件里的链接或验证码粘贴回来即可。整个流程（授权请求与授权完成）都走该槽
- * 绑定的出口，时区和语言与槽内一致，凭证只写进槽的 guest HOME。
- *
- * 授权链接也会显示出来：槽内浏览器被打断时，可以自己打开链接完成授权，
- * 再把回调链接或授权码粘贴回来提交。
+ * 槽位详情里的 Claude 登录：填邮箱，槽里跑 `claude auth login` 并给出授权链接，
+ * 管理员自己打开链接完成授权，把拿到的 code#state（或回调链接）粘贴回来，直接
+ * 交给槽里的 Claude Code 进程。凭证只写进槽的 guest HOME。
  */
-/**
- * 槽内浏览器的实时画面（PNG）。登录停在等待/出错时，这里每 2 秒刷新一次，
- * 方便直接看到槽里浏览器现在停在哪一步、页面长什么样。
- */
-function LoginScreen({ vm }: { vm: TerminalSlot }) {
-  const [frame, setFrame] = useState('')
-  const [shown, setShown] = useState(false)
-  const token = sessionToken()
-  const url = `${apiBase() || ''}${terminalPath(vm.id)}/login/screenshot`
-  useEffect(() => {
-    let alive = true
-    let objectUrl = ''
-    const load = async () => {
-      try {
-        const res = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-          credentials: 'include',
-          cache: 'no-store',
-        })
-        if (!res.ok || !res.headers.get('content-type')?.startsWith('image/png')) {
-          setShown(false)
-          return
-        }
-        const blob = await res.blob()
-        const next = URL.createObjectURL(blob)
-        if (!alive) {
-          URL.revokeObjectURL(next)
-          return
-        }
-        if (objectUrl) URL.revokeObjectURL(objectUrl)
-        objectUrl = next
-        setFrame(next)
-        setShown(true)
-      } catch {
-        setShown(false)
-      }
-    }
-    void load()
-    const timer = window.setInterval(load, 2000)
-    return () => {
-      alive = false
-      window.clearInterval(timer)
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [url, token])
-  if (!shown) return null
-  return (
-    <div className='space-y-1'>
-      <Label>槽内浏览器画面</Label>
-      <img
-        src={frame}
-        alt='槽内浏览器画面'
-        className='w-full rounded-md border'
-      />
-    </div>
-  )
-}
-
 export function TerminalLoginField({ vm }: { vm: TerminalSlot }) {
   const client = useQueryClient()
   const [email, setEmail] = useState('')
@@ -286,9 +224,6 @@ export function TerminalLoginField({ vm }: { vm: TerminalSlot }) {
           ) : null}
           {current.message ? (
             <p className='text-xs text-destructive'>{current.message}</p>
-          ) : null}
-          {phase === 'awaiting_code' || phase === 'error' || phase === 'verifying' ? (
-            <LoginScreen vm={vm} />
           ) : null}
         </div>
       ) : null}

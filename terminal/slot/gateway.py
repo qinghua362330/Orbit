@@ -796,16 +796,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_png(self, png):
-        self.send_response(200)
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Content-Length", str(len(png)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(png)
-
     def sse(self, name, data):
         if not self.streaming:
             self.send_response(200)
@@ -872,13 +862,6 @@ class Handler(BaseHTTPRequestHandler):
                 # Whether a login is pending, the URL the owner must open and
                 # what the official CLI itself reports for this guest HOME.
                 return self.send_data(self.server.login.state())
-            if path == "/v1/login/screenshot":
-                # The guest browser's view, for the operator's preview. Never
-                # stored, never logged.
-                png = self.server.login.screenshot()
-                if png is None:
-                    raise Failure(404, "槽内浏览器当前没有画面。")
-                return self.send_png(png)
             if path in ("/v1/usage", "/v1/overview"):
                 params = parse_qs(self.path.partition("?")[2])
                 try:

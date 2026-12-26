@@ -77,9 +77,9 @@ ERROR = "error"
 UNSUPPORTED = "此槽的镜像不支持浏览器登录。"
 FALLBACK = "也可以点「打开授权页」在浏览器里自行完成授权，再把回调链接或授权码粘贴回来。"
 
-HINT_STARTING = "正在槽内打开 Claude 登录页并填写邮箱…"
-HINT_AWAITING = "已提交邮箱。请打开 Claude 登录邮件里的链接，把链接或验证码粘贴回来提交。"
-HINT_VERIFYING = "正在槽内的浏览器里完成授权，并写入登录凭证…"
+HINT_STARTING = "正在槽内生成 Claude 授权链接…"
+HINT_AWAITING = "请打开授权链接完成登录，把 Claude 给出的 code#state 粘贴回来提交。"
+HINT_VERIFYING = "正在把授权码交给槽内 Claude Code，并写入登录凭证…"
 HINT_DONE = "已完成 Claude 登录，凭证保存在槽内的 guest HOME。"
 HINT_FALLBACK = "未能在槽内浏览器里继续。" + FALLBACK
 
@@ -1276,6 +1276,24 @@ class BrowserSession:
             raise LoginError("槽内浏览器已关闭，请重新填写邮箱开始登录。")
         if kind == "link":
             self._navigate(value)
+            time.sleep(0.8)
+            page = self.page()
+            url = str(page.get("url") or "")
+            text = str(page.get("text") or "")
+            # The magic link can answer by bouncing back to the sign-in page
+            # (claude.ai/login?email=...&from=logout&returnTo=...).  The email
+            # is still on that page, so press its button again: the login
+            # continues with the session the link just created.
+            if "from=logout" in url or ("/login" in url and self.login_email):
+                for _ in range(3):
+                    if not self._resubmit_email(self.login_email):
+                        break
+                    time.sleep(0.8)
+                    page = self.page()
+                    url = str(page.get("url") or "")
+                    text = str(page.get("text") or "")
+                    if self._awaiting_page() or page_reference(text) or verification_code(text):
+                        break
             return
         if kind == "page":
             filled = self.devtools.evaluate(_code_script(value))
@@ -1499,10 +1517,14 @@ class Login:
 
     # -- requests ------------------------------------------------------
     def start(self, email):
-        """Start the official login and open its authorize page in the guest."""
+        """Start the official login; the owner pastes the code the CLI wants.
+
+        No browser and no automated browsing: the authorize URL the CLI prints
+        is the owner's to open, and the `code#state` they paste back goes
+        straight to the CLI's stdin.
+        """
         if not valid_email(email):
             raise Failure(400, "请填写正确的邮箱地址。")
-        self._require_browser()
         env = self._login_env()
         with self.lock:
             self._release()
@@ -1512,21 +1534,14 @@ class Login:
             self.expires = time.monotonic() + LOGIN_TTL
         try:
             process, url = self._spawn(env, email)
-            session = self._new_session()
         except BaseException:
             self._fail("未能启动槽内的登录，请重新填写邮箱开始登录。")
             raise
         with self.lock:
             self.process = process
-            self.session = session
             self.url = url
-            self.phase = STARTING
-        threading.Thread(
-            target=self._open_browser,
-            args=(session, url, email),
-            name="slot-login-browser",
-            daemon=True,
-        ).start()
+            self.phase = AWAITING
+            self.hint = HINT_AWAITING
         return self.state()
 
     def state(self):
@@ -1552,13 +1567,6 @@ class Login:
         reply.update(self.status())
         return reply
 
-    def screenshot(self):
-        """The guest browser's screen as PNG bytes (None when no session)."""
-        session = self.session
-        if session is None:
-            return None
-        return session.screenshot()
-
     def submit(self, raw):
         """Apply the pasted mail link, verification code or `code#state`."""
         if not isinstance(raw, str) or len(raw) > 4096:
@@ -1576,16 +1584,18 @@ class Login:
                 raise Failure(409, "已经提交过一次授权码，请重新填写邮箱开始登录。")
             if self.phase == VERIFYING:
                 raise Failure(409, "正在完成上一次提交，请稍等。")
-            session = self.session
-            if kind != "code" and session is None:
-                raise Failure(503, "槽内浏览器不可用，请重新填写邮箱开始登录。")
+            if kind != "code":
+                raise Failure(
+                    400,
+                    "请填写 Claude 授权后给出的 code#state（或回调链接）。",
+                )
             self.phase = VERIFYING
             self.hint = HINT_VERIFYING
             self.message = ""
             done = threading.Event()
         threading.Thread(
             target=self._complete,
-            args=(session, kind, value, done),
+            args=(None, kind, value, done),
             name="slot-login-code",
             daemon=True,
         ).start()
@@ -1739,11 +1749,6 @@ class Login:
     def _alive(self):
         return self.process is not None and self.process.poll() is None
 
-    def _require_browser(self):
-        if self.sessions is not None:
-            return
-        if not browser_available():
-            raise Failure(503, UNSUPPORTED)
 
     def _new_session(self):
         if self.sessions is not None:

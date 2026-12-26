@@ -7,7 +7,7 @@ RUN apt-get -o Acquire::Retries=3 update \
 RUN groupadd -g 32271 slot && useradd -m -d /home/slot -u 32271 -g slot -s /bin/sh slot \
  && install -d -m 700 -o slot -g slot /run/cc-slot /home/slot/.local/bin /home/slot/workspace
 ENV LANG=C.UTF-8 HOME=/home/slot PATH=/home/slot/.local/bin:/usr/local/bin:/usr/bin:/bin DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-COPY slot/archive.py slot/attach.py slot/bridge.py slot/browserlogin.py slot/contracts.py \
+COPY slot/archive.py slot/attach.py slot/bridge.py slot/contracts.py \
      slot/gateway.py slot/media.py slot/meter.py slot/mock_model.py slot/official.py \
      slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py \
      slot/runtime.py slot/schema.py slot/terminal.py slot/turn_options.py slot/kin-terminal-guest linux/guest.py /opt/terminal/

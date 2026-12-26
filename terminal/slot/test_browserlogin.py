@@ -614,7 +614,7 @@ class LoginFlowTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"login never reached {phase}: {login.state()}")
 
-    def test_start_opens_the_authorize_url_in_the_guest_browser(self):
+    def test_start_returns_the_authorize_url_without_a_browser(self):
         state = self.login.start(EMAIL)
         self.assertTrue(state["active"])
         self.assertEqual(state["url"], SHORT)
@@ -625,10 +625,11 @@ class LoginFlowTests(unittest.TestCase):
         )
         self.assertNotIn(EMAIL, json.dumps(state))
         waiting = self.await_state("awaiting_code")
-        self.assertIn("邮件", waiting["hint"])
-        self.assertTrue(self.browser.started.wait(5))
-        self.assertEqual(self.browser.opened, SHORT)
-        self.assertEqual(self.browser.email, EMAIL)
+        self.assertIn("code#state", waiting["hint"])
+        # No browser is started at all: the owner opens the link themselves.
+        self.assertFalse(self.browser.started.is_set())
+        self.assertIsNone(self.browser.opened)
+        self.assertEqual(self.browser.applied, [])
         # The legacy native_login_launch environment: real sign-in link, no
         # provider key, no base URL and the guest HOME.
         args = self.spawn_args()
@@ -642,29 +643,22 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "")
         self.assertEqual(env["HOME"], str(self.home))
 
-    def test_the_mail_link_is_opened_in_the_same_browser_session(self):
+    def test_a_mail_link_is_refused_because_no_browser_handles_it(self):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
-        done = self.login.submit(MAGIC_LINK)
-        self.assertEqual(self.browser.applied, [("link", MAGIC_LINK)])
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
-        self.assertEqual(done["email"], EMAIL)
-        self.assertFalse(done["active"])
-        self.assertIsNone(done["url"])
-        self.assertTrue((self.home / ".claude" / ".credentials.json").exists())
-        self.assertTrue(self.browser.closed)
-        # The credential, the link and the code never come back in a reply.
-        self.assertNotIn("oauth-code", json.dumps(done))
-        self.assertNotIn("accessToken", json.dumps(done))
+        with self.assertRaises(Failure) as caught:
+            self.login.submit(MAGIC_LINK)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("code#state", str(caught.exception))
+        self.assertEqual(self.browser.applied, [])
 
-    def test_an_emailed_code_is_typed_into_the_login_page(self):
+    def test_a_code_is_only_the_cli_code_not_a_page_code(self):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
-        done = self.login.submit("123456")
-        self.assertEqual(self.browser.applied, [("page", "123456")])
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
+        with self.assertRaises(Failure) as caught:
+            self.login.submit("123456")
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(self.browser.applied, [])
 
     def test_a_pasted_code_or_callback_link_goes_straight_to_the_cli(self):
         for raw in ("oauth-code#state", f"{CALLBACK}?code=oauth-code&state=state"):
@@ -709,43 +703,12 @@ class LoginFlowTests(unittest.TestCase):
             self.login.submit("oauth-code#state")
         self.assertEqual(caught.exception.code, 409)
 
-    def test_an_unrecognised_page_keeps_the_authorize_url_usable(self):
-        browser = FakeBrowser(
-            error=LoginError("未能在 Claude 登录页找到邮箱输入框（Claude · https://claude.ai/login）。")
-        )
-        login = self.make(browser, name="claude-page")
+    def test_a_bad_code_ends_the_attempt_with_an_error(self):
+        login = self.make(FakeBrowser(), name="claude-refused")
         login.start(EMAIL)
+        self.await_state("awaiting_code", login)
+        login.submit("other-code#state")
         state = self.await_state("error", login)
-        self.assertIn("Claude 登录页", state["message"])
-        self.assertIn("打开授权页", state["hint"])
-        # The CLI is still waiting, so the owner can finish by hand.
-        self.assertTrue(state["active"])
-        self.assertEqual(state["url"], SHORT)
-        # The browser stays alive for the page diagnostics and a screenshot,
-        # and so the owner can still finish by hand.
-        self.assertFalse(browser.closed)
-        done = login.submit("oauth-code#state")
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
-
-    def test_a_browser_without_the_code_leaves_the_paste_available(self):
-        browser = FakeBrowser(code="")
-        login = self.make(browser, name="claude-silent")
-        login.start(EMAIL)
-        self.await_state("awaiting_code", login)
-        state = login.submit(MAGIC_LINK)
-        self.assertEqual(state["state"], "error")
-        self.assertIn("授权码", state["message"])
-        self.assertTrue(state["active"])
-        self.assertEqual(login.submit(f"{CALLBACK}?code=oauth-code&state=state")["state"], "done")
-
-    def test_a_refused_code_ends_the_attempt_with_an_error(self):
-        browser = FakeBrowser(code="other-code#state")
-        login = self.make(browser, name="claude-refused")
-        login.start(EMAIL)
-        self.await_state("awaiting_code", login)
-        state = login.submit(MAGIC_LINK)
-        self.assertEqual(state["state"], "error")
         self.assertFalse(state["loggedIn"])
         self.assertFalse(state["active"])
         self.assertIsNone(state["url"])
@@ -758,7 +721,6 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual(state["state"], "error")
         self.assertIn("超时", state["message"])
         self.assertFalse(state["active"])
-        self.assertTrue(self.browser.closed)
         with self.assertRaises(Failure) as caught:
             self.login.submit("oauth-code#state")
         self.assertEqual(caught.exception.code, 409)
@@ -768,18 +730,17 @@ class LoginFlowTests(unittest.TestCase):
         self.await_state("awaiting_code")
         second = self.login.start(EMAIL)
         self.assertEqual(second["url"], SHORT)
-        self.assertTrue(self.browser.closed)
         self.await_state("awaiting_code")
 
-    def test_a_guest_without_a_browser_is_refused_in_its_own_words(self):
+    def test_a_guest_without_a_browser_still_accepts_a_code(self):
         login = Login(home=self.home, command=[str(self.cli)])
         self.addCleanup(login.close)
         with mock.patch("browserlogin.browser_available", return_value=False):
-            with self.assertRaises(Failure) as caught:
-                login.start(EMAIL)
-        self.assertEqual(caught.exception.code, 503)
-        self.assertEqual(str(caught.exception), "此槽的镜像不支持浏览器登录。")
-        self.assertEqual(login.state()["state"], "idle")
+            started = login.start(EMAIL)
+        self.assertTrue(started["active"])
+        self.assertEqual(started["url"], SHORT)
+        self.await_state("awaiting_code", login)
+        self.assertEqual(login.submit("oauth-code#state")["state"], "done")
 
     def test_a_cli_without_a_status_command_falls_back_to_its_credential(self):
         browser = FakeBrowser()
@@ -871,7 +832,8 @@ class GatewayLoginTests(unittest.TestCase):
         self.assertEqual(started["url"], SHORT)
         self.assertIn(started["state"], ("starting", "awaiting_code"))
         self.await_state("awaiting_code")
-        self.assertEqual(self.browser.email, EMAIL)
+        # No browser is opened: the owner pastes the code#state themselves.
+        self.assertIsNone(self.browser.email)
 
         status, done = self.request(
             "POST", "/v1/login/code", {"code": f"{CALLBACK}?code=oauth-code&state=state"}
