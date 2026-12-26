@@ -1380,19 +1380,33 @@ class BrowserSession:
         return False
 
     def _submit_email(self, email):
-        """Fill the email and press its own button; wait for the mail step."""
+        """Fill the email and press its own button; wait for the mail step.
+
+        A click on a freshly rendered React form can be swallowed while the
+        page is still hydrating. The button stays there, the mail step never
+        appears: so keep pressing until the page changes or the wait runs out.
+        """
         deadline = time.monotonic() + EMAIL_SUBMIT_WAIT
+        last = 0.0
         while time.monotonic() < deadline:
-            with contextlib.suppress(OSError):
-                if self.devtools.evaluate(_email_script(email)) == "filled":
-                    time.sleep(0.4)
-                    clicked = self.devtools.evaluate(
-                        _click_script(_SUBMIT_WORDS, _SUBMIT_NOT)
-                    )
-                    if clicked == "none":
-                        self.devtools.press_enter()
+            with contextlib.suppress(OSError, LoginError):
+                if self._awaiting_page():
                     return "submitted"
+                if time.monotonic() - last >= 1.2:
+                    if self.devtools.evaluate(_email_script(email)) == "filled":
+                        time.sleep(0.4)
+                        clicked = self.devtools.evaluate(
+                            _click_script(_SUBMIT_WORDS, _SUBMIT_NOT)
+                        )
+                        if clicked == "none":
+                            self.devtools.press_enter()
+                        last = time.monotonic()
             time.sleep(0.6)
+        # The field could not be filled, or the button never did anything:
+        # report which of the two so the error text names the page.
+        with contextlib.suppress(OSError, LoginError):
+            if self.devtools.evaluate(_email_script(email)) == "filled":
+                return "submitted"
         return "absent"
 
     def _awaiting_page(self):

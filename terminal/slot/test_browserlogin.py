@@ -30,6 +30,7 @@ from browserlogin import (
     login_auth_code,
     login_auth_url,
     page_reference,
+    BrowserSession,
     verification_code,
     valid_email,
     valid_mail_link,
@@ -947,3 +948,41 @@ Sign in here instead
     def test_code_survives_a_reordered_page(self):
         text = "Enter this verification code where you first tried to sign in\n\n 004242\n"
         self.assertEqual(verification_code(text), "004242")
+
+
+class SubmitEmailRetryTests(unittest.TestCase):
+    """A click swallowed by a hydrating form must not end the attempt."""
+
+    def make(self):
+        session = BrowserSession.__new__(BrowserSession)
+        session.devtools = mock.Mock()
+        session.devtools.evaluate = mock.Mock()
+        return session
+
+    def test_the_click_is_repeated_until_the_mail_step_shows(self):
+        session = self.make()
+        calls = {"n": 0}
+
+        def evaluate(script):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "filled"           # the email field is there
+            if calls["n"] == 2:
+                return "clicked"          # first click: swallowed by the page
+            return "yes"                  # afterwards the code field exists
+
+        session.devtools.evaluate = mock.Mock(side_effect=evaluate)
+        with mock.patch("browserlogin.time.sleep", lambda _s: None), mock.patch(
+            "browserlogin.EMAIL_SUBMIT_WAIT", 5.0
+        ):
+            outcome = session._submit_email("a@example.com")
+        self.assertEqual(outcome, "submitted")
+        self.assertGreaterEqual(session.devtools.evaluate.call_count, 2)
+
+    def test_an_absent_field_is_still_reported_as_absent(self):
+        session = self.make()
+        session.devtools.evaluate = mock.Mock(return_value="absent")
+        with mock.patch("browserlogin.time.sleep", lambda _s: None), mock.patch(
+            "browserlogin.EMAIL_SUBMIT_WAIT", 0.0
+        ):
+            self.assertEqual(session._submit_email("a@example.com"), "absent")
