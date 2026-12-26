@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -29,6 +30,44 @@ USER = {"role": "user", "content": "lookup order 42"}
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_large_system_and_developer_content_stays_in_a_private_cli_file(self):
+        from runtime import Slot
+
+        instructions = "private marker\r\n" + "文" * 32_000
+        expected = instructions + "\n\nKeep this suffix"
+        chat = {
+            "messages": [
+                {"role": "system", "content": instructions},
+                {
+                    "role": "developer",
+                    "content": [{"type": "text", "text": "Keep this suffix"}],
+                },
+                USER,
+            ],
+        }
+        response = {"instructions": expected, "input": USER["content"]}
+        req = MessagesRequest(Adapter(CHAT, chat).body)
+        self.assertEqual(req.system, expected)
+        self.assertEqual(req.prompt, USER["content"])
+        self.assertEqual(
+            req.profile, MessagesRequest(Adapter(RESPONSES, response).body).profile
+        )
+        slot = Slot("test")
+        self.addCleanup(slot.close)
+        with (
+            patch("runtime.shutil.which", return_value="/fixture/claude"),
+            patch("runtime.Terminal", side_effect=InterruptedError) as launch,
+            self.assertRaises(InterruptedError),
+        ):
+            slot.launch(req, "http://127.0.0.1:1", 5)
+        cmd, _, env = launch.call_args.args
+        path = Path(cmd[cmd.index("--system-prompt-file") + 1])
+        self.assertEqual(path.read_bytes(), expected.encode())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("private marker", " ".join([*cmd, *env.values()]))
+        slot.close()
+        self.assertFalse(path.exists())
+
     def test_effort_matches_messages_without_changing_prompt_tools_or_model(self):
         chat = {
             "messages": [{"role": "developer", "content": "Order helper"}, USER],

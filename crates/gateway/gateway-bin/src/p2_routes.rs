@@ -65,7 +65,7 @@ pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 pub(crate) use images::handle_image_model_bridge;
 pub use images::{handle_images, prepare_image_acquire};
 
-pub(crate) use models_catalog::image_models_response;
+pub(crate) use models_catalog::{claude_policy_models, image_models_response};
 use models_catalog::resolve_pool_for_models_or_usage;
 pub use models_catalog::{ModelsEndpointRoute, handle_models_route, parse_models_route};
 #[cfg(test)]

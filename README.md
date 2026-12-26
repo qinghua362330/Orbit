@@ -15,7 +15,7 @@ Orbit 是 [vm2api](https://github.com/dofastted/vm2api) 的非商用 Fork。它�
 1. 在 **集群 → 接入 VPS** 登记 Linux 主机，核对 SSH 主机指纹。只想试用时，直接用网关本机 Docker 即可。
 2. 在 **虚拟机 → 创建槽位 → Claude Code** 选择目标节点和运行环境。选 KVM 时可以指定内存、vCPU 和磁盘大小。
 3. 第一次建议选 **离线演示**，用模拟回复验证终端、流式传输、工具回填和用量记录。选择 **原生 Claude Code** 时，打开槽位详情的 **Claude Code 授权**，也可以在槽内终端使用官方客户端登录。
-4. 在 **虚拟机 → Anthropic** 找到槽位。点 **详情** 打开终端，切换到 **接口** 复制地址和 Key，或在 **用量** 查看消耗、缓存读写和历史会话。槽就绪仅说明运行环境可用，模型访问权限以实际调用为准。
+4. 在 **虚拟机 → Anthropic** 找到槽位。点 **详情** 打开终端，切换到 **接口** 选模型、复制地址和 Key，或在 **用量** 查看消耗、缓存读写和历史会话。槽就绪仅说明运行环境可用，模型访问权限以实际调用为准。
 
 原生槽沿用原版的简明巡检、详细运维、方格树和行尾 **⋯** 菜单。点 **⋯ → 重新授权** 进入槽内授权，点 **⋯ → 查看统计** 可单独查看用量。旧内核专属操作会标明不可用。原生槽的订阅额度由槽内客户端显示，面板不会把网关统计当作剩余额度。
 
@@ -82,8 +82,13 @@ def call(path, body=None):
 status = call("/v1/runtime")
 print(status["state"], status["platform"], status["cli"])
 if status["state"] == "ready":
+    models = [row["id"] for row in call("/v1/models")["data"]]
+    print("当前 Key 的模型", models)
+    if not models:
+        raise SystemExit("请检查槽的授权和 Key 的模型范围")
+    model = next((m for m in models if m.startswith("claude-sonnet-")), models[0])
     reply = call("/v1/messages", {
-        "model": "sonnet",
+        "model": model,
         "max_tokens": 128,
         "messages": [{"role": "user", "content": "用一句话介绍你自己。"}],
     })
@@ -96,7 +101,9 @@ if status["state"] == "ready":
 | OpenAI Chat Completions | `POST /v1/chat/completions` | 服务地址加 `/v1` |
 | OpenAI Responses | `POST /v1/responses` | 服务地址加 `/v1` |
 
-支持范围还包括模型列表、图片与 PDF 输入、部分工具与结构化输出。文件服务、批处理、部分高级参数和云端计费语义有差异。计数端点使用本地估算。具体字段、限制和用量口径见 [接口能力对照](接口能力对照.md)。
+原生槽在 Claude Code 预热时读取完整模型 ID。模型列表按当前槽和这把 Key 的范围筛选，保留旧客户端使用的 `sonnet`、`opus`、`haiku` 调用方式。选新模型时请新开对话，续聊沿用原来的模型名。
+
+支持图片与 PDF 输入、部分工具与结构化输出。文件服务、批处理、部分高级参数和云端计费语义有差异。计数端点使用本地估算。具体字段、限制和用量口径见 [接口能力对照](接口能力对照.md)。
 
 ## 部署和维护
 

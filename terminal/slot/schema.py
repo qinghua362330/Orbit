@@ -13,6 +13,9 @@ MODEL_PATTERN = re.compile(
 )
 DEEPSEEK_MODEL = "deepseek-flash"
 INFERENCE_PATHS = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
+# The CLI reads a private file, so argv limits do not apply. Bound the
+# complete prompt separately from attachments and the overall HTTP body.
+MAX_SYSTEM_BYTES = 4 * 1024 * 1024
 
 
 def text(blocks):
@@ -158,6 +161,23 @@ def session_profile(model, system="", tools=None, effort=None):
     return digest([model, system, tools or {}, effort])
 
 
+def _system_prompt(parts):
+    # Check the aggregate (including separators) before joining. A large
+    # string containing a single non-BMP character can otherwise expand 4x.
+    remaining = MAX_SYSTEM_BYTES
+    error = f"Combined system prompt exceeds {MAX_SYSTEM_BYTES} UTF-8 bytes"
+    for part in parts:
+        check("\x00" not in part, "System prompt must not contain NUL (U+0000)")
+        check(len(part) <= remaining, error)
+        try:
+            remaining -= len(part.encode())
+        except UnicodeEncodeError:
+            raise ValueError("System prompt must be valid UTF-8") from None
+        check(remaining >= 0, error)
+        remaining -= 2  # Next part, if present, is preceded by two newlines.
+    return "\n\n".join(parts)
+
+
 def profile_prompt(system, original):
     # Older official clients include a changing transport annotation as the
     # first standalone system block on every HTTP turn. It is not an instruction.
@@ -212,11 +232,8 @@ class Request:
         )
         self.stream = b.get("stream", False)
         check(isinstance(self.stream, bool), "stream must be boolean")
-        self.system = text(b.get("system", ""))
-        check(
-            "\x00" not in self.system and len(self.system.encode()) < 64000,
-            "Invalid or oversized system prompt",
-        )
+        system = text(b.get("system", ""))
+        system_parts = [system] if system else []
         # The official client can attach a scoped system block after its first
         # user message. On later turns the same block becomes a plain string.
         # A CLI worker can have one stable system prompt. Preserve that text
@@ -227,7 +244,6 @@ class Request:
                 isinstance(b.get("messages"), list) and b["messages"],
                 "Expected nonempty messages",
             )
-            system_parts = [self.system] if self.system else []
             for m in b["messages"]:
                 if (
                     isinstance(m, dict)
@@ -251,11 +267,7 @@ class Request:
                         system_parts.append(extra)
                 else:
                     messages.append(normalize(m))
-            self.system = "\n\n".join(system_parts)
-            check(
-                "\x00" not in self.system and len(self.system.encode()) < 64000,
-                "Invalid or oversized system prompt",
-            )
+        self.system = _system_prompt(system_parts)
         configure(self, b, fmt, deepseek, declared_tools)
         stable_prompt = profile_prompt(self.system, b.get("system"))
         self.profile = session_profile(

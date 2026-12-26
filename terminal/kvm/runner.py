@@ -23,6 +23,7 @@ VMM = 32272
 DISK = Path("/vm/orbit")
 RUN = Path("/run/orbit")
 SEED = Path("/opt/orbit")
+APP = SEED / "app.ext4"
 SOCKET = RUN / "api.sock"
 MODES = ("native", "demo", "deepseek")
 SSH = "/usr/bin/ssh"
@@ -241,12 +242,19 @@ def qemu_args(settings, mode, kvm_fd, system):
         "-uuid", settings.uuid,
         "-kernel", str(system / "kernel"),
         "-initrd", str(system / "initrd"),
-        "-append", "root=/dev/vda rw rootfstype=ext4 console=ttyS0,115200n8 net.ifnames=0 quiet panic=5",
+        "-append", (
+            "root=/dev/vda rw rootfstype=ext4 console=ttyS0,115200n8 net.ifnames=0 quiet panic=5 "
+            "systemd.mount-extra=/dev/vdb:/opt/orbit:ext4:ro,nosuid,nodev"
+        ),
         "-drive", f"file={system}/disk.qcow2,format=qcow2,if=none,id=disk,discard=unmap",
         "-device", f"virtio-blk-pci,drive=disk,serial={settings.serial}",
         "-device", "virtio-rng-pci",
         "-netdev", network,
         "-device", f"virtio-net-pci,netdev=net,mac={settings.mac},romfile=",
+        # Preserve the existing device order, including vda and the NIC.
+        # QEMU opens this image read-only even if guest root remounts it.
+        "-drive", f"file={APP},format=raw,if=none,id=app,readonly=on",
+        "-device", "virtio-blk-pci,drive=app",
         "-fw_cfg", f"name=opt/orbit/client,file={RUN}/client.pub",
         "-serial", f"file:{RUN}/console",
         "-qmp", f"unix:{RUN}/qmp.sock,server=on,wait=off",
@@ -475,6 +483,15 @@ def boot(settings, mode, fd):
             {name for _, name in socket.if_nameindex()} == {"lo"},
             "Use --network none for demo",
         )
+    # Never allow a writable volume or a symlink to supply executable code.
+    app = APP.lstat()
+    require(
+        stat.S_ISREG(app.st_mode)
+        and app.st_uid == 0
+        and stat.S_IMODE(app.st_mode) == 0o444
+        and app.st_size == 16 * 1024 * 1024,
+        "Invalid runner application disk",
+    )
     system = prepare(settings, mode)
     run_quiet(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "orbit", "-f", RUN / "client"])
     with (RUN / "qemu.log").open("wb") as log:

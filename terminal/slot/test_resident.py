@@ -15,9 +15,79 @@ from unittest.mock import patch
 import attach
 import mock_model
 from gateway import STANDBY_TARGET, start_gateway
-from schema import Request, digest
+from runtime import cli_models
+from schema import MAX_SYSTEM_BYTES, Request, digest
 
 KEY = "slot-" + secrets.token_urlsafe(32)
+
+
+class SystemPromptTests(unittest.TestCase):
+    def test_combined_utf8_budget_includes_inline_separator(self):
+        base = "🌍" * (MAX_SYSTEM_BYTES // 4 - 1)
+        marker = {"role": "system", "content": "ok", "output_config": {}}
+        body = {
+            "model": "sonnet",
+            "system": base,
+            "messages": [{"role": "user", "content": "hi"}, marker],
+        }
+        full = Request(body)
+        self.assertEqual(full.system, base + "\n\nok")
+        prepared = Request({"model": "sonnet", "system": full.system}, prepare=True)
+        self.assertEqual(full.profile, prepared.profile)
+        marker["content"] = "好"
+        with self.assertRaisesRegex(ValueError, f"{MAX_SYSTEM_BYTES} UTF-8 bytes"):
+            Request(body)
+        with self.assertRaisesRegex(ValueError, f"{MAX_SYSTEM_BYTES} UTF-8 bytes"):
+            Request({"model": "sonnet", "system": full.system + "!"}, prepare=True)
+
+    def test_invalid_prompt_errors_distinguish_nul_and_malformed_unicode(self):
+        for value, reason in (("hidden\x00", "NUL"), ("hidden\ud800", "valid UTF-8")):
+            with self.assertRaisesRegex(ValueError, reason) as blocked:
+                Request({"model": "opus", "system": value}, prepare=True)
+            self.assertNotIn("hidden", str(blocked.exception))
+
+
+class CatalogTests(unittest.TestCase):
+    def test_init_fields_are_private_and_duplicates_and_modifiers_are_collapsed(self):
+        entries = [
+            {"value": "default", "resolvedModel": "claude-opus-5-6[1m]"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6", "description": KEY},
+            {"value": "claude-sonnet-4-5-20250929"},
+            {"value": "opus", "resolvedModel": "claude-sonnet-4-6"},
+            {"value": "sonnet[1M]", "resolvedModel": "claude-sonnet-5-6[1M]"},
+            {"value": "claude-haiku-5-5", "resolvedModel": "haiku"},
+            {"resolvedModel": "claude-opus-5-6 --tools Bash"},
+            {"resolvedModel": "claude-user@example.com"},
+            {"resolvedModel": ["claude-sonnet-5-6"]},
+            None,
+        ]
+        self.assertEqual(
+            cli_models({"models": entries, "account": {"email": KEY}}),
+            (
+                ("claude-opus-5-6", "Opus 5.6", "opus"),
+                ("claude-sonnet-4-5-20250929", "Sonnet 4.5", None),
+                ("claude-sonnet-4-6", "Sonnet 4.6", None),
+                ("claude-sonnet-5-6", "Sonnet 5.6", "sonnet"),
+                ("claude-haiku-5-5", "Haiku 5.5", None),
+            ),
+        )
+        for payload in (None, {}, {"models": {}}, {"models": ["sonnet"]}):
+            self.assertEqual(cli_models(payload), ())
+
+    def test_catalog_fits_even_the_smaller_linux_worker_health_check(self):
+        g = start_gateway([KEY], port=0)
+        self.addCleanup(g.server_close)
+        self.addCleanup(g.shutdown)
+        rows = [
+            {"value": "claude-abcdefghijklmnopqrstuvwx-55-55-%08d" % i}
+            for i in range(128)
+        ]
+        g.discovered_models = cli_models({"models": rows})
+        self.assertEqual(len(g.discovered_models), 24)
+        self.assertLess(len(json.dumps(g.catalog()).encode()), 8192)
+        g.login.on_confirmed()
+        self.assertEqual(g.discovered_models, ())
+        self.assertEqual([r["id"] for r in g.catalog()["data"]], list(g.models))
 
 
 class Managed(unittest.TestCase):
@@ -79,6 +149,34 @@ class Managed(unittest.TestCase):
             else:
                 result = json.load(response)["content"][0]["text"]
             return sid, receipt, result
+
+    def test_catalog_is_from_the_warm_cli_not_a_model_request(self):
+        # Exercise the native catalog with the actual CLI pointed at loopback.
+        # No credentials, capabilities or descriptions from initialize escape.
+        self.g.mode = "live"
+        self.g.enable_resident(self.owner)
+        with closing(HTTPConnection("127.0.0.1", self.g.server_port, timeout=10)) as c:
+            for _ in range(2):
+                c.request("GET", "/v1/models", headers={"X-Api-Key": KEY})
+                with c.getresponse() as r:
+                    self.assertEqual(r.status, 200)
+                    payload = json.load(r)
+                catalog = {m["id"]: m for m in payload["data"]}
+                self.assertEqual(payload["first_id"], payload["data"][0]["id"])
+                self.assertEqual(len(catalog), len(payload["data"]))
+                for alias in ("sonnet", "opus"):
+                    full = catalog[alias]["resolved_model"]
+                    self.assertTrue(full.startswith(f"claude-{alias}-"))
+                    self.assertEqual(catalog[full]["owned_by"], "anthropic")
+                    self.assertNotIn("description", catalog[full])
+                    Request({"model": full}, prepare=True)
+        self.calls.assert_not_called()
+        self.wait_for_pool()
+        with self.g.lock:
+            self.assertEqual(
+                {s.model for s in self.g.saved.values() if s.standby},
+                {"sonnet", catalog["sonnet"]["resolved_model"]},
+            )
 
     def test_back_to_back_chats_use_separate_prestarted_cli_and_refill(self):
         self.g.enable_resident(self.owner)
@@ -237,7 +335,7 @@ class Managed(unittest.TestCase):
         self.assertEqual(len(first.messages), 1)
         self.assertEqual(len(followup.messages), 3)
         for bad in (
-            {"content": "x" * 64000},
+            {"content": "x" * MAX_SYSTEM_BYTES},
             {"content": "x\0"},
             {"output_config": {"effort": "max"}},
             {"content": [{"type": "image"}]},

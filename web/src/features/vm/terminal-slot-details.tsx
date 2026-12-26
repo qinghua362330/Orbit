@@ -1,4 +1,5 @@
 import { lazy, Suspense, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Copy } from 'lucide-react'
 import { toast } from 'sonner'
@@ -6,6 +7,14 @@ import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { linuxTerminals, publicApiBase } from '@/lib/deployment'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Sheet,
   SheetContent,
@@ -24,6 +33,7 @@ import {
 } from './terminal-history'
 import { TerminalIntegrity } from './terminal-integrity'
 import { TerminalLoginField } from './terminal-login-field'
+import { terminalCliModel, terminalModelOptions } from './terminal-models'
 import {
   isProbeProtocol,
   probeBody,
@@ -82,6 +92,13 @@ export function TerminalSlotDetails({
   const pendingLabel = protocolByPath(pending?.path)?.[1]
   const [selections, setSelections] = useState<ProbeSelections>({})
   const root = terminalPath(vm.id)
+  const catalog = useQuery(terminalModelOptions(vm, tab === 'api'))
+  const [choice, setChoice] = useState('')
+  const reading =
+    vm.mode === 'native' && vm.state === 'ready' && catalog.isPending
+  const { choices = [], preferred = reading ? '' : vm.model } =
+    catalog.data ?? {}
+  const model = choices.includes(choice) ? choice : preferred
   function resume(target: ProbeTarget, discard = false) {
     const protocol = protocolByPath(target.path)?.[0]
     if (!protocol || sending || vm.state !== 'ready') return
@@ -115,7 +132,9 @@ export function TerminalSlotDetails({
                 ? linuxTerminals
                   ? '首次使用请展开「Claude Code 授权」，也可以直接在终端登录。'
                   : '工具权限由官方客户端管理'
-                : vm.model}
+                : tab === 'api'
+                  ? model || '接口'
+                  : vm.model}
           </SheetDescription>
         </header>
         <TerminalProxyBinding vm={vm} />
@@ -178,7 +197,12 @@ export function TerminalSlotDetails({
             className='min-h-0 overflow-y-auto data-[state=inactive]:hidden'
           >
             <TerminalApi
-              vm={vm}
+              vm={{ ...vm, model }}
+              models={catalog.data?.choices}
+              modelError={catalog.isError}
+              onModel={setChoice}
+              refreshing={catalog.isFetching}
+              onRefresh={() => void catalog.refetch()}
               route={route}
               onRoute={setRoute}
               sending={sending}
@@ -213,6 +237,11 @@ export function TerminalSlotDetails({
 
 export function TerminalApi({
   vm,
+  models,
+  modelError,
+  onModel,
+  refreshing,
+  onRefresh,
   route,
   onRoute,
   sending,
@@ -222,6 +251,11 @@ export function TerminalApi({
   onReset,
 }: {
   vm: TerminalSlot
+  models?: string[]
+  modelError?: boolean
+  onModel?: (model: string) => void
+  refreshing?: boolean
+  onRefresh?: () => void
   route: ProbeProtocol
   onRoute: (route: ProbeProtocol) => void
   sending: boolean
@@ -235,28 +269,37 @@ export function TerminalApi({
   const endpoint = base + '/v1/' + route
   const anthropic = route === 'messages'
   const port = location.port || (location.protocol === 'https:' ? '443' : '80')
-  const localClient = linuxTerminals
-    ? [
-        'env -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN',
-        '  -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY',
-        '  ANTHROPIC_BASE_URL="' + base + '"',
-        '  ANTHROPIC_AUTH_TOKEN="${SLOT_API_KEY:?请先设置 SLOT_API_KEY}"',
-        '  CLAUDE_CODE_MAX_RETRIES=0 ENABLE_TOOL_SEARCH=false claude --model sonnet',
-      ].join(' ' + String.fromCharCode(92) + '\n')
+  const localClient = !vm.model
+    ? ''
+    : linuxTerminals
+      ? [
+          'env -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN',
+          '  -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY',
+          '  ANTHROPIC_BASE_URL="' + base + '"',
+          '  ANTHROPIC_AUTH_TOKEN="${SLOT_API_KEY:?请先设置 SLOT_API_KEY}"',
+          '  CLAUDE_CODE_MAX_RETRIES=0 ENABLE_TOOL_SEARCH=false claude --model ' +
+            terminalCliModel(vm.model),
+        ].join(' ' + String.fromCharCode(92) + '\n')
+      : [
+          'python3 -B terminal/local_client.py --port ' + port,
+          vm.mode === 'demo' ? '--check' : '--project .',
+        ].join(' ')
+  const curl = !vm.model
+    ? ''
     : [
-        'python3 -B terminal/local_client.py --port ' + port,
-        vm.mode === 'demo' ? '--check' : '--project .',
-      ].join(' ')
-  const body = probeBody(route, vm.model, '你好')
-  const curl = [
-    'curl -N ' + endpoint,
-    '  -H "' +
-      (anthropic ? 'x-api-key: ' : 'Authorization: Bearer ') +
-      '$SLOT_API_KEY"',
-    ...(anthropic ? ["  -H 'anthropic-version: 2023-06-01'"] : []),
-    "  -H 'Content-Type: application/json'",
-    "  -d '" + JSON.stringify(body).replace(/'/g, "'\\''") + "'",
-  ].join(' ' + String.fromCharCode(92) + '\n')
+        'curl -N ' + endpoint,
+        '  -H "' +
+          (anthropic ? 'x-api-key: ' : 'Authorization: Bearer ') +
+          '$SLOT_API_KEY"',
+        ...(anthropic ? ["  -H 'anthropic-version: 2023-06-01'"] : []),
+        "  -H 'Content-Type: application/json'",
+        "  -d '" +
+          JSON.stringify(probeBody(route, vm.model, '你好')).replace(
+            /'/g,
+            "'\\''"
+          ) +
+          "'",
+      ].join(' ' + String.fromCharCode(92) + '\n')
 
   async function copyKey() {
     setCopying(true)
@@ -328,39 +371,94 @@ export function TerminalApi({
           ))}
         </TabsList>
       </Tabs>
+      {vm.mode === 'native' && vm.state === 'ready' && onModel && (
+        <div className='flex min-w-0 flex-wrap items-center gap-2'>
+          {vm.model ? (
+            <>
+              <Label htmlFor='terminal-api-model'>新对话模型</Label>
+              <Select
+                value={vm.model}
+                disabled={sending || refreshing || !models || models.length < 2}
+                onValueChange={onModel}
+              >
+                <SelectTrigger
+                  id='terminal-api-model'
+                  className='max-w-full min-w-0'
+                  size='sm'
+                >
+                  <SelectValue>{vm.model}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {models?.map((id) => (
+                    <SelectItem key={id} value={id}>
+                      {id}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </>
+          ) : (
+            <span role='status' className='text-sm text-muted-foreground'>
+              {models
+                ? '此 Key 暂无可用模型，请检查密钥的模型权限。'
+                : '正在读取模型列表…'}
+            </span>
+          )}
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            aria-label='刷新模型列表'
+            loading={refreshing}
+            disabled={sending}
+            onClick={onRefresh}
+          >
+            刷新列表
+          </Button>
+          {modelError && (
+            <p role='status' className='text-xs text-muted-foreground'>
+              {models
+                ? '刷新失败，已保留上次结果。'
+                : '暂时无法读取模型列表，先使用槽位默认模型。'}
+            </p>
+          )}
+        </div>
+      )}
       {probe}
       <TerminalIntegrity vm={vm} />
-      {vm.mode !== 'deepseek' && (!linuxTerminals || vm.mode === 'native') && (
-        <details className='rounded-lg border px-3 py-2 text-xs'>
-          <summary className='cursor-pointer leading-6 font-medium'>
-            {linuxTerminals
-              ? '接入本地项目的 MCP 和 Skill'
-              : vm.mode === 'demo'
-                ? '在 Mac 上自测 MCP 和 Skill'
-                : '接入 Mac 上的 MCP 和 Skill'}
-          </summary>
-          <div className='mt-2 space-y-2 leading-5 text-muted-foreground'>
-            <p>
+      {localClient &&
+        vm.mode !== 'deepseek' &&
+        (!linuxTerminals || vm.mode === 'native') && (
+          <details className='rounded-lg border px-3 py-2 text-xs'>
+            <summary className='cursor-pointer leading-6 font-medium'>
               {linuxTerminals
-                ? '在本地安装 Claude Code，把本槽 Key 设为 SLOT_API_KEY，再到受信任的项目目录运行下方命令。'
-                : '在 Mac 的 Orbit 项目目录运行下面的命令，按提示粘贴本槽 Key。需要已安装本机 Claude Code。'}
-            </p>
-            <div className='flex items-center gap-2 rounded-md bg-muted px-3 py-2'>
-              <code className='min-w-0 flex-1 break-all text-foreground'>
-                {localClient}
-              </code>
-              <CopyButton text={localClient} label='复制本机接入命令' />
-            </div>
-            <p>
-              {linuxTerminals
-                ? '工具和权限确认在本地执行。对话及工具结果会发送到此槽和上游模型。'
+                ? '接入本地项目的 MCP 和 Skill'
                 : vm.mode === 'demo'
-                  ? '用临时 Skill 调用一次只读测试工具，核对随机值。不会加载你的个人 MCP 配置。'
-                  : '把最后的点换成你信任的项目路径。工具由本机客户端按权限执行，相关指令和工具结果会发到槽内并可能发送给模型服务。'}
-            </p>
-          </div>
-        </details>
-      )}
+                  ? '在 Mac 上自测 MCP 和 Skill'
+                  : '接入 Mac 上的 MCP 和 Skill'}
+            </summary>
+            <div className='mt-2 space-y-2 leading-5 text-muted-foreground'>
+              <p>
+                {linuxTerminals
+                  ? '在本地安装 Claude Code，把本槽 Key 设为 SLOT_API_KEY，再到受信任的项目目录运行下方命令。'
+                  : '在 Mac 的 Orbit 项目目录运行下面的命令，按提示粘贴本槽 Key。需要已安装本机 Claude Code。'}
+              </p>
+              <div className='flex items-center gap-2 rounded-md bg-muted px-3 py-2'>
+                <code className='min-w-0 flex-1 break-all text-foreground'>
+                  {localClient}
+                </code>
+                <CopyButton text={localClient} label='复制本机接入命令' />
+              </div>
+              <p>
+                {linuxTerminals
+                  ? '工具和权限确认在本地执行。对话及工具结果会发送到此槽和上游模型。'
+                  : vm.mode === 'demo'
+                    ? '用临时 Skill 调用一次只读测试工具，核对随机值。不会加载你的个人 MCP 配置。'
+                    : '把最后的点换成你信任的项目路径。工具由本机客户端按权限执行，相关指令和工具结果会发到槽内并可能发送给模型服务。'}
+              </p>
+            </div>
+          </details>
+        )}
       <div>
         <Field label='Base URL'>
           <CopyChip text={base + (anthropic ? '' : '/v1')} />
@@ -368,9 +466,11 @@ export function TerminalApi({
         <Field label='完整接口'>
           <CopyChip text={endpoint} />
         </Field>
-        <Field label='模型'>
-          <CopyChip text={vm.model} />
-        </Field>
+        {vm.model && (
+          <Field label='模型'>
+            <CopyChip text={vm.model} />
+          </Field>
+        )}
         <Field label='API Key'>
           <Button
             size='sm'
@@ -390,19 +490,23 @@ export function TerminalApi({
           </p>
         </Field>
       </div>
-      <div className='flex items-center justify-between pointer-coarse:pe-1.5'>
-        <h3 className='text-sm font-semibold'>请求示例 · 新对话</h3>
-        <CopyButton text={curl} label='复制请求示例' />
-      </div>
-      <pre className='overflow-x-auto rounded-lg bg-muted p-4 text-xs leading-6'>
-        {curl}
-      </pre>
-      <p className='text-xs text-muted-foreground'>
-        运行前，将复制的 Key 放入 SLOT_API_KEY 环境变量。
-        {vm.mode === 'demo'
-          ? '当前连接本地模拟模型。'
-          : '发送请求可能产生模型费用。'}
-      </p>
+      {curl && (
+        <>
+          <div className='flex items-center justify-between pointer-coarse:pe-1.5'>
+            <h3 className='text-sm font-semibold'>请求示例 · 新对话</h3>
+            <CopyButton text={curl} label='复制请求示例' />
+          </div>
+          <pre className='overflow-x-auto rounded-lg bg-muted p-4 text-xs leading-6'>
+            {curl}
+          </pre>
+          <p className='text-xs text-muted-foreground'>
+            运行前，将复制的 Key 放入 SLOT_API_KEY 环境变量。
+            {vm.mode === 'demo'
+              ? '当前连接本地模拟模型。'
+              : '发送请求可能产生模型费用。'}
+          </p>
+        </>
+      )}
     </div>
   )
 }

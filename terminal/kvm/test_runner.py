@@ -12,6 +12,7 @@ import os
 import queue
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,47 @@ class ConfigTests(unittest.TestCase):
             vm.boot(SETTINGS, "demo", -1)
         create.assert_not_called()
 
+    def test_runner_supplies_one_read_only_application_disk_after_root_and_nic(self):
+        for mode in vm.MODES:
+            with self.subTest(mode=mode):
+                args = vm.qemu_args(SETTINGS, mode, 33, Path("/vm/orbit/system"))
+                drives = [args[i + 1] for i, arg in enumerate(args) if arg == "-drive"]
+                self.assertEqual(drives, [
+                    "file=/vm/orbit/system/disk.qcow2,format=qcow2,if=none,id=disk,discard=unmap",
+                    "file=/opt/orbit/app.ext4,format=raw,if=none,id=app,readonly=on",
+                ])
+                devices = [args[i + 1] for i, arg in enumerate(args) if arg == "-device"]
+                self.assertEqual(devices[0], "virtio-blk-pci,drive=disk,serial=" + SETTINGS.serial)
+                self.assertTrue(devices[-2].startswith("virtio-net-pci,"))
+                self.assertEqual(devices[-1], "virtio-blk-pci,drive=app")
+                cmdline = args[args.index("-append") + 1].split()
+                self.assertIn("root=/dev/vda", cmdline)
+                self.assertEqual(
+                    [arg for arg in cmdline if arg.startswith("systemd.mount-extra=")],
+                    ["systemd.mount-extra=/dev/vdb:/opt/orbit:ext4:ro,nosuid,nodev"],
+                )
+                self.assertEqual(command.API, "/opt/orbit")
+                self.assertIn("After=local-fs.target", (HERE / "orbit-sshd.service").read_text())
+
+    def test_invalid_application_image_rejected_before_touching_slot(self):
+        good = dict(st_mode=stat.S_IFREG | 0o444, st_uid=0, st_size=16 * 1024 * 1024)
+        with patch.object(vm, "APP") as image, patch.object(vm, "prepare") as prepare:
+            for changes in (
+                dict(st_mode=stat.S_IFLNK | 0o444),
+                dict(st_mode=stat.S_IFREG | 0o644),
+                dict(st_uid=vm.VMM),
+                dict(st_size=4096),
+            ):
+                image.lstat.return_value = Mock(**(good | changes))
+                with self.subTest(changes=changes), self.assertRaises(vm.Refused):
+                    vm.boot(SETTINGS, "native", -1)
+            prepare.assert_not_called()
+            image.lstat.return_value = Mock(**good)
+            prepare.side_effect = vm.Refused("stop before real disk access")
+            with self.assertRaisesRegex(vm.Refused, "stop before real disk access"):
+                vm.boot(SETTINGS, "native", -1)
+            prepare.assert_called_once_with(SETTINGS, "native")
+
     def test_guest_ssh_only_and_pinned(self):
         for action in (*vm.MODES, "attach", "verify"):
             cmd = vm.ssh(action)
@@ -136,6 +178,10 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("chmod 0444 /opt/orbit/*", docker)
         self.assertIn("setpriv --reuid=32272 --regid=32272", docker)
         self.assertIn("import slot.proxy_bridge", docker)
+        self.assertIn("truncate -s 16M /app.ext4", docker)
+        self.assertIn("-O ^has_journal -L orbit-app -d /guest/opt/orbit /app.ext4", docker)
+        self.assertIn("e2fsck -fn /app.ext4", docker)
+        self.assertIn("COPY --from=disk --chmod=0444 /app.ext4 /opt/orbit/app.ext4", docker)
         self.assertNotIn("EXPOSE ", docker)
         self.assertNotIn("VOLUME ", docker)
         for source in ("guest-init", "guest-command.py", "runner.py"):
@@ -177,11 +223,14 @@ class DiskTests(unittest.TestCase):
             raise AssertionError("unexpected command")
 
     def test_durable_reuse_and_binding(self):
+        (self.seed / "app.ext4").write_bytes(b"release-1")
         with patch.object(vm, "run_quiet", side_effect=self.copy):
             original = self.prepare()
+        self.assertFalse((original / "app.ext4").exists())
         disk = original / "disk.qcow2"
         self.assertEqual(disk.read_bytes(), b"base.qcow212G")
         disk.write_bytes(b"persistent-data")
+        (self.seed / "app.ext4").write_bytes(b"release-2")
         with patch.object(vm, "run_quiet") as run:
             self.assertEqual(self.prepare(dataclasses.replace(SETTINGS, cpus=4)), original)
             for name, change in (
@@ -196,6 +245,7 @@ class DiskTests(unittest.TestCase):
                 self.prepare(mode="demo")
             run.assert_not_called()
         self.assertEqual(disk.read_bytes(), b"persistent-data")
+        self.assertFalse((original / "app.ext4").exists())
         self.assertEqual((original / "kernel").read_bytes(), b"kernel")
 
     def test_failed_provision_is_not_published(self):
@@ -294,6 +344,10 @@ class QmpTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def setUp(self):
+        # Mirror the runner's isolated import path when discovery uses -I.
+        self.enterContext(patch.object(sys, "path", [str(HERE.parent), *sys.path]))
+
     def test_full_duplex_binary_relay_keeps_one_connection(self):
         with work(), socket.socket(socket.AF_UNIX) as listener:
             listener.bind("api.sock")

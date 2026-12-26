@@ -201,6 +201,94 @@ describe('三种终端协议的手动测试', () => {
     }
   )
 
+  it('空目录不给新会话提供示例，读取失败时保留默认模型与手动刷新', () => {
+    const fetch = mocks()
+    const render = (error: boolean) =>
+      renderToStaticMarkup(
+        <TerminalApi
+          vm={{ ...vm, mode: 'native', model: error ? 'sonnet' : '' }}
+          models={error ? undefined : []}
+          modelError={error}
+          onModel={vi.fn()}
+          onRefresh={vi.fn()}
+          route='messages'
+          onRoute={vi.fn()}
+          sending={false}
+          onDraft={vi.fn()}
+          selections={{}}
+          onSending={vi.fn()}
+          onReset={vi.fn()}
+        />
+      )
+    const empty = render(false)
+    expect(empty).toContain('此 Key 暂无可用模型')
+    expect(empty).toContain('刷新模型列表')
+    expect(empty).not.toContain('复制请求示例')
+    expect(empty).not.toContain('复制本机接入命令')
+    expect(empty).not.toContain('sonnet')
+    const failed = render(true)
+    expect(failed).toContain('暂时无法读取模型列表')
+    expect(failed).toContain('刷新模型列表')
+    expect(failed).toContain('复制请求示例')
+    expect(failed.replace(/&quot;/g, '"')).toContain(
+      JSON.stringify(probeBody('messages', 'sonnet', '你好'))
+    )
+    expect(fetch).not.toHaveBeenCalled()
+  })
+  it('刷新到空清单时保留原会话和模型，禁止开启新对话', () => {
+    const native = { ...vm, mode: 'native' as const, model: '' }
+    const target = {
+      id: session,
+      path: '/v1/messages',
+      name: '上次会话',
+      model: 'claude-opus-5-6',
+      max_tokens: 256,
+    }
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TerminalProbeCard
+          vm={native}
+          selections={{ messages: { target, version: 1 } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain(target.model)
+    expect(html).toContain(target.id)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*><span[^>]*>新对话/)
+    expect(renderToStaticMarkup(<TerminalProbeCard vm={native} />)).toBe('')
+  })
+
+  it.each(probeProtocols)(
+    '%s 在原生槽的接口页显示选中型号，并使用相同完整 ID 生成请求示例',
+    (route) => {
+      const fetch = mocks()
+      const model = 'claude-opus-5-6'
+      const html = renderToStaticMarkup(
+        <TerminalApi
+          vm={{ ...vm, mode: 'native', model }}
+          models={['claude-sonnet-5-6', model]}
+          onModel={vi.fn()}
+          onRefresh={vi.fn()}
+          route={route}
+          onRoute={vi.fn()}
+          sending
+          onDraft={vi.fn()}
+          selections={{}}
+          onSending={vi.fn()}
+          onReset={vi.fn()}
+        />
+      )
+      expect(html).toContain('新对话模型')
+      expect(html).toContain('刷新模型列表')
+      expect(html).toMatch(/<button[^>]*role="combobox"[^>]*disabled=""/)
+      expect(html.replace(/&quot;/g, '"')).toContain(
+        JSON.stringify(probeBody(route, model, '你好'))
+      )
+      expect(html).not.toContain('local-key-fixture')
+      expect(fetch).not.toHaveBeenCalled()
+    }
+  )
+
   it.each(probeProtocols)(
     '%s 的示例与发送协议一致，发送中锁定页签',
     (route) => {

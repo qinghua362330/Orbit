@@ -725,11 +725,16 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         && vm2_panel::handlers::keys::is_terminal_key_id(&api_key.id)
     {
         let deadline = bound.as_ref().map(|(_, deadline, _)| *deadline);
-        let (current, permit) =
-            crate::terminal_slots::queue::admit(api_key, parts, proto, deadline, || async {
-                verify(None).await.map(|(key, _, _)| key)
-            })
-            .await?;
+        let configured = crate::terminal_slots::queue::Settings::gateway(dp);
+        let (current, permit) = crate::terminal_slots::queue::admit(
+            api_key,
+            parts,
+            proto,
+            deadline,
+            configured,
+            || async { verify(None).await.map(|(key, _, _)| key) },
+        )
+        .await?;
         api_key = current;
         now_ms = current_time_ms();
         terminal = Some(permit);

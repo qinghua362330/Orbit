@@ -47,6 +47,38 @@ def _public_fields(obj, keys):
     return {k: obj[k] for k in keys if obj.get(k) is not None}
 
 
+def cli_models(response):
+    """Keep model IDs only. The initialize reply can also contain account data."""
+    entries = response.get("models") if isinstance(response, dict) else None
+    if not isinstance(entries, list):
+        return ()
+    result = {}
+    for entry in entries[:128]:
+        if not isinstance(entry, dict):
+            continue
+        # Context modifiers are CLI options, not distinct model detail URLs.
+        for raw in (entry.get("resolvedModel"), entry.get("value")):
+            if not isinstance(raw, str):
+                continue
+            model = re.sub(r"\[1[mM]\]$", "", raw)
+            match = re.fullmatch(
+                r"claude-([a-z]{2,24})-([0-9]{1,2}(?:[.-][0-9]{1,2})?)(?:-[0-9]{8})?",
+                model,
+            )
+            if match:
+                break
+        else:
+            continue
+        family, version = match.groups()
+        label = f"{family.title()} {version.replace('-', '.')}"
+        # "default" and the explicit family can share a resolved ID.
+        value = entry.get("value")
+        alias = family if value in (family, family + "[1m]", family + "[1M]") else None
+        if model in result or len(result) < 24:
+            result[model] = (label, alias or result.get(model, (None, None))[1])
+    return tuple((key, *info) for key, info in result.items())
+
+
 def _reject_constant(_):
     raise ValueError("Invalid JSON number")
 
@@ -84,6 +116,7 @@ class Slot:
         self.id = str(uuid.uuid4())
         self.terminal = None
         self.cli_idle = False
+        self.discovered_models = ()
         self.pending = {}
         self.deadline = 0
         self.lock = threading.Lock()
@@ -224,7 +257,11 @@ class Slot:
             cmd += ["--effort", req.effort]
         if req.system:
             system_file = self.folder / "system.txt"
-            system_file.write_text(req.system, encoding="utf8")
+            fd = os.open(
+                system_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "w", encoding="utf8", newline="") as stream:
+                stream.write(req.system)
             cmd += ["--system-prompt-file", str(system_file)]
         if req.tools:
             publish(
@@ -394,6 +431,9 @@ class Slot:
                         if response.get("request_id") == "slot-init":
                             if response.get("subtype") != "success":
                                 raise upstream("Claude Code initialization failed")
+                            self.discovered_models = cli_models(
+                                response.get("response")
+                            )
                             yield {"type": "ready"}
                         continue
                     if obj.get("type") == "result":

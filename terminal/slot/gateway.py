@@ -132,6 +132,7 @@ class Gateway(ThreadingHTTPServer):
         )
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
+        self.discovered_models = ()
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
         self.timeout_tools = tool_timeout
         self.lock = threading.Lock()
@@ -408,6 +409,8 @@ class Gateway(ThreadingHTTPServer):
                 self._retire(slot)
                 self._schedule_standby()
                 return
+            if slot.standby and self.mode == "live" and slot.discovered_models:
+                self.discovered_models = slot.discovered_models
             slot.warming = False
             slot.deadline = time.monotonic() + (
                 self.timeout_tools if slot.pending else 1800
@@ -474,11 +477,43 @@ class Gateway(ThreadingHTTPServer):
             if self.closing:
                 return
             self.login_epoch += 1
+            self.discovered_models = ()
             for slot in list(self.saved.values()):
                 if slot.standby and not slot.turns and not slot.pending:
                     self._retire(slot)
             self.refresh_after = 0
             self._schedule_standby()
+
+    def catalog(self):
+        # No upstream calls, user turns or per-request CLI launches. Keep the
+        # compact wire format within the workers' startup health-check budget.
+        with self.lock:
+            resolved = self.discovered_models
+        vendor = "deepseek" if self.deepseek_key else "anthropic"
+
+        def item(model, label):
+            return {
+                "id": model,
+                "object": "model",
+                "owned_by": vendor,
+                "type": "model",
+                "display_name": label,
+            }
+
+        rows = [item(model, label) for model, label, _ in resolved]
+        targets = {alias: model for model, _, alias in resolved if alias}
+        for alias in self.models:
+            row = item(alias, alias.title())
+            if alias in targets:
+                row["resolved_model"] = targets[alias]
+            rows.append(row)
+        return {
+            "object": "list",
+            "data": rows,
+            "has_more": False,
+            "first_id": rows[0]["id"],
+            "last_id": rows[-1]["id"],
+        }
 
     def enable_resident(self, owner):
         if self.users != {owner}:
@@ -489,7 +524,17 @@ class Gateway(ThreadingHTTPServer):
             self._schedule_standby()
 
     def _prepare_standby(self, owner):
-        self.prepare_session(owner, {"auto_claim": True}, standby=True)
+        # Keep a blank process for each way of selecting the default model.
+        # Existing transcripts and explicit reservations must keep their
+        # exact model/profile, even when the alias currently resolves to it.
+        model = self.models[0]
+        with self.lock:
+            if any(s.standby and s.model == model for s in self.saved.values()):
+                model = next(
+                    (m for m, _, alias in self.discovered_models if alias == model),
+                    model,
+                )
+        self.prepare_session(owner, {"auto_claim": True, "model": model}, standby=True)
 
     def _standby_needed(self):
         return (
@@ -967,26 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 )
             if path == "/v1/models":
-                return self.send_data(
-                    {
-                        "object": "list",
-                        "data": [
-                            {
-                                "id": m,
-                                "object": "model",
-                                "owned_by": "deepseek"
-                                if self.server.deepseek_key
-                                else "anthropic",
-                                "type": "model",
-                                "display_name": m.title(),
-                            }
-                            for m in self.server.models
-                        ],
-                        "has_more": False,
-                        "first_id": self.server.models[0],
-                        "last_id": self.server.models[-1],
-                    }
-                )
+                return self.send_data(self.server.catalog())
             self.error(404, "Unknown path")
         except Failure as e:
             self.error(e.code, str(e))

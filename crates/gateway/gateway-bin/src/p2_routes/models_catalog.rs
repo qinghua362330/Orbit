@@ -459,6 +459,22 @@ fn default_gemini_seed_models() -> Vec<Value> {
         .collect()
 }
 
+/// The regular and terminal paths share the policy, sort order and metadata.
+/// A terminal must additionally intersect these rows with its own CLI catalog.
+pub(crate) fn claude_policy_models(setting: Option<Value>) -> Vec<Value> {
+    setting
+        .filter(|v| {
+            v.get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+        .map(|mut v| {
+            vm2_catalog::claude::include_claude_56_models(&mut v);
+            models_from_policy_setting(&v, "anthropic", "claude", "model-policy")
+        })
+        .unwrap_or_else(default_claude_seed_models)
+}
+
 fn models_from_policy_setting(
     setting: &Value,
     default_owned_by: &str,
@@ -1196,19 +1212,7 @@ pub async fn handle_models_route(
         })
         .unwrap_or(false);
 
-    let claude_models = claude_setting
-        .ok()
-        .flatten()
-        .filter(|v| {
-            v.get("models")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty())
-        })
-        .map(|mut v| {
-            vm2_catalog::claude::include_claude_56_models(&mut v);
-            models_from_policy_setting(&v, "anthropic", "claude", "model-policy")
-        })
-        .unwrap_or_else(default_claude_seed_models);
+    let claude_models = claude_policy_models(claude_setting.ok().flatten());
     let gpt_doc = gpt_setting
         .ok()
         .flatten()

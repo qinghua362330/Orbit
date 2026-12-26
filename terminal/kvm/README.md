@@ -60,6 +60,12 @@ docker image inspect --format '{{.Id}}' orbit-terminal-kvm:local
 
 镜像标签为 `vm2api.terminal.kvm=1`。建议控制器使用完整镜像 ID。首次启动将压缩的 qcow2、内核和 initrd 一起复制到卷内，再扩大来宾文件系统。该副本独立于构建缓存和旧镜像。复制优先使用文件系统 reflink，文件系统不支持时会执行普通拷贝。宿主需预留与来宾写入量相符的物理空间。
 
+## 给已有 KVM 槽更新 Orbit
+
+原卷上的 `/dev/vda` 保存来宾系统、Claude Code、登录信息和会话。包装镜像额外提供一个 16 MiB 的只读应用盘 `/dev/vdb`，仅包含 Orbit 适配层和 Rust 终端程序。开机时 systemd 在启动私有 SSH 服务前将其挂载到 `/opt/orbit`。QEMU 和来宾均以只读方式使用应用盘。该挂载依赖 [systemd 254 起提供的 systemd.mount-extra](https://www.freedesktop.org/software/systemd/man/latest/systemd-fstab-generator.html)，仓库的 Debian trixie 来宾满足这一条件。
+
+升级时先等请求结束、关闭终端，再用新包装镜像和原卷重启。核对槽的设备信息和登录状态，并用该槽的 Key 查询 `/v1/models`。如需回退，正常关机后用先前的包装镜像挂回原卷。整个过程保留原卷里的应用文件、内核、原版 CLI 和数据。更新来宾操作系统或 CLI 需要另行安排。
+
 ## 控制器契约
 
 默认入口是 `/usr/local/bin/orbit-guest`，只允许下列动作。创建时附加一个独立参数 `native`、`demo` 或 `deepseek`，保持标准输入打开，禁止分配 TTY。

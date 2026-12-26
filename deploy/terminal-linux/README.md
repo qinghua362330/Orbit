@@ -193,6 +193,20 @@ RUST_LOG=warn
 
 ## 5. 启动与 HTTPS 入口
 
+### 初始化网关路由
+
+本机 Docker 和集群部署都要在启动网关前运行这一步。使用同一版本仓库里的 [初始化脚本](init_routing.py) 和 [公开路由模板](../../config/routing.json)。如果分开部署，需将这两个文件一并带到部署机，并将 `--template` 指向模板所在路径。
+
+```sh
+python3 -IB "$DEPLOY/init_routing.py" --root "$ROOT" --template config/routing.json
+```
+
+脚本仅在 `$ROOT/state/data/routing.json` 缺失时写入经 SHA-256 核对的模板，文件权限为 0600。它不会访问网络、修改已有配置或启动服务。旧版配置由网关启动时迁移至 `vendors`。如遇损坏、无法识别的配置、链接或不安全的权限，请先核查原文件，停止后续启动步骤。更新公开模板时，同步核对脚本中的摘要和部署测试。
+
+已有部署若出现「没有读到」，先确认 `KIN_ROUTING_FILE` 和数据卷映射与上文一致。如果确认缺少文件且无需从备份恢复自定义策略，可在维护窗口内只停 Orbit 网关，执行以上初始化命令，再启动该网关。已登录的管理员可通过 `GET /api/panel/routing` 核对 `routing_version` 大于 0、`applied` 为 `true`，以及 `vendors.anthropic.scheduler` 中的分配策略、最多换号和排队设置。模板中的账号池设置与终端槽实际队列分别核验，终端槽可用槽位 Key 查询 `GET /orbit/v1/runtime` 的 `queue`。
+
+### 启动服务
+
 如果调整了部署路径或本机镜像 ID，请在安装前修改私有副本。仅在新部署、目标单元尚不存在时执行。网关和控制器使用同一套源码版本。
 
 ```sh

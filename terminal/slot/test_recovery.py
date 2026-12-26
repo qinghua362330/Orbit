@@ -85,6 +85,26 @@ class RecoveryTests(unittest.TestCase):
             status=status,
         )
 
+    def test_large_system_blocks_reach_cli_on_first_turn_and_cold_resume(self):
+        first = "system-only start\n" + "测试🌍" * 14_000
+        end = "\nsystem-only end"
+        blocks = [
+            {"type": "text", "text": first, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": end},
+        ]
+        self.send("first", model="opus", system=blocks)
+        sid = self.sid
+        self.restart()
+        self.send("wrong", model="opus", sid=sid, system=first + "changed", status=409)
+        answer = self.send("history?", model="opus", sid=sid, system=first + end)
+        self.assertEqual(self.sid, sid)
+        self.assertEqual(text_of(answer).splitlines(), ["first", "history?"])
+        self.assertEqual(self.calls.call_count, 2)
+        for call in self.calls.call_args_list:
+            body = call.args[0]
+            self.assertTrue(first + end in mock_model._text(body["system"]))
+            self.assertNotIn("system-only", json.dumps(body["messages"]))
+
     def test_restart_and_reclaim_by_id_and_exact_full_history(self):
         a = self.send("first 绿")
         sid, receipt = self.sid, self.receipt

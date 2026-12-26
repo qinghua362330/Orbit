@@ -1,6 +1,7 @@
 //! Local terminal slots live behind the real panel and gateway. The PTY worker
 //! owns VM lifetimes. It never receives a panel cookie or vm2api client key.
 mod accounting;
+mod catalog;
 pub(crate) mod linux;
 pub(crate) mod payload;
 mod proxy_guard;
@@ -1038,6 +1039,7 @@ pub(crate) async fn panel(
         path.strip_prefix(ROOT).ok_or_else(invalid)?
     };
     let mut stats = None;
+    let mut catalog_key = None;
     let mut target = Worker::Local;
     let mut login = None;
     if !suffix.is_empty() {
@@ -1084,6 +1086,8 @@ pub(crate) async fn panel(
             }
             if includes_queue(route) {
                 stats = Some((id, key_id));
+            } else if route == "/v1/models" {
+                catalog_key = Some(key_id);
             }
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
@@ -1180,6 +1184,9 @@ pub(crate) async fn panel(
         return Err(login_error(status));
     }
     let mut value = checked_json(res).await?;
+    if let Some(key_id) = catalog_key {
+        value = catalog::for_panel(&state, &key_id, &value).await?;
+    }
     if suffix.ends_with("/proxy") {
         // A changed binding must be re-probed, not served from the old cache.
         if let Some(slot) = suffix
@@ -1194,10 +1201,12 @@ pub(crate) async fn panel(
         value = value.get_mut("data").ok_or_else(unavailable)?.take()
     }
     if let Some((id, limit)) = limit {
+        let configured = queue::Settings::panel(&state).await;
+        let stats = queue::snapshot(id, limit, configured).await;
         value
             .as_object_mut()
             .ok_or_else(unavailable)?
-            .insert("queue".into(), queue::snapshot(id, limit));
+            .insert("queue".into(), stats);
     }
     Ok(wrapped(status, value))
 }
@@ -1438,6 +1447,23 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
     // Catalog aliases and detail requests always read the authenticated
     // slot's catalog. No caller-controlled suffix reaches the guest here.
     let path = parts.uri.path();
+    if parts.method == Method::POST {
+        // Session preparation can start a CLI but cannot grant a different
+        // model scope from an inference on the same terminal key.
+        let Ok(options) = serde_json::from_slice::<payload::ReceiptFields>(&body) else {
+            return invalid();
+        };
+        let model = match options.model.as_deref() {
+            Some(model) => model,
+            None => match catalog::default_model(&worker, id).await {
+                Ok(model) => model,
+                Err(error) => return error,
+            },
+        };
+        if let Err(reason) = catalog::authorize(dp, &worker, &key, id, model).await {
+            return reason;
+        }
+    }
     let detail = model_name(path);
     let target = if detail.is_some() || path == "/models" {
         "/v1/models"
@@ -1455,30 +1481,10 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
         .await
     {
         Ok(res) if res.status().is_success() && target == "/v1/models" => {
-            let Ok(mut catalog) = res.json::<Value>().await else {
+            let Ok(raw) = res.json::<Value>().await else {
                 return unavailable();
             };
-            let Some(models) = catalog.get_mut("data").and_then(Value::as_array_mut) else {
-                return unavailable();
-            };
-            models.retain(|m| m["id"].as_str().is_some_and(|id| key.allows_model(id)));
-            let item = if let Some(name) = detail {
-                let Some(item) = models.iter_mut().find(|m| m["id"].as_str() == Some(name)) else {
-                    return failure(
-                        StatusCode::NOT_FOUND,
-                        "model_not_found",
-                        "此槽未提供该模型。",
-                    );
-                };
-                item.take()
-            } else {
-                let first = models.first().map(|v| v["id"].clone()).unwrap_or_default();
-                let last = models.last().map(|v| v["id"].clone()).unwrap_or_default();
-                catalog["first_id"] = first;
-                catalog["last_id"] = last;
-                catalog
-            };
-            ([(header::CACHE_CONTROL, "no-store")], Json(item)).into_response()
+            catalog::response(dp, raw, &key, detail).await
         }
         Ok(res) if res.status().is_success() && includes_queue(parts.uri.path()) => {
             let status = res.status();
@@ -1488,10 +1494,9 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
             let Some(data) = value.as_object_mut() else {
                 return unavailable();
             };
-            data.insert(
-                "queue".into(),
-                queue::snapshot(id, key.max_concurrency.unwrap_or(0)),
-            );
+            let configured = queue::Settings::gateway(dp);
+            let stats = queue::snapshot(id, key.max_concurrency.unwrap_or(0), configured).await;
+            data.insert("queue".into(), stats);
             (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
         }
         Ok(res) => raw(res),
@@ -1535,17 +1540,13 @@ pub(crate) async fn inference(
         return invalid();
     };
     let requested = input.model.as_deref().unwrap_or("sonnet");
-    if !key.allows_model(requested) {
-        return failure(
-            StatusCode::FORBIDDEN,
-            "model_disabled",
-            "该密钥不允许此模型。",
-        );
-    }
     let worker = match Worker::for_id(id).and_then(Worker::backend) {
         Ok(worker) => worker,
         Err(error) => return error,
     };
+    if let Err(reason) = catalog::authorize(dp, &worker, key, id, requested).await {
+        return reason;
+    }
     // A slot with a bound proxy is refused here unless its egress still
     // matches. The cached verdict makes this one map lookup per request.
     if let Err(response) = proxy_gate(id, &worker).await {

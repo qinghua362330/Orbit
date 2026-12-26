@@ -14,11 +14,69 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{Notify, OnceCell},
+    time::Instant,
+};
 use uuid::Uuid;
 
 const CAPACITY: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULTS: Settings = Settings {
+    capacity: CAPACITY,
+    timeout: TIMEOUT,
+};
+
+/// Only the admission limits are shared. A terminal key remains bound to one
+/// guest and never joins the pool, acquires a second account or replays a turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Settings {
+    capacity: usize,
+    timeout: Duration,
+}
+
+impl Settings {
+    fn checked(capacity: u64, timeout_ms: u64) -> Option<Self> {
+        // Match the Anthropic scheduler registry. Zero wait disables queuing.
+        ((1..=999).contains(&capacity) && timeout_ms <= 600_000).then(|| Self {
+            capacity: capacity as usize,
+            timeout: Duration::from_millis(timeout_ms),
+        })
+    }
+
+    fn from_routing(raw: &Value) -> Option<Self> {
+        let scheduler = raw.pointer("/vendors/anthropic/scheduler")?;
+        let integer = |key: &str| {
+            let value = scheduler.get(key)?.as_f64()?;
+            (value >= 0.0 && value.fract() == 0.0).then_some(value as u64)
+        };
+        Self::checked(integer("queue_max")?, integer("queue_timeout_ms")?)
+    }
+
+    pub(crate) fn gateway(dp: &super::GatewayDataPlane) -> Option<Self> {
+        Self::from_applied(&dp.fleet_store.routing().raw, &dp.engine.config_snapshot())
+    }
+
+    fn from_applied(
+        source: &Value,
+        applied: &scheduler_core::snapshot::IndexedSnapshot,
+    ) -> Option<Self> {
+        // An absent file still produces legacy virtual pools. Keep the
+        // original terminal limits until vendor settings are configured.
+        Self::from_routing(source)?;
+        let pool = applied.get_pool(scheduler_proto::MainPoolKind::Anthropic.virtual_pool_id())?;
+        Self::checked(u64::from(pool.queue_max), pool.queue_wait_ms)
+    }
+
+    pub(super) async fn panel(state: &super::PanelState) -> Option<Self> {
+        // This is the scheduler receipt used by the settings page, not the
+        // pending draft. Do not clone the whole scheduler inventory here.
+        let routing = state.p5.as_ref()?.routing.as_ref()?;
+        let applied = routing.hooks.loaded_routing(false).await?;
+        Self::from_routing(&applied.raw)
+    }
+}
+
 // The guest enforces four simultaneous turns per owner. A tool awaiting
 // client input releases its turn, so the follow-up can use a free place.
 const GUEST_LIMIT: u32 = 4;
@@ -37,6 +95,48 @@ fn for_slot(id: &str) -> Arc<Queue> {
 struct Queue {
     state: Mutex<State>,
     changed: Notify,
+    native: OnceCell<bool>,
+}
+
+fn native_mode(slot: &str, row: &Value) -> Option<bool> {
+    if row.get("id")?.as_str()? != slot {
+        return None;
+    }
+    match row.get("mode")?.as_str()? {
+        "native" => Some(true),
+        "demo" | "deepseek" => Some(false),
+        _ => None,
+    }
+}
+
+impl Queue {
+    async fn settings(&self, slot: &str, configured: Option<Settings>) -> Settings {
+        let Some(settings) = configured else {
+            return DEFAULTS;
+        };
+        // Mode is immutable for a reserved terminal ID. This is a local
+        // controller lookup only (no VM traffic), coalesced on first use.
+        // An unavailable controller must not poison the cache or gate a key.
+        let mode = self.native.get_or_try_init(|| async {
+            let worker = super::Worker::for_id(slot)?.backend()?;
+            let response = worker
+                .send(
+                    http::Method::GET,
+                    &format!("/{slot}/v1/runtime"),
+                    "",
+                    None,
+                    bytes::Bytes::new(),
+                )
+                .await?;
+            let row = super::checked_json(response).await?;
+            native_mode(slot, &row).ok_or_else(super::unavailable)
+        });
+        if let Ok(Ok(&true)) = tokio::time::timeout(Duration::from_millis(100), mode).await {
+            settings
+        } else {
+            DEFAULTS
+        }
+    }
 }
 
 /// Never store an external label in the queue or confuse it with a guest UUID.
@@ -204,6 +304,7 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
     parts: &Parts,
     proto: WireProtocol,
     deadline: Option<Instant>,
+    configured: Option<Settings>,
     mut refresh: impl FnMut() -> F,
 ) -> Reply<(ApiKeyAuthRecord, Permit)> {
     if !local_client(parts) || !inference_path(&parts.method, parts.uri.path()) {
@@ -212,19 +313,22 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
     let slot = keys::terminal_slot_id(&key.id).ok_or_else(private)?;
     let session = session_key(&parts.headers, &key)?;
     let queue = for_slot(slot);
-    let end = Instant::now() + TIMEOUT;
+    // Take a fresh policy per admission. Already queued turns retain their
+    // own deadline and FIFO position across a settings reload.
+    let settings = queue.settings(slot, configured).await;
+    let end = Instant::now() + settings.timeout;
     let end = deadline.map_or(end, |d| d.min(end));
     let mut pending = {
         let mut state = queue.state.lock();
         state.update_limit(key.max_concurrency.unwrap_or(0), &queue.changed);
-        if Instant::now() >= end {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             state.timed_out += 1;
             return Err(busy(proto, true));
         }
         if state.available(session) && state.first_ready().is_none() {
             return Ok((key, state.claim(&queue, session)));
         }
-        if state.waiting.len() >= CAPACITY {
+        if settings.timeout.is_zero() || state.waiting.len() >= settings.capacity {
             state.rejected += 1;
             return Err(busy(proto, false));
         }
@@ -280,8 +384,9 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
     Err(busy(proto, true))
 }
 
-pub(super) fn snapshot(slot: &str, key_limit: u32) -> Value {
+pub(super) async fn snapshot(slot: &str, key_limit: u32, configured: Option<Settings>) -> Value {
     let queue = for_slot(slot);
+    let settings = queue.settings(slot, configured).await;
     let mut state = queue.state.lock();
     state.update_limit(key_limit, &queue.changed);
     json!({
@@ -289,8 +394,8 @@ pub(super) fn snapshot(slot: &str, key_limit: u32) -> Value {
         "waiting": state.waiting.len(),
         "limit": state.limit(),
         "key_limit": state.key_limit,
-        "capacity": CAPACITY,
-        "timeout_ms": TIMEOUT.as_millis(),
+        "capacity": settings.capacity,
+        "timeout_ms": settings.timeout.as_millis(),
         "rejected": state.rejected,
         "timed_out": state.timed_out,
         "cancelled": state.cancelled,

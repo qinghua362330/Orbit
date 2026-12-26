@@ -48,6 +48,8 @@ RUN chmod 755 /opt/orbit /opt/orbit/kin-terminal-guest \
  && install -d /etc/systemd/logind.conf.d /run/sshd \
  && printf '[Login]\nHandlePowerKey=poweroff\nInhibitDelayMaxSec=3\n' >/etc/systemd/logind.conf.d/orbit.conf \
  && test -x /usr/bin/chromium \
+ && test -x /usr/lib/systemd/system-generators/systemd-fstab-generator \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' systemd)" ge 254 \
  && python3 -IB -c 'import sys;sys.path.insert(0,"/opt/orbit");import gateway,attach,official,contracts,referencing,jsonschema;assert official.CLI_PLATFORM=="linux-x64";assert open("/opt/orbit/kin-terminal-guest","rb").read(20)[18:20]==b"\x3e\x00"' \
  && grep -Eq '^CONFIG_FW_CFG_SYSFS=[ym]$' /boot/config-*-amd64 \
  && grep -Eq '^CONFIG_VIRTIO_BLK=[ym]$' /boot/config-*-amd64 \
@@ -61,6 +63,11 @@ RUN chmod 500 /home/slot/.local/bin/claude \
 
 FROM prewarm AS disk
 COPY --from=guest / /guest/
+# Existing slots retain their own root disks. Only this application directory
+# follows the runner release, mounted read-only before the guest SSH service.
+RUN truncate -s 16M /app.ext4 \
+ && mkfs.ext4 -q -F -m 0 -O ^has_journal -L orbit-app -d /guest/opt/orbit /app.ext4 \
+ && e2fsck -fn /app.ext4
 RUN rm -rf /guest/boot/* /guest/etc/ssh/ssh_host_* /guest/var/lib/systemd/random-seed \
            /guest/var/lib/dbus/machine-id /guest/etc/resolv.conf /guest/etc/hostname \
            /guest/etc/hosts /guest/etc/machine-id /guest/var/log/* \
@@ -81,6 +88,7 @@ FROM runner-base AS runner
 COPY --from=disk /base.qcow2 /opt/orbit/base.qcow2
 COPY --from=guest /boot/orbit-kernel /opt/orbit/kernel
 COPY --from=guest /boot/orbit-initrd /opt/orbit/initrd
+COPY --from=disk --chmod=0444 /app.ext4 /opt/orbit/app.ext4
 COPY --chmod=0444 slot/proxy_bridge.py /opt/orbit/slot/proxy_bridge.py
 COPY kvm/runner.py /usr/local/bin/orbit-guest
 RUN chmod 0555 /usr/local/bin/orbit-guest \

@@ -29,7 +29,7 @@ fn key(slot: &str, limit: u32) -> ApiKeyAuthRecord {
 }
 
 async fn turn(slot: &str, limit: u32, session: Option<&str>) -> Reply<Permit> {
-    admit(key(slot, limit), &parts(session), PROTO, None, || {
+    admit(key(slot, limit), &parts(session), PROTO, None, None, || {
         ready(Ok(key(slot, limit)))
     })
     .await
@@ -45,18 +45,18 @@ async fn eligible_fifo_cannot_be_barged_and_cancellation_releases_the_head() {
     let mut third = Box::pin(turn(id, 1, None));
     assert!(poll!(&mut first).is_pending());
     assert!(poll!(&mut second).is_pending());
-    assert_eq!(snapshot(id, 1)["waiting"], 2);
+    assert_eq!(snapshot(id, 1, None).await["waiting"], 2);
     drop(active);
     assert!(poll!(&mut third).is_pending());
     assert!(poll!(&mut second).is_pending());
     drop(first);
     assert!(poll!(&mut third).is_pending());
     let admitted = second.await.unwrap();
-    assert_eq!(snapshot(id, 1)["waiting"], 1);
-    assert_eq!(snapshot(id, 1)["cancelled"], 1);
+    assert_eq!(snapshot(id, 1, None).await["waiting"], 1);
+    assert_eq!(snapshot(id, 1, None).await["cancelled"], 1);
     drop(admitted);
     drop(third.await.unwrap());
-    assert_eq!(snapshot(id, 1)["running"], 0);
+    assert_eq!(snapshot(id, 1, None).await["running"], 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -67,20 +67,23 @@ async fn sleeping_waiter_wakes_on_a_higher_limit_after_another_task_aborts() {
     tokio::task::yield_now().await;
     let following = tokio::spawn(async move {
         let request = parts(None);
-        admit(key(id, 1), &request, PROTO, None, || ready(Ok(key(id, 2)))).await
+        admit(key(id, 1), &request, PROTO, None, None, || {
+            ready(Ok(key(id, 2)))
+        })
+        .await
     });
     tokio::task::yield_now().await;
-    assert_eq!(snapshot(id, 1)["waiting"], 2);
+    assert_eq!(snapshot(id, 1, None).await["waiting"], 2);
     cancelled.abort();
     assert!(cancelled.await.is_err());
-    assert_eq!(snapshot(id, 1)["cancelled"], 1);
-    assert_eq!(snapshot(id, 2)["limit"], 2);
+    assert_eq!(snapshot(id, 1, None).await["cancelled"], 1);
+    assert_eq!(snapshot(id, 2, None).await["limit"], 2);
     let (_, permit) = tokio::time::timeout(Duration::from_millis(50), following)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(snapshot(id, 2)["running"], 2);
+    assert_eq!(snapshot(id, 2, None).await["running"], 2);
     drop((permit, current));
 }
 
@@ -94,7 +97,7 @@ async fn one_writer_per_session_is_scoped_to_its_slot_and_does_not_block_others(
     let independent = turn("slot9912", 1, Some(FIRST)).await.unwrap();
     let mut later = Box::pin(turn(id, 3, Some(FIRST)));
     assert!(poll!(&mut later).is_pending());
-    let stats = snapshot(id, 3);
+    let stats = snapshot(id, 3, None).await;
     assert_eq!(stats["running"], 2);
     assert_eq!(stats["waiting"], 2);
     assert!(stats.as_object().unwrap().values().all(|n| n.is_u64()));
@@ -106,7 +109,7 @@ async fn one_writer_per_session_is_scoped_to_its_slot_and_does_not_block_others(
     drop(next);
     drop(later.await.unwrap());
     drop((other, independent));
-    assert_eq!(snapshot(id, 3)["waiting"], 0);
+    assert_eq!(snapshot(id, 3, None).await["waiting"], 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -118,7 +121,7 @@ async fn a_session_returned_in_sse_headers_stays_busy_until_eof() {
     assert!(poll!(&mut follow_up).is_pending());
     drop(initial);
     drop(follow_up.await.unwrap());
-    assert_eq!(snapshot(id, 2)["running"], 0);
+    assert_eq!(snapshot(id, 2, None).await["running"], 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -133,20 +136,20 @@ async fn labels_lock_all_spellings_and_the_guest_id_until_eof() {
         request
     };
     let request = alias("x-claude-code-session-id");
-    let mut first = Box::pin(admit(key(id, 4), &request, PROTO, None, || {
+    let mut first = Box::pin(admit(key(id, 4), &request, PROTO, None, None, || {
         ready(Ok(key(id, 4)))
     }));
     assert!(poll!(&mut first).is_pending());
     initial.bind_response(&parts(Some(FIRST)).headers);
     let request2 = alias("x-conversation-id");
-    let mut second = Box::pin(admit(key(id, 4), &request2, PROTO, None, || {
+    let mut second = Box::pin(admit(key(id, 4), &request2, PROTO, None, None, || {
         ready(Ok(key(id, 4)))
     }));
     let mut direct = Box::pin(turn(id, 4, Some(FIRST)));
     assert!(poll!(&mut second).is_pending());
     assert!(poll!(&mut direct).is_pending());
     let parallel = turn(id, 4, Some("conv-2")).await.unwrap();
-    assert_eq!(snapshot(id, 4)["waiting"], 3);
+    assert_eq!(snapshot(id, 4, None).await["waiting"], 3);
     drop(initial);
     let (_, held) = first.await.unwrap();
     assert!(poll!(&mut second).is_pending());
@@ -154,7 +157,7 @@ async fn labels_lock_all_spellings_and_the_guest_id_until_eof() {
     drop(second.await.unwrap());
     drop(direct.await.unwrap());
     drop(parallel);
-    assert_eq!(snapshot(id, 4)["running"], 0);
+    assert_eq!(snapshot(id, 4, None).await["running"], 0);
     assert!(for_slot(id).state.lock().sessions.is_empty());
 }
 
@@ -189,7 +192,7 @@ async fn unlimited_or_large_keys_obey_the_guest_cap_and_never_build_an_unbounded
         let error = turn(id, limit, None).await.err().unwrap();
         assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(error.headers()[header::RETRY_AFTER], "1");
-        let stats = snapshot(id, limit);
+        let stats = snapshot(id, limit, None).await;
         assert_eq!(stats["key_limit"], limit);
         assert_eq!(stats["limit"], 4);
         assert_eq!(stats["capacity"], CAPACITY);
@@ -197,10 +200,10 @@ async fn unlimited_or_large_keys_obey_the_guest_cap_and_never_build_an_unbounded
         assert_eq!(stats["rejected"], 1);
         let error = waiters.pop().unwrap().await.err().unwrap();
         assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(snapshot(id, limit)["timed_out"], 1);
+        assert_eq!(snapshot(id, limit, None).await["timed_out"], 1);
         drop(waiters);
-        assert_eq!(snapshot(id, limit)["waiting"], 0);
-        assert_eq!(snapshot(id, limit)["cancelled"], CAPACITY - 1);
+        assert_eq!(snapshot(id, limit, None).await["waiting"], 0);
+        assert_eq!(snapshot(id, limit, None).await["cancelled"], CAPACITY - 1);
         drop(active);
     }
 }
@@ -217,6 +220,7 @@ async fn original_deadline_bounds_wait_and_slow_refresh_without_losing_a_permit(
         &request,
         PROTO,
         Some(deadline),
+        None,
         || async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             Ok(key(id, 1))
@@ -227,8 +231,8 @@ async fn original_deadline_bounds_wait_and_slow_refresh_without_losing_a_permit(
     let error = slow.await.err().unwrap();
     assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(Instant::now(), deadline);
-    assert_eq!(snapshot(id, 1)["timed_out"], 1);
-    assert_eq!(snapshot(id, 1)["running"], 0);
+    assert_eq!(snapshot(id, 1, None).await["timed_out"], 1);
+    assert_eq!(snapshot(id, 1, None).await["running"], 0);
     drop(turn(id, 1, None).await.unwrap());
 }
 
@@ -238,7 +242,7 @@ async fn queued_credentials_must_still_match_the_original_key_and_scope() {
     let request = parts(None);
     for new_slot in [id, "slot9917"] {
         let active = turn(id, 1, None).await.unwrap();
-        let mut queued = Box::pin(admit(key(id, 1), &request, PROTO, None, || {
+        let mut queued = Box::pin(admit(key(id, 1), &request, PROTO, None, None, || {
             let mut fresh = key(new_slot, 1);
             if new_slot == id {
                 fresh.key_hash = "rotated".into();
@@ -249,8 +253,8 @@ async fn queued_credentials_must_still_match_the_original_key_and_scope() {
         drop(active);
         let error = queued.await.err().unwrap();
         assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(snapshot(id, 1)["running"], 0);
-        assert_eq!(snapshot(id, 1)["waiting"], 0);
+        assert_eq!(snapshot(id, 1, None).await["running"], 0);
+        assert_eq!(snapshot(id, 1, None).await["waiting"], 0);
     }
 }
 
@@ -260,7 +264,7 @@ async fn latest_lower_limit_is_respected_before_dispatch() {
     let first = turn(id, 2, None).await.unwrap();
     let second = turn(id, 2, None).await.unwrap();
     let request = parts(None);
-    let mut lowered = Box::pin(admit(key(id, 2), &request, PROTO, None, || {
+    let mut lowered = Box::pin(admit(key(id, 2), &request, PROTO, None, None, || {
         ready(Ok(key(id, 1)))
     }));
     assert!(poll!(&mut lowered).is_pending());
@@ -281,8 +285,160 @@ async fn invalid_sessions_duplicates_and_remote_requests_cannot_enter() {
     let mut remote = parts(None);
     remote.extensions.remove::<ConnectInfo<SocketAddr>>();
     for req in [parts(Some("bad/name")), dup, remote] {
-        let res = admit(key(id, 1), &req, PROTO, None, || ready(Ok(key(id, 1)))).await;
+        let res = admit(key(id, 1), &req, PROTO, None, None, || {
+            ready(Ok(key(id, 1)))
+        })
+        .await;
         assert!(res.err().unwrap().status().is_client_error());
     }
     assert!(!QUEUES.lock().contains_key(id));
+}
+
+fn vendor(capacity: u64, timeout_ms: u64) -> Value {
+    json!({
+        "vendors": {
+            "anthropic": {"scheduler": {"queue_max": capacity, "queue_timeout_ms": timeout_ms}},
+            "openai": {"scheduler": {"queue_max": 751, "queue_timeout_ms": 14000}}
+        }
+    })
+}
+
+#[test]
+fn only_applied_anthropic_limits_are_used_even_without_pool_members() {
+    use scheduler_core::snapshot::IndexedSnapshot;
+    use scheduler_proto::{ConfigSnapshot, MainPoolKind, PoolConfig};
+    let current = IndexedSnapshot::from_config(ConfigSnapshot {
+        pools: vec![
+            PoolConfig {
+                id: MainPoolKind::Openai.virtual_pool_id().into(),
+                queue_max: 751,
+                queue_wait_ms: 14_000,
+                ..Default::default()
+            },
+            PoolConfig {
+                id: MainPoolKind::Anthropic.virtual_pool_id().into(),
+                queue_max: 50,
+                queue_wait_ms: 30_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let original = vendor(50, 30_000);
+    let draft = vendor(2, 20);
+    let gateway = Settings::from_applied(&draft, &current);
+    assert_eq!(gateway, Settings::checked(50, 30_000));
+    assert_eq!(gateway, Settings::from_routing(&original));
+    assert_eq!(Settings::from_applied(&json!({}), &current), None);
+    assert!(
+        Settings::from_applied(
+            &draft,
+            &IndexedSnapshot::from_config(ConfigSnapshot::default())
+        )
+        .is_none()
+    );
+    for raw in [vendor(0, 100), vendor(1_000, 100), vendor(1, 600_001)] {
+        assert_eq!(Settings::from_routing(&raw), None);
+    }
+    let mut raw = vendor(1, 0);
+    raw["vendors"]["anthropic"]["scheduler"]["queue_max"] = json!(1.5);
+    assert_eq!(Settings::from_routing(&raw), None);
+    raw["vendors"]["anthropic"]["scheduler"]["queue_max"] = json!(1.0);
+    assert_eq!(Settings::from_routing(&raw), Settings::checked(1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn demo_and_deepseek_do_not_inherit_native_admission_limits() {
+    let configured = Settings::from_routing(&vendor(999, 600_000));
+    assert!(configured.is_some());
+    assert_eq!(
+        native_mode("slot9925", &json!({"id":"slot9926","mode":"native"})),
+        None
+    );
+    assert_eq!(
+        native_mode("slot9925", &json!({"id":"slot9925","mode":"unknown"})),
+        None
+    );
+    for (id, mode) in [("slot9925", "deepseek"), ("slot9926", "demo")] {
+        let native = native_mode(id, &json!({"id": id, "mode":mode})).unwrap();
+        assert!(!native);
+        for_slot(id).native.set(native).unwrap();
+        let stats = snapshot(id, 2, configured).await;
+        assert_eq!(stats["capacity"], 32);
+        assert_eq!(stats["timeout_ms"], 8_000);
+        assert_eq!(stats["limit"], 2);
+    }
+}
+
+async fn native_turn(id: &str, configured: Option<Settings>) -> Reply<Permit> {
+    admit(key(id, 1), &parts(None), PROTO, None, configured, || {
+        ready(Ok(key(id, 1)))
+    })
+    .await
+    .map(|(_, permit)| permit)
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_wait_admits_free_turns_but_never_enqueues_and_honors_prior_deadline() {
+    let id = "slot9927";
+    for_slot(id).native.set(true).unwrap();
+    let configured = Settings::from_routing(&vendor(1, 0));
+    let started = Instant::now();
+    let active = native_turn(id, configured).await.unwrap();
+    let busy = native_turn(id, configured).await.err().unwrap();
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    let stats = snapshot(id, 1, configured).await;
+    assert_eq!(stats["waiting"], 0);
+    assert_eq!(stats["timeout_ms"], 0);
+    assert_eq!(stats["rejected"], 1);
+    assert_eq!(stats["timed_out"], 0);
+    drop(active);
+    let expired = admit(
+        key(id, 1),
+        &parts(None),
+        PROTO,
+        Some(started),
+        configured,
+        || ready(Ok(key(id, 1))),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(expired.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(Instant::now(), started);
+    assert_eq!(snapshot(id, 1, configured).await["timed_out"], 1);
+    drop(native_turn(id, configured).await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_reload_affects_new_turns_and_snapshots_without_displacing_waiters() {
+    let id = "slot9928";
+    for_slot(id).native.set(true).unwrap();
+    let old = Settings::from_routing(&vendor(1, 3_000));
+    let new = Settings::from_routing(&vendor(2, 60));
+    let active = native_turn(id, old).await.unwrap();
+    let mut first = Box::pin(native_turn(id, old));
+    assert!(poll!(&mut first).is_pending());
+    let rejected = native_turn(id, old).await.err().unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let start = Instant::now();
+    let mut next = Box::pin(native_turn(id, new));
+    assert!(poll!(&mut next).is_pending());
+    let stats = snapshot(id, 1, new).await;
+    assert_eq!(stats["capacity"], 2);
+    assert_eq!(stats["timeout_ms"], 60);
+    assert_eq!(stats["waiting"], 2);
+    assert_eq!(
+        next.await.err().unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(Instant::now(), start + Duration::from_millis(60));
+    assert_eq!(snapshot(id, 1, new).await["waiting"], 1);
+    assert!(poll!(&mut first).is_pending());
+    drop(active);
+    drop(first.await.unwrap());
+    let defaulted = snapshot(id, 1, None).await;
+    assert_eq!(defaulted["capacity"], CAPACITY);
+    assert_eq!(defaulted["timeout_ms"], 8_000);
+    assert_eq!(defaulted["running"], 0);
 }

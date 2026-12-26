@@ -46,7 +46,8 @@ export function TerminalProbeCard({
   if (
     !open &&
     !Object.values(selections).some((selection) => selection?.version)
-  )
+  ) {
+    if (!vm.model) return null
     return (
       <div className='flex flex-wrap items-center gap-2'>
         <Button size='sm' variant='outline' onClick={() => setOpen(true)}>
@@ -57,6 +58,7 @@ export function TerminalProbeCard({
         </p>
       </div>
     )
+  }
   // 切换历史只替换所属协议的输入组件，其余会话和结果保留在内存。
   return probeProtocols.map(([path]) => {
     const { version = 0, target } = selections[path] ?? {}
@@ -94,7 +96,13 @@ function ProbeConversation({
   const [files, setFiles] = useState<File[]>([])
   const [inputError, setInputError] = useState('')
   const [confirmReset, setConfirmReset] = useState(false)
-  const [session, setSession] = useState(resume?.id ?? '')
+  // A refresh or selecting a different model for the next conversation must
+  // never change the launch profile of a continuation, including hidden tabs.
+  const [conversation, setConversation] = useState(
+    resume ? { id: resume.id, model: resume.model } : null
+  )
+  const session = conversation?.id ?? ''
+  const model = conversation?.model ?? vm.model
   const [uncertain, setUncertain] = useState(false)
   const [first, setFirst] = useState<number | null>(null)
   const [live, setLive] = useState('')
@@ -126,10 +134,10 @@ function ProbeConversation({
   }
 
   function newChat() {
-    if (controller.current) return
+    if (controller.current || !vm.model) return
     setConfirmReset(false)
     onDraft?.(protocol, false)
-    setSession('')
+    setConversation(null)
     setUncertain(false)
     setPrompt('')
     setFiles([])
@@ -142,7 +150,7 @@ function ProbeConversation({
   }
 
   async function send() {
-    if (controller.current || uncertain || empty) return
+    if (controller.current || uncertain || empty || !vm.model) return
     const request = new AbortController()
     const start = performance.now()
     controller.current = request
@@ -161,7 +169,7 @@ function ProbeConversation({
               model: resume.model,
               max_tokens: resume.max_tokens,
             }
-          : vm,
+          : { ...vm, model },
         prompt.trim(),
         session,
         request.signal,
@@ -173,7 +181,7 @@ function ProbeConversation({
         files
       )
       if (request.signal.aborted) return
-      setSession(reply.session)
+      setConversation({ id: reply.session, model })
       setResult(reply.result)
       setFirst(reply.first)
       setPrompt('')
@@ -186,7 +194,7 @@ function ProbeConversation({
         return
       }
       const interrupted = error instanceof ProbeStreamFailure ? error : null
-      if (interrupted) setSession(interrupted.session)
+      if (interrupted) setConversation({ id: interrupted.session, model })
       setUncertain(!!session || !!interrupted)
       setResult({
         ok: false,
@@ -224,7 +232,7 @@ function ProbeConversation({
                 <Button
                   size='sm'
                   variant='ghost'
-                  disabled={running}
+                  disabled={running || !vm.model}
                   onClick={() =>
                     prompt || files.length ? setConfirmReset(true) : newChat()
                   }
@@ -236,7 +244,7 @@ function ProbeConversation({
           </CardTitle>
           {session ? (
             <div className='flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground'>
-              <span className='wrap-anywhere'>{resume?.model ?? vm.model}</span>
+              <span className='wrap-anywhere'>{model}</span>
               {resume ? <span>输出上限 {resume.max_tokens} Token</span> : null}
               <code className='min-w-0 break-all max-[360px]:text-[10.5px]'>
                 {session}
@@ -293,7 +301,7 @@ function ProbeConversation({
             </p>
             <Button
               size='sm'
-              disabled={running || uncertain || empty}
+              disabled={running || uncertain || empty || !vm.model}
               onClick={() => void send()}
             >
               {running ? '发送中…' : demo ? '发送' : '发送（可能计费）'}
