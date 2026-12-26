@@ -1253,9 +1253,16 @@ class BrowserSession:
         # the mail-link / code step. Jumping on to `awaiting_code` too early
         # would look like the mail was sent when it never was.
         deadline = time.monotonic() + AWAITING_PAGE_WAIT
+        resubmits = 0
         while time.monotonic() < deadline:
             if self._awaiting_page():
                 return
+            # The login page can bounce back (e.g. ...?from=logout) after a
+            # magic link is consumed: the form is there again with the email
+            # in it, so press its button once more instead of giving up.
+            if resubmits < 2 and self._on_login_page():
+                if self._resubmit_email(email):
+                    resubmits += 1
             time.sleep(0.8)
         page = self.page()
         snippet = str(page.get("text") or "").strip().replace("\n", " ")[:200]
@@ -1439,6 +1446,28 @@ class BrowserSession:
             if self._code_field() or AWAITING_TEXT.search(page.get("text", "")):
                 return True
         return False
+
+    def _on_login_page(self):
+        """True while the page is still the email sign-in form (click may have been lost)."""
+        with contextlib.suppress(OSError, LoginError):
+            page = self.page()
+            url = str(page.get("url") or "")
+            text = str(page.get("text") or "")
+            return "claude.ai/login" in url or "claude.com/login" in url or "Sign in or create an account" in text
+        return False
+
+    def _resubmit_email(self, email):
+        """Fill + press the email button one more time on the login page."""
+        try:
+            if self.devtools.evaluate(_email_script(email)) != "filled":
+                return False
+            time.sleep(0.4)
+            clicked = self.devtools.evaluate(_click_script(_SUBMIT_WORDS, _SUBMIT_NOT))
+            if clicked == "none":
+                self.devtools.press_enter()
+            return True
+        except OSError:
+            return False
 
 
 # -- the login of one guest HOME -------------------------------------------
