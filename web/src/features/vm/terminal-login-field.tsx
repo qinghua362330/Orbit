@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { apiBase, sessionToken } from '@/lib/session'
 import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -50,6 +51,64 @@ function loginKey(id: string) {
  * 授权链接也会显示出来：槽内浏览器被打断时，可以自己打开链接完成授权，
  * 再把回调链接或授权码粘贴回来提交。
  */
+/**
+ * 槽内浏览器的实时画面（PNG）。登录停在等待/出错时，这里每 2 秒刷新一次，
+ * 方便直接看到槽里浏览器现在停在哪一步、页面长什么样。
+ */
+function LoginScreen({ vm }: { vm: TerminalSlot }) {
+  const [frame, setFrame] = useState('')
+  const [shown, setShown] = useState(false)
+  const token = sessionToken()
+  const url = `${apiBase() || ''}${terminalPath(vm.id)}/login/screenshot`
+  useEffect(() => {
+    let alive = true
+    let objectUrl = ''
+    const load = async () => {
+      try {
+        const res = await fetch(url, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          credentials: 'include',
+          cache: 'no-store',
+        })
+        if (!res.ok || !res.headers.get('content-type')?.startsWith('image/png')) {
+          setShown(false)
+          return
+        }
+        const blob = await res.blob()
+        const next = URL.createObjectURL(blob)
+        if (!alive) {
+          URL.revokeObjectURL(next)
+          return
+        }
+        if (objectUrl) URL.revokeObjectURL(objectUrl)
+        objectUrl = next
+        setFrame(next)
+        setShown(true)
+      } catch {
+        setShown(false)
+      }
+    }
+    void load()
+    const timer = window.setInterval(load, 2000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [url, token])
+  if (!shown) return null
+  return (
+    <div className='space-y-1'>
+      <Label>槽内浏览器画面</Label>
+      <img
+        src={frame}
+        alt='槽内浏览器画面'
+        className='w-full rounded-md border'
+      />
+    </div>
+  )
+}
+
 export function TerminalLoginField({ vm }: { vm: TerminalSlot }) {
   const client = useQueryClient()
   const [email, setEmail] = useState('')
@@ -227,6 +286,9 @@ export function TerminalLoginField({ vm }: { vm: TerminalSlot }) {
           ) : null}
           {current.message ? (
             <p className='text-xs text-destructive'>{current.message}</p>
+          ) : null}
+          {phase === 'awaiting_code' || phase === 'error' || phase === 'verifying' ? (
+            <LoginScreen vm={vm} />
           ) : null}
         </div>
       ) : null}
