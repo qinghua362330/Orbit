@@ -9,6 +9,7 @@
     {"method":"POST","path":"/api/panel/terminal-slots/:id/stop","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/proxy","group":"panel","status":"ported"},
     {"method":"GET","path":"/api/panel/terminal-slots/:id/login","group":"panel","status":"ported"},
+    {"method":"GET","path":"/api/panel/terminal-slots/:id/login/screenshot","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/login","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/login/code","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/ticket","group":"panel","status":"ported"},

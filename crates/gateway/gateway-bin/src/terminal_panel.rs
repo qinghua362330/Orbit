@@ -39,6 +39,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Post, "/api/panel/terminal-slots/:id/stop"),
     (Method::Post, "/api/panel/terminal-slots/:id/proxy"),
     (Method::Get, "/api/panel/terminal-slots/:id/login"),
+    (Method::Get, "/api/panel/terminal-slots/:id/login/screenshot"),
     (Method::Post, "/api/panel/terminal-slots/:id/login"),
     (Method::Post, "/api/panel/terminal-slots/:id/login/code"),
     (Method::Post, "/api/panel/terminal-slots/:id/ticket"),

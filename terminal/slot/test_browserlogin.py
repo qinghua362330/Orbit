@@ -30,6 +30,7 @@ from browserlogin import (
     login_auth_code,
     login_auth_url,
     page_reference,
+    verification_code,
     valid_email,
     valid_mail_link,
     ws_frame,
@@ -557,6 +558,12 @@ class FakeBrowser:
     def describe(self):
         return "Claude · https://claude.ai/login"
 
+    def diagnose(self):
+        return {"title": "Claude", "url": "https://claude.ai/login", "fields": [], "buttons": [], "text": ""}
+
+    def screenshot(self):
+        return b"\x89PNG\r\n\x1a\n"
+
     def close(self):
         self.closed = True
 
@@ -613,7 +620,7 @@ class LoginFlowTests(unittest.TestCase):
         self.assertFalse(state["loggedIn"])
         # The authorize URL never carries the email, a key or a credential.
         self.assertLessEqual(
-            set(state), {"state", "active", "url", "hint", "loggedIn"}
+            set(state), {"state", "active", "url", "hint", "loggedIn", "page"}
         )
         self.assertNotIn(EMAIL, json.dumps(state))
         waiting = self.await_state("awaiting_code")
@@ -713,7 +720,9 @@ class LoginFlowTests(unittest.TestCase):
         # The CLI is still waiting, so the owner can finish by hand.
         self.assertTrue(state["active"])
         self.assertEqual(state["url"], SHORT)
-        self.assertTrue(browser.closed)
+        # The browser stays alive for the page diagnostics and a screenshot,
+        # and so the owner can still finish by hand.
+        self.assertFalse(browser.closed)
         done = login.submit("oauth-code#state")
         self.assertEqual(done["state"], "done")
         self.assertTrue(done["loggedIn"])
@@ -913,3 +922,28 @@ class GatewayLoginTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerificationCodePageTest(unittest.TestCase):
+    """The magic-link page that shows a one-time code instead of signing in."""
+
+    PAGE = """Cookie settings
+
+Use verification code to continue
+Enter this verification code where you first tried to sign in
+947565
+Copy code
+Sign in here instead
+"""
+
+    def test_reads_the_code_off_the_page(self):
+        self.assertEqual(verification_code(self.PAGE), "947565")
+
+    def test_ignores_pages_without_the_verification_wording(self):
+        self.assertEqual(verification_code("Check your email 123456"), "")
+        self.assertEqual(verification_code(None), "")
+        self.assertEqual(verification_code(""), "")
+
+    def test_code_survives_a_reordered_page(self):
+        text = "Enter this verification code where you first tried to sign in\n\n 004242\n"
+        self.assertEqual(verification_code(text), "004242")

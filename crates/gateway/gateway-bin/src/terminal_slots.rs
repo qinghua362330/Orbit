@@ -1086,7 +1086,7 @@ pub(crate) async fn panel(
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
-        if matches!(action, "login" | "login/code") {
+        if matches!(action, "login" | "login/code" | "login/screenshot") {
             // The panel route is a guest control call. It never becomes an
             // inference request, so no session selector and no egress gate.
             login = Some(format!("/{id}/v1/{action}"));
@@ -1149,6 +1149,7 @@ pub(crate) async fn panel(
         query_string(parts.uri.query().unwrap_or(""), false)?;
         return workers::combined_list().await;
     }
+    let screenshot = parts.method == Method::GET && suffix.ends_with("/v1/login/screenshot");
     let request = target.backend()?.send(
         parts.method,
         suffix,
@@ -1166,6 +1167,29 @@ pub(crate) async fn panel(
     });
     let res = res?;
     let status = res.status();
+    if screenshot {
+        // A PNG of the guest browser's view. Pass the bytes through, or the
+        // JSON failure the guest/worker produced.
+        let content_type = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let bytes = res.bytes().await.map_err(|_| unavailable())?;
+        if status.is_success() && content_type.starts_with("image/png") {
+            return Ok((
+                status,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CONTENT_TYPE, "image/png"),
+                ],
+                bytes,
+            )
+                .into_response());
+        }
+        return Err((status, [(header::CACHE_CONTROL, "no-store")], bytes).into_response());
+    }
     let mut value = checked_json(res).await?;
     if suffix.ends_with("/proxy") {
         // A changed binding must be re-probed, not served from the old cache.
@@ -1196,7 +1220,7 @@ fn panel_action(method: &Method, action: &str) -> bool {
         (method.as_str(), action),
         ("GET", "snapshot")
             | ("POST", "start" | "stop" | "ticket" | "proxy")
-            | ("GET", "login")
+            | ("GET", "login" | "login/screenshot")
             | ("POST", "login" | "login/code")
     ) || (vm2_panel::terminal_origin::linux_docker()
         && method == Method::POST

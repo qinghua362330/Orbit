@@ -55,6 +55,8 @@ LOGIN_URL_WAIT = 25
 # step: launch Chromium, load the page, fill and submit the email.
 BROWSER_START_WAIT = 30
 EMAIL_SUBMIT_WAIT = 25
+# How long the page may take to reach the mail-link / code step after submit.
+AWAITING_PAGE_WAIT = 40
 # The browser polls the consent page for the OAuth callback after a paste.
 BROWSER_CODE_WAIT = 60
 # After the code is handed to the CLI it exchanges it and writes the credential.
@@ -106,6 +108,23 @@ PAGE_REFERENCE = re.compile(
     r"[A-Za-z0-9._~+/=-]{20,}#[A-Za-z0-9._~+/=-]{20,}"
 )
 URL_TAIL = 4096
+# The magic-link page can show a one-time verification code that has to be
+# typed back on the page that sent the mail ("Use verification code to
+# continue ... Enter this verification code where you first tried to sign in").
+VERIFICATION_PAGE = re.compile(
+    r"use verification code|verification code to continue|"
+    r"enter this verification code|where you first tried to sign in",
+    re.IGNORECASE,
+)
+VERIFICATION_CODE = re.compile(r"(?m)^\s*(\d{6})\s*$")
+
+
+def verification_code(text):
+    """The 6-digit code a magic-link page shows, or "" when there is none."""
+    if not isinstance(text, str) or not VERIFICATION_PAGE.search(text):
+        return ""
+    found = VERIFICATION_CODE.findall(text)
+    return found[0] if found else ""
 
 # native_login_launch env: a full sign-in link, no browser, no API-key mode.
 LOGIN_ENV = {
@@ -778,6 +797,14 @@ class DevTools:
         if result.get("errorText"):
             raise OSError("Navigation failed")
 
+    def screenshot(self):
+        """One PNG of what the guest browser shows (for the operator's preview)."""
+        result = self.call("Page.captureScreenshot", format="png")
+        data = result.get("data")
+        if not isinstance(data, str):
+            raise OSError("DevTools screenshot failed")
+        return base64.b64decode(data, validate=True)
+
     def press_enter(self):
         for kind in ("keyDown", "keyUp"):
             self.call(
@@ -830,8 +857,11 @@ const fill = (el, value) => {
 
 _SUBMIT_WORDS = (
     r"/^(continue|next|log ?in|sign ?in|send|submit|verify|confirm|"
-    r"continue with email|继续|下一步|登录|发送|提交|验证|确定)/i"
+    r"continue with e-?mail|继续|下一步|登录|发送|提交|验证|确定)/i"
 )
+# "Continue with Google" / "Continue with SSO" are other sign-in methods: the
+# email field we just filled belongs to the email button, not to those.
+_SUBMIT_NOT = r"/(google|apple|sso|saml|github|microsoft|okta|facebook|passkey|""magic link)/i"
 _AUTHORIZE_WORDS = (
     r"/(authorize|authorise|allow|approve|grant|accept|consent|"
     r"授权|允许|同意)/i"
@@ -1055,6 +1085,8 @@ class BrowserSession:
         self.process = None
         self.devtools = None
         self.closed = False
+        self.authorize_url = ""
+        self.login_email = ""
 
     # -- lifecycle -----------------------------------------------------
     def launch(self):
@@ -1185,16 +1217,27 @@ class BrowserSession:
     # -- the flow ------------------------------------------------------
     def start(self, url, email):
         """Open the authorize page and submit the owner's email address."""
+        self.authorize_url = url
+        self.login_email = email
         self.launch()
         self._navigate(url)
         outcome = self._submit_email(email)
-        if outcome == "submitted":
-            return
+        if outcome == "absent":
+            raise LoginError(
+                "未能在 Claude 登录页找到邮箱输入框（" + self.describe() + "）。"
+            )
+        # The click alone is not proof: wait until the page actually offers
+        # the mail-link / code step. Jumping on to `awaiting_code` too early
+        # would look like the mail was sent when it never was.
+        deadline = time.monotonic() + AWAITING_PAGE_WAIT
+        while time.monotonic() < deadline:
+            if self._awaiting_page():
+                return
+            time.sleep(0.8)
         page = self.page()
-        if self._code_field() or AWAITING_TEXT.search(page.get("text", "")):
-            return
+        snippet = str(page.get("text") or "").strip().replace("\n", " ")[:200]
         raise LoginError(
-            "未能在 Claude 登录页找到邮箱输入框（" + self.describe() + "）。"
+            "提交邮箱后页面没有进入「查看邮件」步骤（" + self.describe() + "）：" + snippet
         )
 
     def apply(self, kind, value):
@@ -1219,6 +1262,7 @@ class BrowserSession:
     def wait_for_code(self, deadline):
         """Follow the consent step until platform.claude.com shows the code."""
         clicks = 0
+        used_code = False
         while time.monotonic() < deadline and not self.closed:
             page = self.page()
             code = login_auth_code(page.get("url", ""))
@@ -1227,11 +1271,34 @@ class BrowserSession:
             code = page_reference(page.get("text", ""))
             if code:
                 return code
+            # A magic link may answer with a one-time code that belongs on the
+            # page that sent the mail ("Use verification code to continue").
+            if not used_code:
+                one_time = verification_code(page.get("text", ""))
+                if one_time and self._use_verification_code(one_time):
+                    used_code = True
+                    continue
             if clicks < 4 and self._authorize(page):
                 self.devtools.evaluate(_click_script(_AUTHORIZE_WORDS, _DENY_WORDS))
                 clicks += 1
             time.sleep(0.6)
         return ""
+
+    def _use_verification_code(self, code):
+        """Type the mail's one-time code on the authorize page that sent it."""
+        if not self.authorize_url or self.devtools is None:
+            return False
+        try:
+            self._navigate(self.authorize_url)
+        except LoginError:
+            return False
+        filled = self.devtools.evaluate(_code_script(code))
+        if filled != "filled":
+            return False
+        time.sleep(0.3)
+        if self.devtools.evaluate(_click_script(_SUBMIT_WORDS)) == "none":
+            self.devtools.press_enter()
+        return True
 
     def describe(self):
         """What the owner would see, for an error that has to be actionable."""
@@ -1241,6 +1308,30 @@ class BrowserSession:
             return "页面不可用"
         title = page.get("title") or "无标题"
         return f"{title} · {page.get('url') or '未知地址'}"
+
+    def screenshot(self):
+        """PNG bytes of the browser's current view, or None when unavailable."""
+        if self.devtools is None:
+            return None
+        try:
+            return self.devtools.screenshot()
+        except (OSError, ValueError):
+            return None
+
+    def diagnose(self):
+        """A bounded description of the page for the operator (never a credential)."""
+        try:
+            page = self.page()
+        except (OSError, LoginError):
+            return None
+        text = str(page.get("text") or "")[:1200]
+        return {
+            "title": str(page.get("title") or "")[:200],
+            "url": str(page.get("url") or "")[:600],
+            "fields": [str(x)[:80] for x in (page.get("fields") or [])][:12],
+            "buttons": [str(x)[:80] for x in (page.get("buttons") or [])][:24],
+            "text": text,
+        }
 
     # -- page helpers --------------------------------------------------
     def _navigate(self, url, wait=25):
@@ -1289,16 +1380,28 @@ class BrowserSession:
         return False
 
     def _submit_email(self, email):
+        """Fill the email and press its own button; wait for the mail step."""
         deadline = time.monotonic() + EMAIL_SUBMIT_WAIT
         while time.monotonic() < deadline:
             with contextlib.suppress(OSError):
                 if self.devtools.evaluate(_email_script(email)) == "filled":
                     time.sleep(0.4)
-                    if self.devtools.evaluate(_click_script(_SUBMIT_WORDS)) == "none":
+                    clicked = self.devtools.evaluate(
+                        _click_script(_SUBMIT_WORDS, _SUBMIT_NOT)
+                    )
+                    if clicked == "none":
                         self.devtools.press_enter()
                     return "submitted"
             time.sleep(0.6)
         return "absent"
+
+    def _awaiting_page(self):
+        """True once the page really shows the mail-link / code step."""
+        with contextlib.suppress(OSError, LoginError):
+            page = self.page()
+            if self._code_field() or AWAITING_TEXT.search(page.get("text", "")):
+                return True
+        return False
 
 
 # -- the login of one guest HOME -------------------------------------------
@@ -1373,8 +1476,22 @@ class Login:
                 reply["hint"] = self.hint
             if self.message:
                 reply["message"] = self.message
+            session = self.session
+            phase = self.phase
+        if session is not None and phase not in (IDLE, DONE):
+            with contextlib.suppress(OSError, LoginError, ValueError):
+                page = session.diagnose()
+                if page is not None:
+                    reply["page"] = page
         reply.update(self.status())
         return reply
+
+    def screenshot(self):
+        """The guest browser's screen as PNG bytes (None when no session)."""
+        session = self.session
+        if session is None:
+            return None
+        return session.screenshot()
 
     def submit(self, raw):
         """Apply the pasted mail link, verification code or `code#state`."""
@@ -1500,7 +1617,11 @@ class Login:
             self.phase = ERROR
             self.message = message
             self.hint = HINT_FALLBACK if keep_process else ""
-            session, self.session = self.session, None
+            # keep_process means the owner may still finish by hand: keep the
+            # browser alive so the page stays visible (diagnostics/screenshot).
+            session = None if keep_process else self.session
+            if not keep_process:
+                self.session = None
         if session is not None:
             with contextlib.suppress(Exception):
                 session.close()

@@ -20,7 +20,7 @@ INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/respon
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 ROUTES = {
-    "GET": re.compile(r"/v1/(?:runtime|models|slots|sessions|usage|overview|login)"),
+    "GET": re.compile(r"/v1/(?:runtime|models|slots|sessions|usage|overview|login(?:/screenshot)?)"),
     "POST": re.compile(
         r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code)"
     ),
