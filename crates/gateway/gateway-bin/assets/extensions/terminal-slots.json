@@ -11,6 +11,7 @@
     {"method":"GET","path":"/api/panel/terminal-slots/:id/login","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/login","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/login/code","group":"panel","status":"ported"},
+    {"method":"POST","path":"/api/panel/terminal-slots/:id/login/cancel","group":"panel","status":"ported"},
     {"method":"POST","path":"/api/panel/terminal-slots/:id/ticket","group":"panel","status":"ported"},
     {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/runtime","group":"panel","status":"ported"},
     {"method":"GET","path":"/api/panel/terminal-slots/:id/v1/models","group":"panel","status":"ported"},

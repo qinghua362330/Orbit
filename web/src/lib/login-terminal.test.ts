@@ -4,6 +4,7 @@ import {
   formatTerminalCloseNote,
   loginAuthCode,
   loginAuthUrl,
+  loginMailCode,
   parseTerminalFrame,
   reconnectTerminalSocket,
 } from './login-terminal'
@@ -477,5 +478,141 @@ describe('login terminal shortcuts', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('Claude login email paste', () => {
+  const prefix = 'https://claude.ai/magic-link#'
+  const part = 'Aa_-.~+/=0123456789'
+  const first = prefix + part
+  const full = first + ':' + 'a'.repeat(128)
+  it('extracts one complete one- or two-part link, never its legal prefix', () => {
+    for (const link of [
+      first,
+      full,
+      prefix + 'a'.repeat(16),
+      prefix + 'b'.repeat(1024) + ':' + 'c'.repeat(1024),
+    ]) {
+      expect(loginMailCode(link)).toBe(link)
+      expect(
+        loginMailCode('Sign in to Claude\n' + link + '\nExpires shortly.')
+      ).toBe(link)
+      expect(loginMailCode('Log in: <' + link + '>')).toBe(link)
+      expect(loginAuthCode(link)).toBe('')
+    }
+  })
+  it('reads a real anchor only, without a DOM or issuing resource requests', () => {
+    const rich =
+      '<!--StartFragment--><p><img src="https://image.invalid/x">' +
+      '<A data-href="https://untrusted.invalid/" title="x > y" HREF = \'' +
+      full +
+      '\' target="_blank">Log in</A></p><!--EndFragment-->'
+    expect(loginMailCode('Log in', rich)).toBe(full)
+    expect(loginMailCode('', rich)).toBe(full)
+    expect(loginMailCode(full, rich)).toBe(full)
+    expect(loginMailCode('Log in', '<a href=' + full + '>Log in</a>')).toBe(
+      full
+    )
+    expect(
+      loginMailCode('Log in', '<a data-href="' + full + '">Log in</a>')
+    ).toBe('')
+    expect(
+      loginMailCode('', '<a title=\'href="' + full + '"\'>Log in</a>')
+    ).toBe('')
+    expect(loginMailCode('', '<!--<a href="' + full + '">comment</a>-->')).toBe(
+      ''
+    )
+    expect(
+      loginMailCode('', '<script><a href="' + full + '">hidden</a></script>')
+    ).toBe('')
+  })
+  it('ignores exact first-party footers without accepting redirects', () => {
+    const rich = '<a href="' + full + '">Log in</a>'
+    const footer = 'https://www.anthropic.com/legal/privacy'
+    expect(loginMailCode(full + '\n' + footer)).toBe(full)
+    expect(
+      loginMailCode('', rich + '<a href="' + footer + '">Privacy</a>')
+    ).toBe(full)
+    expect(loginMailCode(footer)).toBe('')
+    expect(loginMailCode(full + '\n' + footer + '?next=elsewhere')).toBe('')
+    expect(loginMailCode(full + '\nhttps://claude.ai/login')).toBe('')
+  })
+  it('rejects other URLs, mixed representations, lookalikes and duplicate targets', () => {
+    const more = prefix + 'f'.repeat(16)
+    for (const bad of [
+      first + '\n' + more,
+      first + '\nVerification code: 123456',
+      first + '\nhttps://example.org',
+      'http://claude.ai/magic-link#' + part,
+      'https://claude.ai.evil.test/magic-link#' + part,
+      'https://user@claude.ai/magic-link#' + part,
+      'https://claude.ai:443/magic-link#' + part,
+      'https://elsewhere.invalid/redirect?url=' + full,
+      'https://CLAUDE.AI/magic-link#' + part,
+      'https://claude.ai/magic-link?x=y#' + part,
+      'https://claude.ai/oauth/authorize?state=abc',
+      'https://platform.claude.com/oauth/code/callback?code=x&state=y',
+      'abc#state',
+      prefix + 'x'.repeat(15),
+      prefix + 'x'.repeat(1025),
+      first + ':' + 'y'.repeat(15),
+      first + ':' + 'y'.repeat(1025),
+      first + ':',
+      full + ':' + part,
+      full + '%20',
+      full + '?q=1',
+      full + '!',
+      full + '&amp;',
+      full + '…',
+      full + '\u200B',
+      '\u202E' + full,
+      'x'.repeat(256 * 1024) + '\n' + full,
+    ])
+      expect(loginMailCode(bad)).toBe('')
+    const rich = '<a href="' + full + '">Log in</a>'
+    expect(loginMailCode(more, rich)).toBe('')
+    expect(loginMailCode('123456', rich)).toBe('')
+    expect(
+      loginMailCode('', '<a href="' + first + '" href="' + full + '">go</a>')
+    ).toBe('')
+    expect(loginMailCode('', rich + '<a href="' + more + '">other</a>')).toBe(
+      ''
+    )
+    expect(
+      loginMailCode('', '<a href="https://untrusted.invalid/">' + full + '</a>')
+    ).toBe('')
+  })
+  it('accepts only a standalone six-digit code or one with verification context', () => {
+    for (const sample of [
+      ' 003415\n',
+      'Your verification code is 003415.',
+      'Verification code:\n003415',
+      'Your sign-in code: 003415',
+      '003415 is your verification code',
+      'OTP: 003415',
+      '您的登录验证码为：003415',
+      '驗證碼：003415',
+      'Use this code to sign in: 003415',
+    ])
+      expect(loginMailCode(sample)).toBe('003415')
+    expect(
+      loginMailCode('', '<b>Verification code:</b><span>003415</span>')
+    ).toBe('003415')
+    for (const bad of [
+      '01234',
+      '1234567',
+      '订单号 123456',
+      'Postal code: 123456',
+      '123456 and 000000',
+      '验证码：123456\n备用码 001122',
+      'code#123456',
+      'Verification code: x123456',
+      'Verification code: 123456abc',
+      'OTP 1-23456',
+      '202412 is your invoice number. Verification code follows later.',
+      'Verification code: 201991 https://phish.invalid/',
+      '验证码：１２３４５６',
+    ])
+      expect(loginMailCode(bad)).toBe('')
   })
 })

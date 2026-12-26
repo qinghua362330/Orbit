@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from archive import Archive
-from browserlogin import Login
+from browserlogin import Login, UNMANAGED
 from meter import UsageLedger
 from official import CLI_SHA, CLI_VERSION, IntegrityError, OfficialCLI
 from openai_compat import Adapter
@@ -104,6 +104,7 @@ class Gateway(ThreadingHTTPServer):
         meter_path=None,
         history_dir=None,
         official=None,
+        expected_proxy=UNMANAGED,
     ):
         if not users or not all(isinstance(k, str) and k for k in users):
             raise ValueError("Missing local key")
@@ -122,7 +123,12 @@ class Gateway(ThreadingHTTPServer):
         self.deepseek_key = deepseek_key
         # The owner's native Claude Code login runs in this guest's own browser
         # and lives in the guest HOME. Only one may be outstanding at a time.
-        self.login = Login(official=official)
+        self.login_epoch = 0
+        self.login = Login(
+            official=official,
+            expected_proxy=expected_proxy,
+            on_confirmed=self._refresh_signed_in_standby,
+        )
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
@@ -331,6 +337,8 @@ class Gateway(ThreadingHTTPServer):
                 slot.cooling = self.retiring.pop(slot.id, None)
                 slot.reserved = preparing
                 slot.standby = standby
+                if standby:
+                    slot.login_epoch = self.login_epoch
             slot.started = now
             if not slot.prefix:
                 slot.affinity = req.affinity
@@ -394,6 +402,11 @@ class Gateway(ThreadingHTTPServer):
                         slot, "waiting_tool" if slot.pending else "ready"
                     )
             self.running.discard(slot)
+            if slot.standby and slot.login_epoch != self.login_epoch:
+                # A blank process was still initializing during sign-in.
+                self._retire(slot)
+                self._schedule_standby()
+                return
             slot.warming = False
             slot.deadline = time.monotonic() + (
                 self.timeout_tools if slot.pending else 1800
@@ -453,6 +466,18 @@ class Gateway(ThreadingHTTPServer):
         except BaseException:
             self.drop(slot)
             raise
+
+    def _refresh_signed_in_standby(self):
+        """After the CLI confirms, retire only blank automatic workers."""
+        with self.lock:
+            if self.closing:
+                return
+            self.login_epoch += 1
+            for slot in list(self.saved.values()):
+                if slot.standby and not slot.turns and not slot.pending:
+                    self._retire(slot)
+            self.refresh_after = 0
+            self._schedule_standby()
 
     def enable_resident(self, owner):
         if self.users != {owner}:
@@ -704,15 +729,38 @@ class Gateway(ThreadingHTTPServer):
         for s in stale:
             s.close()
 
-    def login_request(self, path, raw):
-        """The owner's own Claude Code login. No mail link or code is logged."""
-        body = json.loads(raw or b"{}", parse_constant=_invalid_number)
+    def login_request(self, path, raw=None):
+        """Only a native, single-owner guest may start a login."""
+        if self.mode != "live":
+            raise Failure(404, "Login is only available on native slots")
+        if raw is None:
+            return self.login.state()
+
+        def unique_object(pairs):
+            data = dict(pairs)
+            if len(data) != len(pairs):
+                raise ValueError("Duplicate key")
+            return data
+
+        try:
+            body = json.loads(
+                raw, object_pairs_hook=unique_object, parse_constant=_invalid_number
+            )
+        except (ValueError, RecursionError):
+            raise Failure(400, "Invalid login request") from None
         check(isinstance(body, dict), "Expected object")
         if path == "/v1/login":
-            check(set(body) == {"email"}, "Provide only the account email")
-            return self.login.start(body["email"])
-        check(set(body) == {"code"}, "Provide only the mail link or code")
-        return self.login.submit(body["code"])
+            check(
+                set(body) == {"email"}
+                or (set(body) == {"email", "browser"} and body["browser"] is True),
+                "Provide the account email",
+            )
+            return self.login.start(body["email"], browser="browser" in body)
+        if path == "/v1/login/cancel":
+            check(set(body) == {"attempt"}, "Invalid cancellation")
+            return self.login.cancel(body["attempt"])
+        check(set(body) == {"code", "attempt"}, "Missing login attempt or code")
+        return self.login.submit(body["code"], body["attempt"])
 
     def server_close(self):
         with self.lock:
@@ -861,7 +909,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/login":
                 # Whether a login is pending, the URL the owner must open and
                 # what the official CLI itself reports for this guest HOME.
-                return self.send_data(self.server.login.state())
+                check(self.path == path, "Unexpected login query")
+                return self.send_data(self.server.login_request(path))
             if path in ("/v1/usage", "/v1/overview"):
                 params = parse_qs(self.path.partition("?")[2])
                 try:
@@ -967,6 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/v1/slots",
                 "/v1/login",
                 "/v1/login/code",
+                "/v1/login/cancel",
             ):
                 raise Failure(404, "Unknown path")
             check(
@@ -974,14 +1024,18 @@ class Handler(BaseHTTPRequestHandler):
                 and len(self.headers.get_all("Content-Length", [])) == 1,
                 "Single Content-Length required",
             )
-            if path in ("/v1/login", "/v1/login/code"):
+            if path in ("/v1/login", "/v1/login/code", "/v1/login/cancel"):
                 # A login is never an inference request: no selector, no slot,
                 # no prewarmed terminal and no metering.
+                check(self.path == path, "Unexpected login query")
                 size = int(self.headers.get("Content-Length", "0"))
-                if size > 4096:
-                    raise Failure(413, "Request exceeds 4 KiB")
-                raw = self.rfile.read(size) if size else b""
+                check(size > 0, "Missing login request")
+                if size > (32768 if path == "/v1/login/code" else 4096):
+                    raise Failure(413, "Login request too large")
+                raw = self.rfile.read(size)
                 return self.send_data(self.server.login_request(path, raw))
+            if self.server.mode == "live":
+                self.server.login.check_ready()
             identity, affinity = selectors(self.headers, owner)
             size = int(self.headers.get("Content-Length", "0"))
             limit = 4 if path in ("/v1/sessions", "/v1/slots") else 32
@@ -1134,6 +1188,7 @@ def start_gateway(
     meter_path=None,
     history_dir=None,
     official=None,
+    expected_proxy=UNMANAGED,
 ):
     server = Gateway(
         users,
@@ -1144,6 +1199,7 @@ def start_gateway(
         meter_path,
         history_dir,
         official=official,
+        expected_proxy=expected_proxy,
     )
     threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
@@ -1314,6 +1370,7 @@ def main(*, managed_listener=None):
             if args.managed
             else None,
             official=official,
+            expected_proxy=proxy_url if args.managed else UNMANAGED,
         )
     except OSError:
         if mock:

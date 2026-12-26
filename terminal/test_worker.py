@@ -92,7 +92,10 @@ class WorkerTest(unittest.TestCase):
     def request(
         self, method, path=ROOT, body=None, *, admin=True, headers=(), host=None
     ):
-        data = b"" if body is None else json.dumps(body).encode()
+        if isinstance(body, bytes):
+            data = body
+        else:
+            data = b"" if body is None else json.dumps(body).encode()
         with closing(
             http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         ) as conn:
@@ -108,7 +111,11 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(res.getheader("Cache-Control"), "no-store")
                 self.assertIsNone(res.getheader("X-Conversation-ID"))
                 self.assertIsNone(res.getheader("X-Claude-Code-Session-ID"))
-                self.assertIn(res.getheader("X-Session-ID"), (None, SESSION))
+                if "/v1/login" in path:
+                    self.assertIsNone(res.getheader("X-Session-ID"))
+                    self.assertIsNone(res.getheader("X-Request-ID"))
+                else:
+                    self.assertIn(res.getheader("X-Session-ID"), (None, SESSION))
                 raw = res.read()
                 self.assertFalse(self.server.token.encode() in raw)
                 self.assertFalse(UPSTREAM.encode() in raw)
@@ -410,31 +417,120 @@ class WorkerTest(unittest.TestCase):
 
     def test_login_routes_reach_the_guest_without_a_conversation_selector(self):
         self.finish(self.reserve())
-        prefix = ROOT + "/slot/v1/login"
+        self.finish(self.reserve("second"))
+        attempt = "0123456789abcdef" * 2
+        cases = [
+            ("GET", "", None),
+            ("POST", "", {"email": ""}),
+            ("POST", "", {"email": "owner@example.test"}),
+            ("POST", "/code", {"code": "oauth-code#state"}),
+            ("POST", "", {"email": "owner@example.test", "browser": True}),
+            ("POST", "/code", {"code": "123456", "attempt": attempt}),
+            ("POST", "/cancel", {"attempt": attempt}),
+        ]
         self.assertEqual(self.guest.calls, [])
-        self.assertEqual(self.expect(200, "GET", prefix), {})
-        self.assertEqual(self.expect(200, "POST", prefix, {}), {})
-        self.assertEqual(
-            self.expect(200, "POST", prefix + "/code", {"code": "oauth-code#state"}),
-            {},
-        )
-        self.expect(404, "GET", prefix + "/code")
-        self.expect(404, "POST", prefix + "/code/extra", {})
-        self.assertEqual(
-            [call[:2] for call in self.guest.calls],
-            [
-                ("GET", "/v1/login"),
-                ("POST", "/v1/login"),
-                ("POST", "/v1/login/code"),
-            ],
-        )
-        self.assertEqual(json.loads(self.guest.calls[-1][3]), {"code": "oauth-code#state"})
-        for _, _, headers, _ in self.guest.calls:
-            self.assertEqual(
-                headers["x-api-key"], self.registry.select("slot").spec["key"]
+        for slot in ("slot", "slot2"):
+            prefix = ROOT + f"/{slot}/v1/login"
+            for method, action, payload in cases:
+                result = self.expect(
+                    200,
+                    method,
+                    prefix + action,
+                    payload,
+                    headers=[("Cookie", "unused"), ("Authorization", "Bearer ignored")],
+                )
+                self.assertEqual(result, {})
+                verb, path, headers, body = self.guest.calls[-1]
+                self.assertEqual((verb, path), (method, "/v1/login" + action))
+                self.assertEqual(json.loads(body) if body else None, payload)
+                self.assertTrue(headers["x-api-key"] == self.registry.select(slot).spec["key"])
+                for name in ("X-Slot-Admin", "Cookie", "Authorization", "X-Session-ID"):
+                    self.assertNotIn(name, headers)
+        self.assertEqual(len(self.guest.calls), 2 * len(cases))
+
+    def test_login_rejects_wrong_authority_routes_and_session_selectors(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/login"
+        attempt = "a" * 32
+        key = self.registry.select("slot").spec["key"]
+        for method, action, payload in (
+            ("GET", "", None),
+            ("POST", "", {"email": ""}),
+            ("POST", "/code", {"code": "123456", "attempt": attempt}),
+            ("POST", "/cancel", {"attempt": attempt}),
+        ):
+            route = prefix + action
+            self.expect(
+                401, method, route, payload, admin=False,
+                headers=[("X-Api-Key", key), ("Authorization", "Bearer " + key)],
             )
-            self.assertNotIn("X-Slot-Admin", headers)
-            self.assertNotIn("X-Session-ID", headers)
+            self.expect(
+                403, method, route, payload, headers=[("Origin", "https://other.test")]
+            )
+            self.expect(
+                400, method, route, payload, headers=[("X-Session-ID", SESSION)]
+            )
+            self.expect(400, method, route + "?session=" + SESSION, payload)
+            self.expect(404, "DELETE", route)
+        for action in ("/code", "/cancel"):
+            self.expect(404, "GET", prefix + action)
+            self.expect(404, "POST", prefix + action + "/extra", {})
+            self.expect(404, "POST", prefix + action + "/", {})
+        self.assertEqual(self.guest.calls, [])
+
+    def test_login_rejects_ambiguous_requests_before_contacting_the_guest(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/login"
+        email = "owner@example.test"
+        attempt = "a" * 32
+        cases = [
+            ("", {}),
+            ("", {"email": "", "browser": True}),
+            ("", {"email": "invalid", "browser": True}),
+            ("", {"email": email, "browser": False}),
+            ("", {"email": email, "browser": 1}),
+            ("", {"email": email, "browser": None}),
+            ("", {"email": email, "slot": "slot2"}),
+            ("", b'{"email":"","email":"owner@example.test"}'),
+            ("/code", {"code": "fixture", "slot": "slot2"}),
+            ("/code", br'{"code":"fixture","co\u0064e":"other"}'),
+            ("/cancel", {"attempt": attempt, "code": "fixture"}),
+            ("/cancel", {}),
+            ("/cancel", [attempt]),
+        ]
+        for bad in (None, True, 12, "", " ", "x\n", "é", "x\x7f", "a" * 4097):
+            cases.append(("/code", {"code": bad}))
+        for bad in (None, True, 12, "", "A" * 32, "f" * 31, "a" * 33, "x" * 32):
+            cases.append(("/cancel", {"attempt": bad}))
+            cases.append(("/code", {"attempt": bad, "code": "fixture"}))
+        for action, body in cases:
+            result = self.expect(400, "POST", prefix + action, body)
+            error = json.dumps(result)
+            for secret in (email, "fixture", attempt):
+                self.assertNotIn(secret, error)
+        self.assertEqual(self.guest.calls, [])
+        raw = b'{"code":"' + br"\u0061" * 4096 + b'","attempt":"' + attempt.encode() + b'"}'
+        self.expect(200, "POST", prefix + "/code", raw)
+        self.assertEqual(self.guest.calls[-1][3], raw)
+        self.expect(413, "POST", prefix + "/code", raw + b" " * 8192)
+        self.assertEqual(len(self.guest.calls), 1)
+
+    def test_login_guest_error_cannot_echo_credentials_or_headers(self):
+        self.finish(self.reserve())
+
+        def echo_error(handler):
+            raw = handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(409)
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.send_header("X-Request-ID", "fixture-only-code")
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        with patch.object(Guest, "do_POST", echo_error):
+            result = self.expect(
+                409, "POST", ROOT + "/slot/v1/login/code", {"code": "fixture-only-code"}
+            )
+        self.assertNotIn("fixture-only-code", json.dumps(result))
 
     def test_unknown_guest_paths_and_ambiguous_session_headers_stop_at_worker(self):
         self.finish(self.reserve())

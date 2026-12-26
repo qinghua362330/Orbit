@@ -50,7 +50,7 @@ cp -R web/dist "$ROOT/release/web/"
 mkdir -p "$ROOT/release/terminal/slot"
 cp terminal/*.py "$ROOT/release/terminal/"
 cp -R terminal/vendor "$ROOT/release/terminal/"
-cp terminal/slot/official.py "$ROOT/release/terminal/slot/"
+cp terminal/slot/official.py terminal/slot/proxyenv.py "$ROOT/release/terminal/slot/"
 ```
 
 `VITE_TERMINAL_KVM=1` 打开目标节点和运行形态选择。原版命令行程序由使用者通过授权渠道准备。`terminal/verify_release.py` 以 GnuPG 复核仓库中的官方签名清单，随后用清单核对实际文件。示例中 `CLAUDE_LINUX_X64` 指向准备好的 Linux x64 程序。只复制程序本身。
@@ -228,7 +228,7 @@ map $http_upgrade $connection_upgrade {
 2. 从节点操作栏或 Claude 列表新建槽，选择目标机器。页面通过 `GET /api/panel/cluster/nodes` 读取已登记的节点。远端预检调用 `POST /api/panel/cluster/nodes/<id>/preflight`，携带 `{"kernel":"orbit-terminal","runtime_type":"docker"}` 或对应的 `"kvm"`。不需要老式虚拟机镜像预置步骤。上文路径以网关为基准，外部访问加 `/orbit`。
 3. 本机默认选 Docker。KVM 只在探测通过的节点上启用。本机要求 `GET /api/panel/vms/create-options` 返回 `kvm.ok=true` 和 `kvm.accel="kvm"`。登记机器需有可访问的 `/dev/kvm`，云主机还需支持嵌套虚拟化。来宾默认 3 GiB 内存、2 核、12 GiB 磁盘，另预留约 640 MiB 运行开销。KVM 使用独立 Linux 内核，Docker 共享宿主内核。
 4. 先用「离线演示」验证本机 Docker、登记机器的 Docker 和 KVM。新建提交到 `POST /api/panel/vms/create`，使用 `name`、`mode`、`runtime_type`，远端加已登记的 `node_id`。仅 KVM 可加 `machine`，如 `{"memory":"3g","vcpus":2,"disk_gb":12}`。首次传包和引导可能需要数分钟。确认列表中的节点、运行形态和槽位编号正确，KVM 在就绪时应报告 `kvm_enabled=true`。核对 API 流式响应、用量、会话恢复、终端断开和停止后重启。
-5. 原版模式 `native` 的「已就绪」只表示启动和完整性检查通过。请在该槽终端使用原版 Claude Code 登录。`deepseek` 模式还需提供 `upstream_key`，停止后重启须重新填写。只接入本人或已获明确授权的账户。
+5. 原版模式 `native` 的「已就绪」只表示启动和完整性检查通过。请在槽位详情的「Claude Code 授权」中登录，或在该槽终端使用原版 Claude Code 登录。邮箱快捷登录要求新来宾镜像通过浏览器沙箱检查，详见 [槽内授权](../../terminal/kvm/README.md#槽内授权)。`deepseek` 模式还需提供 `upstream_key`，停止后重启须重新填写。只接入本人或已获明确授权的账户。
 
 ### 异常与回退
 

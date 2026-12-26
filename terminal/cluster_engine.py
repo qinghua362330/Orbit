@@ -452,6 +452,8 @@ class Guest:
                 [
                     "--user",
                     "32271:32271",
+                    "--shm-size",
+                    "256m",
                     "--tmpfs",
                     "/tmp:rw,exec,nosuid,nodev,size=768m,mode=1777",
                 ]

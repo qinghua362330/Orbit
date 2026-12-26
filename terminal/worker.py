@@ -17,15 +17,64 @@ from fleet import Fleet, Invalid
 LIMIT = 4 * 1024 * 1024
 INFERENCE_LIMIT = 32 * 1024 * 1024
 INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
+LOGIN_PATHS = frozenset({"/v1/login", "/v1/login/code", "/v1/login/cancel"})
+LOGIN_CODE_BODY = 32 * 1024  # Includes JSON escaping for 4096 ASCII characters.
+LOGIN_ATTEMPT = re.compile(r"[0-9a-f]{32}")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 ROUTES = {
     "GET": re.compile(r"/v1/(?:runtime|models|slots|sessions|usage|overview|login)"),
     "POST": re.compile(
-        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code)"
+        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel)"
     ),
     "DELETE": re.compile(r"/v1/(?:sessions|slots)/[a-f0-9-]{36}"),
 }
+
+
+def check_login_body(path, raw):
+    """Only pass the guest one unambiguous login action, never a slot selector."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise Invalid(400, "登录请求包含重复字段。")
+        return result
+
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(data, dict):
+        raise Invalid(400, "登录请求格式无效。")
+    if "attempt" in data and not (
+        isinstance(data["attempt"], str) and LOGIN_ATTEMPT.fullmatch(data["attempt"])
+    ):
+        raise Invalid(400, "登录标识无效。")
+    if path == "/v1/login/cancel":
+        valid = set(data) == {"attempt"}
+    elif path == "/v1/login/code":
+        code = data.get("code")
+        valid = (
+            set(data) in ({"code"}, {"code", "attempt"})
+            and isinstance(code, str)
+            and len(code) <= 4096
+            and code.isascii()
+            and code.isprintable()
+            and bool(code.strip())
+        )
+    else:
+        email = data.get("email")
+        manual = set(data) == {"email"}
+        valid = (
+            (manual or (set(data) == {"email", "browser"} and data["browser"] is True))
+            and isinstance(email, str)
+            and len(email) <= 320
+            and (
+                (manual and not email)
+                or (
+                    email.isprintable()
+                    and re.fullmatch(r"""[^\s@<>"']+@[^\s@.<>"']+(?:\.[^\s@.<>"']+)+""", email)
+                )
+            )
+        )
+    if not valid:
+        raise Invalid(400, "登录请求格式无效。")
 
 
 def session_header(headers, inference):
@@ -346,8 +395,19 @@ class Handler(BaseHTTPRequestHandler):
                 "turn_timeout_seconds": 900,
             }
             return self.reply(info)
-        limit = INFERENCE_LIMIT if path in INFERENCE_PATHS else LIMIT
-        data = self.body(limit) if self.command == "POST" else None
+        login = path in LOGIN_PATHS
+        if login:
+            if query or selector:
+                raise Invalid(400, "登录请求不能携带查询参数或会话标识。")
+            if self.command == "POST":
+                data = self.body(LOGIN_CODE_BODY if path == "/v1/login/code" else 4096)
+                check_login_body(path, data)
+            else:
+                self.body(0)
+                data = None
+        else:
+            limit = INFERENCE_LIMIT if path in INFERENCE_PATHS else LIMIT
+            data = self.body(limit) if self.command == "POST" else None
         headers = {
             "x-api-key": m.spec["key"],
             "Content-Type": "application/json",
@@ -358,9 +418,12 @@ class Handler(BaseHTTPRequestHandler):
             m.connection(http=True) as pool,
             pool.response(self.command, target, data, headers) as response,
         ):
+            if login and not 200 <= response.status < 300:
+                # Login errors must not echo the guest's diagnostics or input.
+                raise Invalid(response.status, "未能完成槽内登录操作。")
             self.send_response(response.status)
             sessions = response.headers.get_all("X-Session-ID", [])
-            if len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
+            if not login and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
                 self.send_header("X-Session-ID", sessions[0])
             for k in (
                 "Content-Type",
@@ -368,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
                 "X-Request-ID",
                 "X-Accel-Buffering",
             ):
-                if k in response.headers:
+                if k in response.headers and not (login and k == "X-Request-ID"):
                     self.send_header(k, response.headers[k])
             self.end_headers()
             # read1 returns the first available bytes, even for a single

@@ -41,6 +41,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Get, "/api/panel/terminal-slots/:id/login"),
     (Method::Post, "/api/panel/terminal-slots/:id/login"),
     (Method::Post, "/api/panel/terminal-slots/:id/login/code"),
+    (Method::Post, "/api/panel/terminal-slots/:id/login/cancel"),
     (Method::Post, "/api/panel/terminal-slots/:id/ticket"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/runtime"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/models"),
@@ -363,6 +364,10 @@ mod tests {
         for (method, path) in [
             ("GET", ROOT),
             ("POST", ROOT),
+            ("GET", "/api/panel/terminal-slots/slot/login"),
+            ("POST", "/api/panel/terminal-slots/slot/login"),
+            ("POST", "/api/panel/terminal-slots/slot/login/code"),
+            ("POST", "/api/panel/terminal-slots/slot/login/cancel"),
             ("GET", "/api/panel/terminal-slots/slot/ws"),
         ] {
             let req = Request::builder()
@@ -374,6 +379,64 @@ mod tests {
                 .unwrap();
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn login_rejects_foreign_writes_and_non_admin_keys_before_reading_input() {
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "test-only-key")])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .extension(Arc::new(TerminalPanel))
+        .build();
+        let same = "http://127.0.0.1:8787";
+        let denied = StatusCode::FORBIDDEN;
+        let invalid = StatusCode::BAD_REQUEST;
+        for (kind, role, origin, expected) in [
+            (AuthKind::Managed, "admin", same, denied),
+            (AuthKind::Integration, "admin", same, denied),
+            (AuthKind::Session, "user", same, denied),
+            (AuthKind::Session, "admin", "https://other.test", denied),
+            (AuthKind::Session, "admin", "", denied),
+            (AuthKind::Session, "admin", same, invalid),
+            (AuthKind::Master, "admin", same, invalid),
+        ] {
+            let path = "/api/panel/terminal-slots/slot/login/cancel";
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8787");
+            if !origin.is_empty() {
+                request = request.header(header::ORIGIN, origin);
+            }
+            // Even an authorized request stops before opening a worker connection.
+            let req = request
+                .body(Body::from(r#"{"attempt":"fixture-only-invalid"}"#))
+                .unwrap();
+            let meta = RequestMeta {
+                method: "POST".to_owned(),
+                raw_url: path.to_owned(),
+                path: path.to_owned(),
+                search: String::new(),
+                headers: NodeHeaders::from_header_map(req.headers()),
+                remote_addr: Some("127.0.0.1".to_owned()),
+                encrypted: false,
+            };
+            let auth = AuthContext {
+                kind,
+                role: Some(role.to_owned()),
+                ..AuthContext::master()
+            };
+            let res = panel(State(state.clone()), Extension(auth), Extension(meta), req)
+                .await
+                .unwrap_err();
+            assert_eq!(res.status(), expected);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            let raw = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("fixture-only-invalid"));
         }
     }
 

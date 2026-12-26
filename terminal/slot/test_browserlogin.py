@@ -8,6 +8,7 @@ official CLI's output as the legacy panel.
 
 import http.client
 import json
+import secrets
 import socket
 import struct
 import sys
@@ -19,10 +20,14 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest import mock
 
-from browserlogin import (
-    Login,
-    LoginError,
+from browserlogin import Login
+from gateway import start_gateway
+from proxyenv import write as write_proxy
+from runtime import Failure
+from signin_browser import (
     ProxyBridge,
+    RegionUnavailable,
+    auth_state,
     capture_login_auth_url,
     classify_paste,
     guest_lang,
@@ -30,17 +35,11 @@ from browserlogin import (
     login_auth_code,
     login_auth_url,
     page_reference,
-    BrowserSession,
-    auth_state,
-    verification_code,
+    sandbox_status_ok,
     valid_email,
     valid_mail_link,
-    ws_frame,
-    ws_parse,
+    verification_code,
 )
-from gateway import start_gateway
-from proxyenv import write as write_proxy
-from runtime import Failure
 
 URL = "https://claude.com/cai/oauth/authorize?code=true&state=abc"
 SHORT = (
@@ -100,9 +99,7 @@ sys.exit(2)
 
 class AuthUrlTests(unittest.TestCase):
     def test_extracts_the_authorize_url_from_terminal_text(self):
-        self.assertEqual(
-            login_auth_url(f"Browser didn't open? {URL}\nPaste code"), URL
-        )
+        self.assertEqual(login_auth_url(f"Browser didn't open? {URL}\nPaste code"), URL)
         self.assertEqual(login_auth_url("https://example.com/nope"), "")
         # A chunk boundary is not a URL boundary.
         self.assertEqual(capture_login_auth_url("", URL)[0], "")
@@ -146,7 +143,9 @@ class AuthUrlTests(unittest.TestCase):
         self.assertEqual(
             capture_login_auth_url(first[1], f"{SHORT[cut:]}\x07")[0], SHORT
         )
-        self.assertEqual(login_auth_url("https://claude.ai/oauth/authorize?z-short"), "")
+        self.assertEqual(
+            login_auth_url("https://claude.ai/oauth/authorize?z-short"), ""
+        )
         self.assertEqual(
             login_auth_url("https://claude.ai/oauth/authorize?code=true"), ""
         )
@@ -242,17 +241,21 @@ class PasteTests(unittest.TestCase):
             classify_paste(f"{CALLBACK}?code=oauth-code&state=state"),
             ("code", "oauth-code#state"),
         )
-        self.assertEqual(classify_paste(" oauth-code#state "), ("code", "oauth-code#state"))
+        self.assertEqual(
+            classify_paste(" oauth-code#state "), ("code", "oauth-code#state")
+        )
 
     def test_a_magic_link_is_something_the_guest_browser_must_open(self):
         self.assertEqual(classify_paste(MAGIC_LINK), ("link", MAGIC_LINK))
-        self.assertEqual(
-            classify_paste("https://claude.ai/login?code=abc"), ("link", "https://claude.ai/login?code=abc")
-        )
+        self.assertEqual(classify_paste("https://claude.ai/login?code=abc"), ("", ""))
+        real_shape = MAGIC_LINK + ":" + "b" * 28
+        self.assertEqual(classify_paste(real_shape), ("link", real_shape))
+        for suffix in ("?next=https://example.test", "#x", ":", ":one:two", "%0a"):
+            self.assertFalse(valid_mail_link(MAGIC_LINK + suffix))
 
     def test_a_short_code_is_typed_into_the_login_page(self):
         self.assertEqual(classify_paste("123456"), ("page", "123456"))
-        self.assertEqual(classify_paste("A1B2-C3"), ("page", "A1B2-C3"))
+        self.assertEqual(classify_paste("A1B2-C3"), ("", ""))
         self.assertEqual(classify_paste("abcdef"), ("", ""))
 
     def test_only_claude_hosts_are_opened_by_the_guest_browser(self):
@@ -285,10 +288,7 @@ class PasteTests(unittest.TestCase):
                 self.assertFalse(valid_email(rejected))
 
     def test_reads_the_code_a_consent_page_displays(self):
-        shown = (
-            "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
-            "#ZyXwVuTsRqPoNmLkJiHgFeDcBa987654"
-        )
+        shown = "AbCdEfGhIjKlMnOpQrStUvWxYz012345#ZyXwVuTsRqPoNmLkJiHgFeDcBa987654"
         page = f"Copy this code\n{shown}\nand paste it into the terminal"
         self.assertEqual(page_reference(page), shown)
         self.assertEqual(page_reference("Authorize Claude Code"), "")
@@ -415,6 +415,28 @@ class FakeExit:
             conn.sendall(chunk)
 
 
+class SandboxTests(unittest.TestCase):
+    def test_debian_sandbox_reports(self):
+        report = (
+            "Layer 1 Sandbox\tNamespace\nPID namespaces\tYes\nNetwork namespaces\tYes"
+            "\nSeccomp-BPF sandbox\tYes\nSeccomp-BPF sandbox supports TSYNC\tYes"
+        )
+        self.assertTrue(sandbox_status_ok(report))
+        self.assertTrue(
+            sandbox_status_ok("Namespace Sandbox Yes Seccomp-BPF sandbox Yes")
+        )
+        for unsafe in (
+            None,
+            "",
+            "Seccomp-BPF sandbox Yes",
+            "Namespace Sandbox Yes",
+            report.replace("Layer 1 Sandbox\tNamespace", "Layer 1 Sandbox\tNone"),
+            report.replace("Network namespaces\tYes", "Network namespaces\tNo"),
+            report.replace("Seccomp-BPF sandbox\tYes", "Seccomp-BPF sandbox\tNo"),
+        ):
+            self.assertFalse(sandbox_status_ok(unsafe))
+
+
 class BridgeTests(unittest.TestCase):
     def connect(self, bridge):
         client = socket.create_connection(bridge.address, timeout=10)
@@ -450,37 +472,20 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Proxy-Authorization: Basic ", upstream.requests[0])
         self.assertNotIn("slot-pass", bridge.url)
 
-    def test_a_plain_http_request_is_forwarded_in_the_exit_s_own_form(self):
-        upstream = FakeExit("socks")
-        self.addCleanup(upstream.close)
-        bridge = ProxyBridge(upstream.url("socks5h")).start()
+    def test_rejects_plain_http_and_offsite_tunnels_before_dial(self):
+        bridge = ProxyBridge(None).start()
         self.addCleanup(bridge.close)
-        client = socket.create_connection(bridge.address, timeout=10)
-        self.addCleanup(client.close)
-        client.sendall(
-            b"GET http://example.test/path?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n"
-        )
-        # A SOCKS exit gets an origin-form request; the fake one echoes it.
-        self.assertTrue(
-            client.recv(4096).startswith(b"GET /path?q=1 HTTP/1.1\r\n")
-        )
-        self.assertEqual(upstream.targets, [("example.test", 80, 3)])
-
-    def test_an_http_exit_keeps_the_absolute_uri_and_the_credential(self):
-        upstream = FakeExit("http")
-        self.addCleanup(upstream.close)
-        bridge = ProxyBridge(upstream.url("http")).start()
-        self.addCleanup(bridge.close)
-        client = socket.create_connection(bridge.address, timeout=10)
-        self.addCleanup(client.close)
-        client.sendall(
-            b"GET http://example.test/path HTTP/1.1\r\nHost: example.test\r\n\r\n"
-        )
-        # No CONNECT for plain HTTP: the absolute URI goes to the exit itself.
-        self.assertTrue(client.recv(64).startswith(b"HTTP/1.1 200 OK"))
-        head = upstream.requests[0]
-        self.assertTrue(head.startswith("GET http://example.test/path HTTP/1.1"))
-        self.assertIn("Proxy-Authorization: Basic ", head)
+        for line in (
+            "GET http://example.test/x",
+            "CONNECT localhost:443",
+            "CONNECT claude.ai:80",
+            "CONNECT [claude.ai]:443",
+            "CONNECT claude.ai.example.test:443",
+            "CONNECT 169.254.169.254:443",
+        ):
+            with closing(socket.create_connection(bridge.address, timeout=5)) as client:
+                client.sendall((line + " HTTP/1.1\r\n\r\n").encode())
+                self.assertTrue(client.recv(128).startswith(b"HTTP/1.1 502"))
 
     def test_a_refused_tunnel_is_reported_and_never_leaks_the_exit(self):
         upstream = FakeExit("socks", password="exit-secret")
@@ -498,38 +503,6 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(upstream.targets, [])
         self.assertNotIn("slot-pass", bridge.url)
         self.assertNotIn("exit-secret", bridge.url)
-
-
-class WebSocketTests(unittest.TestCase):
-    def test_a_client_frame_carries_its_mask_and_round_trips(self):
-        frame = ws_frame("hello")
-        self.assertEqual(frame[0], 0x81)
-        self.assertTrue(frame[1] & 0x80)
-        self.assertEqual(ws_parse(frame), (True, 0x1, b"hello", b""))
-
-    def test_both_extended_payload_lengths_round_trip(self):
-        for size in (0, 1, 125, 126, 4096, 70000):
-            with self.subTest(size=size):
-                payload = "x" * size
-                final, opcode, data, rest = ws_parse(ws_frame(payload, mask=b"\1\2\3\4"))
-                self.assertTrue(final)
-                self.assertEqual(opcode, 1)
-                self.assertEqual(data, payload.encode())
-                self.assertEqual(rest, b"")
-
-    def test_an_incomplete_frame_waits_for_the_next_chunk(self):
-        frame = ws_frame("devtools")
-        for cut in range(1, len(frame)):
-            with self.subTest(cut=cut):
-                self.assertIsNone(ws_parse(frame[:cut]))
-        self.assertEqual(ws_parse(frame[:4] + frame[4:])[2], b"devtools")
-
-    def test_an_unmasked_server_frame_is_read_as_it_is(self):
-        frame = bytes([0x81, 2]) + b"hi"
-        self.assertEqual(ws_parse(frame), (True, 0x1, b"hi", b""))
-
-
-# -- the login state machine ------------------------------------------------
 
 
 class FakeBrowser:
@@ -561,7 +534,13 @@ class FakeBrowser:
         return "Claude · https://claude.ai/login"
 
     def diagnose(self):
-        return {"title": "Claude", "url": "https://claude.ai/login", "fields": [], "buttons": [], "text": ""}
+        return {
+            "title": "Claude",
+            "url": "https://claude.ai/login",
+            "fields": [],
+            "buttons": [],
+            "text": "",
+        }
 
     def screenshot(self):
         return b"\x89PNG\r\n\x1a\n"
@@ -622,7 +601,17 @@ class LoginFlowTests(unittest.TestCase):
         self.assertFalse(state["loggedIn"])
         # The authorize URL never carries the email, a key or a credential.
         self.assertLessEqual(
-            set(state), {"state", "active", "url", "hint", "loggedIn", "page"}
+            set(state),
+            {
+                "state",
+                "active",
+                "url",
+                "hint",
+                "loggedIn",
+                "attempt",
+                "browser",
+                "browserAvailable",
+            },
         )
         self.assertNotIn(EMAIL, json.dumps(state))
         waiting = self.await_state("awaiting_code")
@@ -648,7 +637,7 @@ class LoginFlowTests(unittest.TestCase):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
         with self.assertRaises(Failure) as caught:
-            self.login.submit(MAGIC_LINK)
+            self.login.submit(MAGIC_LINK, self.login.state().get("attempt"))
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("code#state", str(caught.exception))
         self.assertEqual(self.browser.applied, [])
@@ -657,28 +646,29 @@ class LoginFlowTests(unittest.TestCase):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
         with self.assertRaises(Failure) as caught:
-            self.login.submit("123456")
+            self.login.submit("123456", self.login.state().get("attempt"))
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(self.browser.applied, [])
 
-    def test_a_bare_code_is_completed_with_the_authorize_state(self):
-        self.login.start(EMAIL)
-        self.await_state("awaiting_code")
-        self.login.url = SHORT + "&state=state"
-        done = self.login.submit("oauth-code")
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
+    def test_a_bare_code_cannot_supply_its_own_state(self):
+        started = self.login.start(EMAIL)
+        self.login.current.url = SHORT + "&state=state"
+        with self.assertRaises(Failure) as caught:
+            self.login.submit("oauth-code", started["attempt"])
+        self.assertEqual(caught.exception.code, 400)
 
     def test_a_callback_link_from_another_login_is_refused(self):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
-        self.login.url = SHORT + "&state=state"
+        self.login.current.url = SHORT + "&state=state"
         with self.assertRaises(Failure) as caught:
-            self.login.submit("oauth-code#other-state")
+            self.login.submit(
+                "oauth-code#other-state", self.login.state().get("attempt")
+            )
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("state", str(caught.exception))
         # The login is still waiting: the right callback now completes it.
-        done = self.login.submit("oauth-code#state")
+        done = self.login.submit("oauth-code#state", self.login.state().get("attempt"))
         self.assertEqual(done["state"], "done")
         self.assertTrue(done["loggedIn"])
 
@@ -686,10 +676,12 @@ class LoginFlowTests(unittest.TestCase):
         for raw in ("oauth-code#state", f"{CALLBACK}?code=oauth-code&state=state"):
             with self.subTest(raw=raw[:40]):
                 browser = FakeBrowser()
+                self.home = self.root / f"fresh-{len(raw)}"
+                self.home.mkdir()
                 login = self.make(browser, name=f"claude-{len(raw)}")
                 login.start(EMAIL)
                 self.await_state("awaiting_code", login)
-                done = login.submit(raw)
+                done = login.submit(raw, login.state().get("attempt"))
                 self.assertEqual(done["state"], "done")
                 self.assertTrue(done["loggedIn"])
                 self.assertEqual(browser.applied, [])
@@ -698,7 +690,7 @@ class LoginFlowTests(unittest.TestCase):
         write_proxy(PROXY, self.home)
         self.login.start(EMAIL)
         self.assertEqual(self.spawn_args()["env"]["HTTPS_PROXY"], PROXY)
-        self.assertEqual(self.login.proxy, PROXY)
+        self.assertEqual(self.login.current.proxy, PROXY)
         # The credential is never handed back through the state reply.
         self.assertNotIn("slot-pass", json.dumps(self.login.state()))
 
@@ -709,7 +701,7 @@ class LoginFlowTests(unittest.TestCase):
         self.await_state("awaiting_code")
         args = self.spawn_args()
         self.assertEqual(args["args"], ["auth", "login"])
-        done = self.login.submit("oauth-code#state")
+        done = self.login.submit("oauth-code#state", self.login.state().get("attempt"))
         self.assertEqual(done["state"], "done")
         self.assertTrue(done["loggedIn"])
 
@@ -727,20 +719,20 @@ class LoginFlowTests(unittest.TestCase):
         for raw in ("", "nonsense", "https://evil.example/x", "x" * 5000):
             with self.subTest(raw=raw[:20]):
                 with self.assertRaises(Failure) as caught:
-                    self.login.submit(raw)
+                    self.login.submit(raw, self.login.state().get("attempt"))
                 self.assertEqual(caught.exception.code, 400)
         self.assertTrue(self.login.state()["active"])
 
     def test_a_login_that_was_never_started_cannot_be_completed(self):
         with self.assertRaises(Failure) as caught:
-            self.login.submit("oauth-code#state")
+            self.login.submit("oauth-code#state", self.login.state().get("attempt"))
         self.assertEqual(caught.exception.code, 409)
 
     def test_a_bad_code_ends_the_attempt_with_an_error(self):
         login = self.make(FakeBrowser(), name="claude-refused")
         login.start(EMAIL)
         self.await_state("awaiting_code", login)
-        login.submit("other-code#state")
+        login.submit("other-code#state", login.state().get("attempt"))
         state = self.await_state("error", login)
         self.assertFalse(state["loggedIn"])
         self.assertFalse(state["active"])
@@ -749,39 +741,52 @@ class LoginFlowTests(unittest.TestCase):
     def test_an_expired_login_releases_the_browser_and_the_cli(self):
         self.login.start(EMAIL)
         self.await_state("awaiting_code")
-        self.login.expires = time.monotonic() - 1
+        self.login.current.expires = time.monotonic() - 1
         state = self.login.state()
         self.assertEqual(state["state"], "error")
         self.assertIn("超时", state["message"])
         self.assertFalse(state["active"])
         with self.assertRaises(Failure) as caught:
-            self.login.submit("oauth-code#state")
+            self.login.submit("oauth-code#state", self.login.state().get("attempt"))
         self.assertEqual(caught.exception.code, 409)
 
-    def test_a_new_login_replaces_the_previous_browser(self):
-        self.login.start(EMAIL)
-        self.await_state("awaiting_code")
+    def test_a_new_login_needs_cancellation_of_the_previous_attempt(self):
+        first = self.login.start(EMAIL)
+        with self.assertRaises(Failure):
+            self.login.start(EMAIL)
+        self.login.cancel(first["attempt"])
         second = self.login.start(EMAIL)
         self.assertEqual(second["url"], SHORT)
+        self.assertNotEqual(first["attempt"], second["attempt"])
+        for attempt in (first["attempt"], None):
+            with self.assertRaises(Failure):
+                self.login.submit("oauth-code#state", attempt)
         self.await_state("awaiting_code")
 
     def test_a_guest_without_a_browser_still_accepts_a_code(self):
         login = Login(home=self.home, command=[str(self.cli)])
         self.addCleanup(login.close)
-        with mock.patch("browserlogin.browser_available", return_value=False):
+        with mock.patch("browserlogin.browser_capability", return_value=(False, False)):
             started = login.start(EMAIL)
         self.assertTrue(started["active"])
         self.assertEqual(started["url"], SHORT)
         self.await_state("awaiting_code", login)
-        self.assertEqual(login.submit("oauth-code#state")["state"], "done")
+        self.assertEqual(
+            login.submit("oauth-code#state", login.state().get("attempt"))["state"],
+            "done",
+        )
 
-    def test_a_cli_without_a_status_command_falls_back_to_its_credential(self):
-        browser = FakeBrowser()
-        login = self.make(browser, name="claude-min", status="False")
-        self.assertFalse(login.start(EMAIL)["loggedIn"])
-        self.await_state("awaiting_code", login)
-        done = login.submit(f"{CALLBACK}?code=oauth-code&state=state")
-        self.assertTrue(done["loggedIn"])
+    def test_a_cli_without_a_status_command_does_not_read_credential_files(self):
+        login = self.make(FakeBrowser(), name="claude-min", status="False")
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / ".credentials.json").write_text(
+            json.dumps(CREDENTIALS)
+        )
+        login.start(EMAIL)
+        state = self.await_state("error", login)
+        self.assertFalse(state["loggedIn"])
+        self.assertTrue(state["statusUnknown"])
+        self.assertFalse((self.root / "login-args.json").exists())
 
     def test_an_unreadable_proxy_binding_is_refused(self):
         file = self.home / ".config" / "orbit" / "proxy"
@@ -791,6 +796,175 @@ class LoginFlowTests(unittest.TestCase):
         with self.assertRaises(Failure) as caught:
             self.login.start(EMAIL)
         self.assertEqual(caught.exception.code, 503)
+
+    def test_login_is_bound_to_this_slot_and_attempt(self):
+        started = self.login.start(EMAIL, browser=True)
+        waiting = self.await_state("awaiting_mail")
+        self.assertEqual(waiting["attempt"], started["attempt"])
+        self.assertTrue(waiting["browser"])
+        self.assertNotIn(EMAIL, json.dumps(waiting))
+        self.assertNotIn(SHORT, json.dumps(waiting))
+        self.assertEqual(self.browser.email, EMAIL)
+        self.assertEqual(self.spawn_args()["args"], ["auth", "login"])
+        for bad in (None, [], "0" * 32, "x", waiting["attempt"].upper()):
+            with self.assertRaises(Failure):
+                self.login.submit(MAGIC_LINK, bad)
+        for bad in (
+            SHORT,
+            "https://user@claude.ai/magic-link#abc",
+            "oauth-code#state",
+            "present\n123456",
+            "https://claude.ai/login?code=abc",
+            "A1B2C3",
+        ):
+            with self.assertRaises(Failure):
+                self.login.submit(bad, started["attempt"])
+        self.assertFalse(self.browser.applied)
+        self.login.submit(MAGIC_LINK, started["attempt"])
+        done = self.await_state("done")
+        self.assertEqual(self.browser.applied, [("link", MAGIC_LINK)])
+        self.assertTrue(self.browser.closed)
+        self.assertNotIn(MAGIC_LINK, json.dumps(done))
+        self.assertFalse((self.home / ".orbit-signin-pending").exists())
+        with self.assertRaises(Failure):
+            self.login.submit(MAGIC_LINK, started["attempt"])
+
+    def test_old_login_is_never_replaced_or_called_new_success(self):
+        (self.home / ".claude").mkdir()
+        old = self.home / ".claude" / ".credentials.json"
+        old.write_text("test-old")
+        self.login.start(EMAIL, browser=True)
+        verdict = self.await_state("error")
+        self.assertTrue(verdict["loggedIn"])
+        self.assertFalse((self.root / "login-args.json").exists())
+        self.assertFalse(self.browser.started.is_set())
+        self.assertEqual(old.read_text(), "test-old")
+
+    def test_wrong_account_requires_review_even_after_restart(self):
+        self.login.start("another@example.test", browser=True)
+        current = self.await_state("awaiting_mail")
+        self.login.submit("123456", current["attempt"])
+        result = self.await_state("error")
+        self.assertTrue(result["needsReview"])
+        with self.assertRaises(Failure):
+            self.login.check_ready()
+        fresh = self.make(FakeBrowser(), name="other-cli")
+        with self.assertRaises(Failure):
+            fresh.check_ready()
+        self.assertTrue(fresh.state()["needsReview"])
+        with (
+            mock.patch.object(fresh, "_cli_status", return_value={"loggedIn": False}),
+            mock.patch("browserlogin.STATUS_TTL", 0),
+        ):
+            self.assertNotIn("needsReview", fresh.state())
+        fresh.check_ready()
+
+    def test_nonzero_exit_cannot_be_rescued_by_a_stale_positive_status(self):
+        started = self.login.start(EMAIL)
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / ".credentials.json").write_text("old")
+        self.login.submit("bad-code#state", started["attempt"])
+        state = self.await_state("error")
+        self.assertTrue(state["needsReview"])
+        self.assertFalse(state["active"])
+
+    def test_region_redirect_ends_instead_of_showing_mail_sent(self):
+        self.browser.error = RegionUnavailable()
+        self.login.start(EMAIL, browser=True)
+        state = self.await_state("error")
+        self.assertIn("地区", state["message"])
+        self.assertFalse(state["active"])
+        self.assertIsNone(state["url"])
+        self.assertTrue(self.browser.closed)
+
+    def test_no_sensitive_browser_diagnostics_on_fallback(self):
+        secret = secrets.token_urlsafe(18)
+        self.browser.error = RuntimeError(secret)
+        started = self.login.start(EMAIL, browser=True)
+        state = self.await_state("needs_user")
+        self.assertEqual(state["url"], SHORT)
+        self.assertNotIn(secret, json.dumps(state))
+        self.assertNotIn("page", state)
+        self.assertTrue(self.browser.closed)
+        self.login.submit("oauth-code#state", started["attempt"])
+        self.assertTrue(self.await_state("done")["loggedIn"])
+
+    def test_missing_managed_proxy_never_becomes_direct(self):
+        login = Login(home=self.home, command=[str(self.cli)], expected_proxy=PROXY)
+        self.addCleanup(login.close)
+        with mock.patch.object(login, "_cli_status") as status:
+            with self.assertRaises(Failure):
+                login.start("")
+            self.assertTrue(login.state()["statusUnknown"])
+            status.assert_not_called()
+            write_proxy("http://127.0.0.1:3128", self.home)
+            with self.assertRaises(Failure):
+                login.start("")
+            status.assert_not_called()
+
+    def test_cancel_in_flight_mail_prevents_a_delayed_callback_from_affecting_next_login(
+        self,
+    ):
+        first = self.login.start(EMAIL, browser=True)
+        self.await_state("awaiting_mail")
+        entered, release, completed = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        original = self.login._complete
+
+        def slow_callback(deadline):
+            entered.set()
+            release.wait(5)
+            return "oauth-code#state"
+
+        def observed(*args):
+            try:
+                return original(*args)
+            finally:
+                completed.set()
+
+        self.browser.wait_for_code = slow_callback
+        with mock.patch.object(self.login, "_complete", observed):
+            self.login.submit(MAGIC_LINK, first["attempt"])
+            self.assertTrue(entered.wait(4))
+            self.assertTrue(self.login.state()["canCancel"])
+            with self.assertRaises(Failure):
+                self.login.submit(MAGIC_LINK, first["attempt"])
+            self.login.cancel(first["attempt"])
+            second = self.login.start("")
+            release.set()
+            self.assertTrue(completed.wait(4))
+            self.assertEqual(self.login.state()["attempt"], second["attempt"])
+            self.assertFalse((self.home / ".claude").exists())
+            self.login.submit("oauth-code#state", second["attempt"])
+            self.assertTrue(self.await_state("done")["loggedIn"])
+
+    def test_timeout_does_not_require_panel_polling(self):
+        with mock.patch("browserlogin.LOGIN_TTL", 1.5):
+            self.login.start(EMAIL)
+            item = self.login.current
+            self.assertIsNotNone(item)
+            item.timer.join(4)
+            self.assertIsNone(self.login.current)
+            self.assertIsNotNone(item.process.poll())
+
+    def test_early_exit_expires_immediately(self):
+        self.login.start(EMAIL)
+        process = self.login.current.process
+        process.stdin.close()
+        process.wait(timeout=3)
+        self.assertEqual(self.login.state()["state"], "error")
+
+    def test_late_reply_never_observes_another_attempt(self):
+        first = self.login.start(EMAIL)
+        item = self.login.current
+        self.login.cancel(first["attempt"])
+        second = self.login.start(EMAIL)
+        self.login.cancel(second["attempt"])
+        with self.assertRaises(Failure):
+            self.login._reply(item)
 
 
 @contextmanager
@@ -857,7 +1031,16 @@ class GatewayLoginTests(unittest.TestCase):
         )
         status, state = self.request("GET", "/v1/login")
         self.assertEqual(status, 200)
-        self.assertEqual(state, {"state": "idle", "active": False, "url": None, "loggedIn": False})
+        self.assertEqual(
+            state,
+            {
+                "state": "idle",
+                "active": False,
+                "browserAvailable": True,
+                "url": None,
+                "loggedIn": False,
+            },
+        )
 
         status, started = self.request("POST", "/v1/login", {"email": EMAIL})
         self.assertEqual(status, 200)
@@ -869,7 +1052,12 @@ class GatewayLoginTests(unittest.TestCase):
         self.assertIsNone(self.browser.email)
 
         status, done = self.request(
-            "POST", "/v1/login/code", {"code": f"{CALLBACK}?code=oauth-code&state=state"}
+            "POST",
+            "/v1/login/code",
+            {
+                "code": f"{CALLBACK}?code=oauth-code&state=state",
+                "attempt": started["attempt"],
+            },
         )
         self.assertEqual(status, 200)
         self.assertEqual(done["state"], "done")
@@ -899,9 +1087,85 @@ class GatewayLoginTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.expect_error(400, payload)
         # A login that was never started cannot be completed by a code.
-        status, payload = self.request("POST", "/v1/login/code", {"code": "code#state"})
+        status, payload = self.request(
+            "POST", "/v1/login/code", {"code": "code#state", "attempt": "a" * 32}
+        )
         self.assertEqual(status, 409)
         self.expect_error(409, payload)
+
+    def test_only_native_slots_allow_login(self):
+        for mode in ("demo", "deepseek"):
+            self.server.mode = mode
+            for method, path, data in (
+                ("GET", "/v1/login", None),
+                ("POST", "/v1/login", {"email": EMAIL, "browser": True}),
+                ("POST", "/v1/login/code", {"code": "123456", "attempt": "a" * 32}),
+                ("POST", "/v1/login/cancel", {"attempt": "a" * 32}),
+            ):
+                self.assertEqual(self.request(method, path, data)[0], 404)
+        self.assertFalse(self.browser.started.is_set())
+
+    def test_browser_post_is_explicit_and_cancel_removes_the_cli(self):
+        for args in (
+            {"browser": True, "email": ""},
+            {"browser": 1, "email": EMAIL},
+            {"email": None},
+            {"email": EMAIL, "browser": False},
+        ):
+            self.assertEqual(self.request("POST", "/v1/login", args)[0], 400)
+        status, started = self.request(
+            "POST", "/v1/login", {"email": EMAIL, "browser": True}
+        )
+        self.assertEqual(status, 200)
+        self.await_state("awaiting_mail")
+        self.assertEqual(
+            self.request("POST", "/v1/login/code", {"code": MAGIC_LINK})[0], 400
+        )
+        self.assertEqual(
+            self.request("POST", "/v1/login/cancel", {"attempt": "1" * 32})[0], 409
+        )
+        status, stopped = self.request(
+            "POST", "/v1/login/cancel", {"attempt": started["attempt"]}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(stopped["active"])
+        self.assertTrue(self.browser.closed)
+
+    def test_success_rotates_only_unclaimed_prewarmed_terminals(self):
+        normal, pending, blank, starting = [mock.Mock() for _ in range(4)]
+        for index, slot in enumerate((normal, pending, blank, starting)):
+            slot.id, slot.turns, slot.pending = str(index), 0, {}
+            slot.standby, slot.login_epoch = True, 0
+            slot.deadline = time.monotonic() + 300
+            slot.terminal = None
+            slot.retired = threading.Event()
+            slot.close.side_effect = slot.retired.set
+        normal.standby, normal.turns = False, 2
+        pending.standby, pending.pending = False, {"tool": {}}
+        self.server.saved = {s.id: s for s in (normal, pending, blank)}
+        self.server.running.add(starting)
+        self.server.login.on_confirmed = self.server._refresh_signed_in_standby
+        self.request("POST", "/v1/login", {"email": EMAIL, "browser": True})
+        attempt = self.await_state("awaiting_mail")["attempt"]
+        self.request("POST", "/v1/login/code", {"attempt": attempt, "code": MAGIC_LINK})
+        self.await_state("done")
+        self.assertEqual(set(self.server.saved.values()), {normal, pending})
+        self.assertIn(starting, self.server.running)
+        self.server.keep(starting, None)
+        self.assertFalse(self.server.running)
+        self.assertEqual(set(self.server.saved.values()), {normal, pending})
+        self.assertTrue(blank.retired.wait(3))
+        self.assertTrue(starting.retired.wait(3))
+        normal.close.assert_not_called()
+        pending.close.assert_not_called()
+        blank.close.assert_called_once()
+        starting.close.assert_called_once()
+
+    def test_pending_review_stops_inference_without_starting_a_session(self):
+        self.server.login._mark_pending()
+        for route in ("messages", "chat/completions", "responses", "sessions"):
+            self.assertEqual(self.request("POST", "/v1/" + route, {})[0], 409)
+        self.assertFalse(self.server.running)
 
     def test_the_login_is_never_an_inference_request(self):
         for path in ("/v1/login", "/v1/login/code"):
@@ -913,10 +1177,6 @@ class GatewayLoginTests(unittest.TestCase):
             if path == "/v1/login":
                 self.assertEqual(status, 200)
                 self.assertNotIn("queue", payload)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class VerificationCodePageTest(unittest.TestCase):
@@ -940,46 +1200,10 @@ Sign in here instead
         self.assertEqual(verification_code(""), "")
 
     def test_code_survives_a_reordered_page(self):
-        text = "Enter this verification code where you first tried to sign in\n\n 004242\n"
+        text = (
+            "Enter this verification code where you first tried to sign in\n\n 004242\n"
+        )
         self.assertEqual(verification_code(text), "004242")
-
-
-class SubmitEmailRetryTests(unittest.TestCase):
-    """A click swallowed by a hydrating form must not end the attempt."""
-
-    def make(self):
-        session = BrowserSession.__new__(BrowserSession)
-        session.devtools = mock.Mock()
-        session.devtools.evaluate = mock.Mock()
-        return session
-
-    def test_the_click_is_repeated_until_the_mail_step_shows(self):
-        session = self.make()
-        calls = {"n": 0}
-
-        def evaluate(script):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return "filled"           # the email field is there
-            if calls["n"] == 2:
-                return "clicked"          # first click: swallowed by the page
-            return "yes"                  # afterwards the code field exists
-
-        session.devtools.evaluate = mock.Mock(side_effect=evaluate)
-        with mock.patch("browserlogin.time.sleep", lambda _s: None), mock.patch(
-            "browserlogin.EMAIL_SUBMIT_WAIT", 5.0
-        ):
-            outcome = session._submit_email("a@example.com")
-        self.assertEqual(outcome, "submitted")
-        self.assertGreaterEqual(session.devtools.evaluate.call_count, 2)
-
-    def test_an_absent_field_is_still_reported_as_absent(self):
-        session = self.make()
-        session.devtools.evaluate = mock.Mock(return_value="absent")
-        with mock.patch("browserlogin.time.sleep", lambda _s: None), mock.patch(
-            "browserlogin.EMAIL_SUBMIT_WAIT", 0.0
-        ):
-            self.assertEqual(session._submit_email("a@example.com"), "absent")
 
 
 class AuthStateTests(unittest.TestCase):
@@ -993,3 +1217,7 @@ class AuthStateTests(unittest.TestCase):
         self.assertEqual(auth_state("https://claude.ai/oauth/authorize?z-abc"), "")
         self.assertEqual(auth_state(""), "")
         self.assertEqual(auth_state(None), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,6 +23,7 @@ import {
   type ProbeTarget,
 } from './terminal-history'
 import { TerminalIntegrity } from './terminal-integrity'
+import { TerminalLoginField } from './terminal-login-field'
 import {
   isProbeProtocol,
   probeBody,
@@ -30,9 +31,8 @@ import {
   protocolByPath,
   type ProbeProtocol,
 } from './terminal-probe-protocol'
-import { TerminalSlotUsage } from './terminal-slot-usage'
 import { TerminalProxyBinding } from './terminal-proxy-field'
-import { TerminalLoginField } from './terminal-login-field'
+import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
   terminalModes,
   terminalPath,
@@ -101,7 +101,7 @@ export function TerminalSlotDetails({
               ? '虚拟机启动可能需要几分钟。'
               : vm.mode === 'native' && tab === 'terminal'
                 ? linuxTerminals
-                  ? '首次使用请点「生成授权链接」，在浏览器完成授权后把授权码粘贴回来；也可以直接在终端登录。登录后若接口未生效，请关闭终端再重启此槽。'
+                  ? '首次使用请展开「Claude Code 授权」，也可以直接在终端登录。'
                   : '工具权限由官方客户端管理'
                 : vm.model}
           </SheetDescription>

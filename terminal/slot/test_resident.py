@@ -127,6 +127,29 @@ class Managed(unittest.TestCase):
         self.assertNotIn(first, self.g.saved)
         self.assertEqual(self.calls.call_count, 3)
 
+    def test_confirmed_login_replaces_only_blank_workers_without_a_guest_restart(self):
+        self.g.enable_resident(self.owner)
+        pool = self.wait_for_pool()
+        with closing(
+            HTTPConnection("127.0.0.1", self.g.server_port, timeout=30)
+        ) as client:
+            first, _, text = self.request(client, "before")
+            self.assertEqual(text, "echo: before")
+            old = self.wait_for_pool()
+            self.g.login.on_confirmed()
+            new = self.wait_for_pool()
+            self.assertTrue(set(old).isdisjoint(new))
+            self.assertTrue(set(old.values()).isdisjoint(new.values()))
+            self.assertEqual(self.calls.call_count, 1)
+            second, _, text = self.request(client, "after", stream=True)
+            self.assertIn(second, new)
+            self.assertEqual(text, "echo: after")
+            sid, _, text = self.request(client, "history?", identity=first)
+            self.assertEqual((sid, text), (first, "before\nhistory?"))
+        sessions = {s["id"]: s for s in self.g.sessions(self.owner)}
+        self.assertEqual(sessions[first]["pid"], pool[first])
+        self.assertEqual(self.calls.call_count, 3)
+
     def test_http_connection_resets_receipts_streaming_and_authentication(self):
         with closing(
             HTTPConnection("127.0.0.1", self.g.server_port, timeout=30)

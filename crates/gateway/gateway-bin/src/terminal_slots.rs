@@ -38,6 +38,8 @@ use vm2_panel::{
 
 type Reply<T> = Result<T, Response>;
 const MAX_BODY: usize = 4 * 1024 * 1024;
+// 4096 decoded ASCII characters, even when all are JSON Unicode escapes.
+const LOGIN_CODE_BODY: usize = 32 * 1024;
 const ROOT: &str = "/api/panel/terminal-slots";
 const CREATE: &str = "/api/panel/vms/create";
 
@@ -1086,14 +1088,37 @@ pub(crate) async fn panel(
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
-        if matches!(action, "login" | "login/code") {
+        if matches!(action, "login" | "login/code" | "login/cancel") {
             // The panel route is a guest control call. It never becomes an
-            // inference request, so no session selector and no egress gate.
-            login = Some(format!("/{id}/v1/{action}"));
+            // inference request. Keep credentials out of URLs and selectors.
+            let mut sites = parts.headers.get_all("sec-fetch-site").iter();
+            if sites
+                .next()
+                .is_some_and(|site| site != "same-origin" && site != "none")
+                || sites.next().is_some()
+            {
+                return Err(private());
+            }
+            if selector.is_some() || parts.uri.query().is_some() {
+                return Err(invalid());
+            }
+            login = Some((action, format!("/{id}/v1/{action}")));
         }
     }
-    let suffix = login.as_deref().unwrap_or(suffix);
-    let body = to_bytes(body, 4096).await.map_err(|_| invalid())?;
+    let suffix = login.as_ref().map_or(suffix, |(_, path)| path.as_str());
+    let limit = if matches!(login, Some(("login/code", _))) {
+        LOGIN_CODE_BODY
+    } else {
+        4096
+    };
+    let body = to_bytes(body, limit).await.map_err(|_| invalid())?;
+    if let Some((action, _)) = &login {
+        if parts.method == Method::POST {
+            check_login_body(action, &body)?;
+        } else if !body.is_empty() {
+            return Err(invalid());
+        }
+    }
     let body = if parts.method == Method::POST && suffix.ends_with("/proxy") {
         // The browser names a pool entry only. The credential never reaches
         // the page or the log: it is resolved here and handed to the worker.
@@ -1115,22 +1140,6 @@ pub(crate) async fn panel(
             _ => return Err(invalid()),
         };
         Bytes::from(resolved.to_string())
-    } else if parts.method == Method::POST && suffix.ends_with("/v1/login/code") {
-        // Only the pasted mail link or code is forwarded. The gateway never
-        // reads it back and never writes it to a log.
-        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
-        if !valid_login_code(&value) {
-            return Err(invalid());
-        }
-        body
-    } else if parts.method == Method::POST && suffix.ends_with("/v1/login") {
-        // The account email is the only thing the owner types. It is checked
-        // here and forwarded to the slot; it is never written to a log.
-        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
-        if !valid_login_email(&value) {
-            return Err(invalid());
-        }
-        body
     } else {
         body
     };
@@ -1166,6 +1175,10 @@ pub(crate) async fn panel(
     });
     let res = res?;
     let status = res.status();
+    if login.is_some() && !status.is_success() {
+        // Never reflect guest diagnostics, callback URLs or input in a panel error.
+        return Err(login_error(status));
+    }
     let mut value = checked_json(res).await?;
     if suffix.ends_with("/proxy") {
         // A changed binding must be re-probed, not served from the old cache.
@@ -1197,46 +1210,125 @@ fn panel_action(method: &Method, action: &str) -> bool {
         ("GET", "snapshot")
             | ("POST", "start" | "stop" | "ticket" | "proxy")
             | ("GET", "login")
-            | ("POST", "login" | "login/code")
+            | ("POST", "login" | "login/code" | "login/cancel")
     ) || (vm2_panel::terminal_origin::linux_docker()
         && method == Method::POST
         && action == "delete")
 }
 
-/// Only a pasted authorization code or callback link. The gateway keeps no copy.
+fn login_error(status: StatusCode) -> Response {
+    let message = match status {
+        StatusCode::BAD_REQUEST => "请检查邮箱、验证码或授权链接的格式。",
+        StatusCode::CONFLICT | StatusCode::GONE => "登录状态已变化，请刷新当前槽的登录状态后重试。",
+        StatusCode::NOT_FOUND => "该槽或登录操作不可用，请检查槽位和版本。",
+        StatusCode::TOO_MANY_REQUESTS => "登录请求过多，请稍后再试。",
+        _ => "槽内登录操作未完成，请检查当前槽的登录状态。",
+    };
+    failure(status, "terminal_login_error", message)
+}
+
+/// Duplicate fields could give the gateway and the guest different login
+/// attempts. Parse exactly one flat object before forwarding the original bytes.
+fn check_login_body(action: &str, bytes: &[u8]) -> Reply<()> {
+    struct LoginFields;
+    impl<'de> serde::de::Visitor<'de> for LoginFields {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("login request object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                if fields.len() >= 2 || fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("unexpected login field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    let mut reader = serde_json::Deserializer::from_slice(bytes);
+    let body =
+        serde::Deserializer::deserialize_map(&mut reader, LoginFields).map_err(|_| invalid())?;
+    reader.end().map_err(|_| invalid())?;
+    let valid = match action {
+        "login" => valid_login_email(&body),
+        "login/code" => valid_login_code(&body),
+        "login/cancel" => body.as_object().is_some_and(|input| {
+            input.len() == 1 && input.get("attempt").is_some_and(valid_login_attempt)
+        }),
+        _ => false,
+    };
+    valid.then_some(()).ok_or_else(invalid)
+}
+
+fn valid_login_attempt(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
+/// A manual code or a code for one specific in-guest browser attempt.
 fn valid_login_code(value: &Value) -> bool {
     value.as_object().is_some_and(|input| {
-        input.len() == 1
+        let scoped = match input.get("attempt") {
+            Some(id) => input.len() == 2 && valid_login_attempt(id),
+            None => input.len() == 1,
+        };
+        scoped
             && input
                 .get("code")
                 .and_then(Value::as_str)
                 .is_some_and(|code| {
-                    !code.is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
+                    code.len() <= 4096
+                        && !code.trim().is_empty()
+                        && code.bytes().all(|b| (b' '..=b'~').contains(&b))
                 })
     })
 }
 
-/// Only the account email the owner typed. Never a header, never a log line.
+/// An empty hint remains valid only for the original manual CLI login.
 fn valid_login_email(value: &Value) -> bool {
-    value.as_object().is_some_and(|input| {
-        input.len() == 1
-            && input
-                .get("email")
-                .and_then(Value::as_str)
-                .is_some_and(|email| {
-                    email.is_empty()
-                        || ((3..=320).contains(&email.len())
-                            && !email.chars().any(|c| c.is_control() || c.is_whitespace())
-                        && !email.contains(['<', '>', '"', '\''])
-                            && email
-                                .split_once('@')
-                                .is_some_and(|(name, host)| {
-                                    !name.is_empty()
-                                        && host.contains('.')
-                                        && !host.starts_with('.')
-                                }))
-                })
-    })
+    let Some(input) = value.as_object() else {
+        return false;
+    };
+    let Some(email) = input.get("email").and_then(Value::as_str) else {
+        return false;
+    };
+    let browser = match input.get("browser") {
+        None if input.len() == 1 => false,
+        Some(Value::Bool(true)) if input.len() == 2 => true,
+        _ => return false,
+    };
+    if email.is_empty() {
+        return !browser;
+    }
+    let Some((name, host)) = email.split_once('@') else {
+        return false;
+    };
+    !name.is_empty()
+        && email.len() <= 320
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !email.contains(['<', '>', '"', '\''])
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && (!browser
+            || (name.len() <= 64
+                && host.len() <= 253
+                && host.split('.').all(|label| label.len() <= 63)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".!#$%&*+/=?^_{|}~-".contains(&b))))
 }
 
 pub(crate) fn inference_path(method: &Method, path: &str) -> bool {
@@ -1543,6 +1635,7 @@ mod tests {
             ("GET", "login"),
             ("POST", "login"),
             ("POST", "login/code"),
+            ("POST", "login/cancel"),
             ("GET", "snapshot"),
             ("POST", "proxy"),
             ("POST", "ticket"),
@@ -1552,6 +1645,11 @@ mod tests {
         for (verb, action) in [
             ("DELETE", "login"),
             ("GET", "login/code"),
+            ("GET", "login/cancel"),
+            ("DELETE", "login/cancel"),
+            ("POST", "login/cancel/"),
+            ("POST", "login/cancel/extra"),
+            ("POST", "v1/login/cancel"),
             ("POST", "login/other"),
             ("POST", "login/code/extra"),
             ("POST", "login/code/"),
@@ -1576,6 +1674,8 @@ mod tests {
         for bad in [
             json!({}),
             json!({"code": ""}),
+            json!({"code": " "}),
+            json!({"code": "中文"}),
             json!({"code": 1}),
             json!({"code": "a\nb"}),
             json!({"code": "a\u{7f}b"}),
@@ -1609,6 +1709,95 @@ mod tests {
         ] {
             assert!(!valid_login_email(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn browser_login_requires_an_explicit_true_and_a_nonempty_valid_email() {
+        assert!(valid_login_email(&json!({
+            "email": "first.last+hint@sub.example.test", "browser": true
+        })));
+        for address in [
+            "",
+            "owner",
+            "a@example",
+            "a@b@example.test",
+            "a..b@example.test",
+            "a@example.test.",
+            "a@example..test",
+            "a@-example.test",
+            "a@host.test/path",
+        ] {
+            assert!(!valid_login_email(
+                &json!({"email":address, "browser":true})
+            ));
+        }
+        for bad in [json!(null), json!(false), json!(1), json!("true")] {
+            assert!(!valid_login_email(
+                &json!({"email":"a@example.test", "browser":bad})
+            ));
+        }
+        assert!(!valid_login_email(&json!({
+            "email":"a@example.test", "browser":true, "slot":"slot2"
+        })));
+    }
+
+    #[test]
+    fn login_attempts_are_explicit_unique_and_bound_to_the_correct_action() {
+        let attempt = "0123456789abcdef".repeat(2);
+        let check = |action, payload: Value| {
+            check_login_body(action, payload.to_string().as_bytes()).is_ok()
+        };
+        assert!(check("login", json!({"email":""})));
+        assert!(check(
+            "login",
+            json!({"email":"a@example.test","browser":true})
+        ));
+        assert!(check("login/code", json!({"code":"code#state"})));
+        assert!(check(
+            "login/code",
+            json!({"code":"~".repeat(4096), "attempt":attempt})
+        ));
+        assert!(check("login/cancel", json!({"attempt":attempt})));
+        assert!(!check(
+            "login/cancel",
+            json!({"attempt":attempt, "code":"123456"})
+        ));
+        assert!(!check("login/cancel", json!({})));
+        assert!(!check("login/code", json!({"attempt":attempt})));
+        assert!(!check(
+            "login/code",
+            json!({"code":"123", "attempt":attempt, "slot":"slot2"})
+        ));
+        for bad in [
+            json!(null),
+            json!(123),
+            json!(true),
+            json!(""),
+            json!("A".repeat(32)),
+            json!("a".repeat(31)),
+            json!("0".repeat(33)),
+            json!("g".repeat(32)),
+        ] {
+            assert!(!check("login/cancel", json!({"attempt":bad})));
+            assert!(!check(
+                "login/code",
+                json!({"code":"123456", "attempt":bad})
+            ));
+        }
+        for bad in [
+            r#"{"code":"one","co\u0064e":"two"}"#,
+            r#"{"code":"one"} {"code":"two"}"#,
+            r#"["one"]"#,
+            r#"null"#,
+        ] {
+            assert!(check_login_body("login/code", bad.as_bytes()).is_err());
+        }
+        let escaped = format!(
+            r#"{{"code":"{}","attempt":"{attempt}"}}"#,
+            r"\u0061".repeat(4096)
+        );
+        assert!(escaped.len() <= LOGIN_CODE_BODY);
+        assert!(check_login_body("login/code", escaped.as_bytes()).is_ok());
     }
 
     #[test]
@@ -1953,6 +2142,12 @@ mod tests {
             "/v1/models/foo/../stop",
             "/v1/slots/slot",
             "/v1/slots%2Fslot",
+            "/v1/login",
+            "/v1/login/code",
+            "/v1/login/cancel",
+            "/login",
+            "/login/code",
+            "/login/cancel",
             "/slot/key",
             "/v1/messages/count_tokens",
             "/admin",

@@ -365,3 +365,108 @@ export function reconnectTerminalSocket({
 
   return cancel
 }
+
+const MAIL_LINK =
+  /^https:\/\/claude\.ai\/magic-link#[A-Za-z0-9._~+/=-]{16,1024}(?::[A-Za-z0-9._~+/=-]{16,1024})?$/
+// A full mail selection may include first-party footer links. These exact,
+// non-login destinations are discarded locally. Redirects are never followed.
+const MAIL_FOOTER =
+  /^https:\/\/(?:(?:www\.)?anthropic\.com(?:\/legal\/(?:privacy|consumer-terms|terms))?|support\.claude\.com(?:\/en)?|claude\.ai)\/?$/
+const MAIL_CODE_LABEL =
+  /(?:\b(?:verification|security|confirmation|authentication|login|log[- ]in|sign[- ]in|one[- ]time|access|email)\s+(?:code|passcode|password)|\b(?:otp|your (?:claude )?code)|\b(?:use|enter) (?:this|the) code to (?:sign in|log in|verify)|验证码|驗證碼|登录码|登入碼|一次性密码|一次性密碼)/iu
+
+/**
+ * Read only explicit anchor targets and visible text. Clipboard HTML is never
+ * parsed by the browser, inserted into the document, or used to load resources.
+ */
+function mailText(html: string, links: string[]): string {
+  const markup = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ')
+  if (/<(?:script|iframe|object|base|template|textarea|svg)\b/i.test(markup)) {
+    links.push('')
+    return ''
+  }
+  const text = markup.replace(
+    /<\/?([a-z][\w:-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gi,
+    (tag: string, name: string, attrs: string) => {
+      if (name.toLowerCase() === 'a' && tag[1] !== '/') {
+        let found = false
+        const attr =
+          /\s+([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/gy
+        let offset = 0
+        while (offset < attrs.length) {
+          const field = attr.exec(attrs)
+          if (!field) {
+            if (!/^\s*\/?\s*$/.test(attrs.slice(offset))) links.push('')
+            break
+          }
+          offset = attr.lastIndex
+          if (field[1].toLowerCase() !== 'href') continue
+          const value = field[2] ?? field[3] ?? field[4] ?? ''
+          links.push(found ? '' : value)
+          found = true
+        }
+      }
+      return ' '
+    }
+  )
+  return text.replace(/&(?:nbsp|#160);/gi, ' ')
+}
+
+/** A pasted message never leaves this function. Return a single validated
+ * credential, or the empty string for malformed, mixed or ambiguous input. */
+export function loginMailCode(plain = '', html = ''): string {
+  if (!plain && !html) return ''
+  if (plain.length + html.length > 256 * 1024) return ''
+  const links: string[] = []
+  const texts = [plain]
+  if (html) texts.push(mailText(html, links))
+  const codes = new Set<string>()
+  for (const raw of texts) {
+    if (/[\p{Cc}\p{Cf}]/u.test(raw.replace(/[\r\n\t]/g, ''))) return ''
+    const text = raw.trim()
+    if (/^\d{6}$/.test(text)) {
+      codes.add(text)
+      continue
+    }
+    // Match complete tokens. Never take a legal prefix of an oversized,
+    // redirected, escaped or otherwise malformed URL.
+    const prose = text.replace(/\S+/gu, (word) => {
+      if (!/(?::\/\/|magic-link#)/i.test(word)) return word
+      const link =
+        word.startsWith('<') && word.endsWith('>') ? word.slice(1, -1) : word
+      links.push(link)
+      return ' '
+    })
+    const numbers = Array.from(
+      prose.matchAll(/(?<![a-z\d_])\d{6}(?![a-z\d_])/gi)
+    )
+    if (numbers.length > 1) return ''
+    const number = numbers[0]
+    if (!number) continue
+    const offset = number.index ?? 0
+    const before = prose.slice(Math.max(0, offset - 100), offset)
+    const after = prose.slice(offset + 6, offset + 106)
+    const label = before.match(MAIL_CODE_LABEL)
+    const postLabel = after.replace(
+      /^\s*(?:is (?:your|the)|是(?:您|你)的)\s*/i,
+      ''
+    )
+    if (
+      (label &&
+        /^\s*(?:is|是|为|為)?\s*[:：-]?\s*$/i.test(
+          before.slice((label.index ?? 0) + label[0].length)
+        )) ||
+      (postLabel !== after && postLabel.search(MAIL_CODE_LABEL) === 0)
+    ) {
+      codes.add(number[0])
+    }
+  }
+  for (const link of links) {
+    if (MAIL_FOOTER.test(link)) continue
+    if (!MAIL_LINK.test(link)) return ''
+    codes.add(link)
+  }
+  return codes.size === 1 ? Array.from(codes)[0] : ''
+}

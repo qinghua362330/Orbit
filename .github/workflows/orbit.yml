@@ -37,4 +37,7 @@ jobs:
           done
       - name: Test terminal placement and lifecycle without an account
         working-directory: terminal
-        run: python3 -B -m unittest test_run test_linux_worker test_cluster_worker kvm.test_runner
+        run: python3 -B -m unittest test_run test_worker test_linux_worker test_cluster_worker test_proxy kvm.test_runner
+      - name: Test native slot sign-in with an offline CLI and synthetic mail
+        working-directory: terminal/slot
+        run: python3 -B -m unittest test_browserlogin

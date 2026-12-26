@@ -258,6 +258,8 @@ class Container:
             f"type=bind,src={self.run},dst=/run/cc-slot",
             "--mount",
             f"type=bind,src={cli},dst={CLI_PATH},readonly",
+            "--shm-size",
+            "256m",
             "--tmpfs",
             "/tmp:rw,exec,nosuid,nodev,size=768m,mode=1777",
             *proxy_env_args(proxy_url),
