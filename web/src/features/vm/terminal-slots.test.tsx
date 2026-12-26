@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CreateVmBody } from './create-vm-dialog'
 import { TerminalIntegrity } from './terminal-integrity'
+import { TerminalProxyBinding } from './terminal-proxy-field'
 import { TerminalSessionList } from './terminal-session-list'
 import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
@@ -44,6 +45,29 @@ function renderCreate(
 afterEach(() => vi.unstubAllGlobals())
 
 describe('本机终端槽', () => {
+  it('运行时只显示出口摘要，不能换绑，也不会渲染代理凭证', () => {
+    const summary = (proxy_id: string | null) =>
+      renderToStaticMarkup(<TerminalProxyBinding vm={{ ...vm, proxy_id }} />)
+    expect(summary('px-1')).toContain('px-1')
+    expect(summary('px-1')).not.toContain('terminal-proxy-rebind')
+    expect(summary('px-local-node-1')).toContain('节点本机')
+    expect(summary(null)).toContain('未绑定')
+    expect(summary('socks5://test:secret@example.invalid:1080')).not.toMatch(
+      /socks5|secret|example.invalid/
+    )
+  })
+
+  it('仅已停止且无活动连接的槽位可更换出口', () => {
+    const render = (active: number) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <TerminalProxyBinding vm={{ ...vm, state: 'stopped', active }} />
+        </QueryClientProvider>
+      )
+    expect(render(0)).toContain('terminal-proxy-rebind')
+    expect(render(1)).not.toContain('terminal-proxy-rebind')
+  })
+
   it('只在当前启动完成校验后展示完整 SHA-256 和对应版本的官方清单', () => {
     const hash = '2a'.repeat(32)
     const row: TerminalSlot = { ...vm, cli: '2.1.357', cli_sha256: hash }

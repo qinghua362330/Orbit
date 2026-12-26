@@ -22,6 +22,8 @@ from unittest import mock
 
 from browserlogin import Login
 from gateway import start_gateway
+from proxy_bridge import cli_proxy
+from proxyenv import apply as apply_proxy
 from proxyenv import write as write_proxy
 from runtime import Failure
 from signin_browser import (
@@ -459,6 +461,52 @@ class BridgeTests(unittest.TestCase):
         # Address type 3: the exit resolves claude.ai, as socks5h promises.
         self.assertEqual(upstream.targets, [("claude.ai", 443, 3)])
         self.assertEqual(upstream.auths, [("slot-user", "slot-pass")])
+
+    def test_native_login_and_terminal_use_only_the_local_http_endpoint(self):
+        for scheme in ("socks5h", "socks5"):
+            with closing(FakeExit("socks")) as upstream, tempfile.TemporaryDirectory() as root:
+                with cli_proxy(upstream.url(scheme)) as endpoint:
+                    self.assertRegex(endpoint, r"^http://127\.0\.0\.1:[0-9]+$")
+                    write_proxy(endpoint, Path(root))
+                    env = apply_proxy({"https_proxy": "wrong"}, root)
+                    self.assertEqual(env["https_proxy"], endpoint)
+                    self.assertEqual(env["HTTPS_PROXY"], endpoint)
+                    self.assertEqual(env["no_proxy"], "127.0.0.1,localhost,::1")
+                    self.assertNotIn("slot-pass", str(env))
+                    # Independent terminal and authorization clients share one exit.
+                    for host in ("api.anthropic.com", "platform.claude.com"):
+                        with socket.create_connection(
+                            ("127.0.0.1", int(endpoint.rsplit(":", 1)[1])), timeout=4
+                        ) as client:
+                            client.sendall(
+                                f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode()
+                            )
+                            self.assertIn(b" 200 ", client.recv(1024))
+                            client.sendall(b"tls-data")
+                            self.assertEqual(_exact(client, 8), b"tls-data")
+                    with closing(ProxyBridge(endpoint).start()) as browser:
+                        client = self.connect(browser)
+                        client.sendall(b"login")
+                        self.assertEqual(_exact(client, 5), b"login")
+                self.assertEqual(upstream.targets, [
+                    ("api.anthropic.com", 443, 3),
+                    ("platform.claude.com", 443, 3),
+                    ("claude.ai", 443, 3),
+                ])
+                self.assertEqual(upstream.auths, [("slot-user", "slot-pass")] * 3)
+
+    def test_native_proxy_does_not_expand_browser_access_or_allow_direct_fallback(self):
+        with closing(FakeExit("socks")) as upstream, cli_proxy(upstream.url("socks5h")) as endpoint:
+            with closing(ProxyBridge(endpoint).start()) as browser:
+                with socket.create_connection(browser.address, timeout=3) as client:
+                    client.sendall(b"CONNECT mcp-proxy.anthropic.com:443 HTTP/1.1\r\n\r\n")
+                    self.assertIn(b" 502 ", client.recv(1024))
+            with mock.patch.object(ProxyBridge, "_socks", side_effect=ConnectionRefusedError):
+                address = ("127.0.0.1", int(endpoint.rsplit(":", 1)[1]))
+                with socket.create_connection(address, timeout=4) as client:
+                    client.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+                    self.assertIn(b" 502 ", client.recv(1024))
+            self.assertEqual(upstream.targets, [])
 
     def test_an_http_exit_tunnels_the_browser_with_its_credential(self):
         upstream = FakeExit("http")

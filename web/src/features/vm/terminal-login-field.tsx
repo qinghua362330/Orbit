@@ -220,7 +220,12 @@ function ManualLink({ current }: { current: TerminalLoginState }) {
   )
 }
 
-function LoginPanel({ vm }: { vm: TerminalSlot }) {
+type LoginPanelProps = {
+  vm: TerminalSlot
+  onShowTerminal: () => void
+}
+
+function LoginPanel({ vm, onShowTerminal }: LoginPanelProps) {
   const [session] = useState(
     () => new TerminalLoginSession(terminalPath(vm.id) + '/login')
   )
@@ -242,6 +247,13 @@ function LoginPanel({ vm }: { vm: TerminalSlot }) {
   const active = current?.active === true
   const disabled = !!pending || unavailable === true
   const completed = current?.state === 'done' && !active && locked && !review
+  const canShowTerminal =
+    ready &&
+    current?.loggedIn &&
+    !active &&
+    !review &&
+    current.state !== 'error' &&
+    !unavailable
   const summary = !ready
     ? '请先启动槽位。'
     : unavailable
@@ -260,7 +272,7 @@ function LoginPanel({ vm }: { vm: TerminalSlot }) {
                   ? '使用邮箱登录，或在官方页面手动授权。'
                   : '在官方页面完成授权后，粘贴授权码。'
   return (
-    <div className='min-h-0 space-y-2 overflow-y-auto px-4 py-2 sm:px-6'>
+    <div className='space-y-2 px-4 py-2 sm:px-6'>
       <div className='flex flex-wrap items-center gap-2'>
         <Button
           type='button'
@@ -279,6 +291,21 @@ function LoginPanel({ vm }: { vm: TerminalSlot }) {
         <p className='min-w-0 flex-1 basis-40 text-xs text-muted-foreground'>
           {summary}
         </p>
+        {canShowTerminal ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={!!pending}
+            onClick={() => {
+              if (session.view.current?.active) return
+              if (expanded) void session.change()
+              onShowTerminal()
+            }}
+          >
+            查看终端
+          </Button>
+        ) : null}
         {ready && (unavailable || locked) ? (
           <Button
             type='button'
@@ -350,7 +377,7 @@ function LoginPanel({ vm }: { vm: TerminalSlot }) {
                 {review || current.state === 'error'
                   ? '请先在槽内终端检查账号，面板不会替换已有凭证。'
                   : completed
-                    ? 'Claude Code 已确认登录，凭证保存在当前槽内。'
+                    ? 'Claude Code 已确认登录。点击「查看终端」继续，若已断开请点击「重新打开」。'
                     : active
                       ? '检测到已有登录凭证。请等待本次状态确认，或取消本次授权。'
                       : '当前账号已登录。为保护已有凭证，无法直接替换账号。'}
@@ -427,11 +454,17 @@ function LoginPanel({ vm }: { vm: TerminalSlot }) {
   )
 }
 
-export function TerminalLoginField({ vm }: { vm: TerminalSlot }) {
+export function TerminalLoginField({ vm, onShowTerminal }: LoginPanelProps) {
   if (
     vm.mode !== 'native' ||
     (vm.platform !== 'kvm' && vm.platform !== 'docker')
   )
     return null
-  return <LoginPanel key={vm.id + ':' + vm.state} vm={vm} />
+  return (
+    <LoginPanel
+      key={vm.id + ':' + vm.state}
+      vm={vm}
+      onShowTerminal={onShowTerminal}
+    />
+  )
 }

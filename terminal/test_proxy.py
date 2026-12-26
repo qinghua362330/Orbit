@@ -155,21 +155,27 @@ class Container(unittest.TestCase):
             proxy_url,
         )
 
-    def test_a_bound_proxy_is_forced_on_every_proxy_variable(self):
-        argv = self.args(URL)
+    def test_socks_binding_does_not_enter_docker_args_or_inspect(self):
+        for url in (URL, URL.replace("socks5h:", "socks5:")):
+            argv = self.args(url)
+            self.assertNotIn("--env", argv)
+            self.assertFalse(any("secret" in value or "socks5" in value for value in argv))
+
+    def test_a_bound_http_proxy_is_forced_on_every_proxy_variable(self):
+        argv = self.args(CLEAN)
         pairs = dict(
             argv[i + 1].split("=", 1)
             for i, value in enumerate(argv)
             if value == "--env"
         )
         for name in proxyenv.NAMES:
-            self.assertEqual(pairs[name], URL, name)
+            self.assertEqual(pairs[name], CLEAN, name)
         self.assertEqual(pairs["NO_PROXY"], "127.0.0.1,localhost,::1")
         self.assertEqual(pairs["no_proxy"], "127.0.0.1,localhost,::1")
         # The environment stays behind the image and the mode argument.
         self.assertEqual(argv[-2], "sha256:" + "b" * 64)
         self.assertEqual(argv[-1], "native")
-        self.assertNotIn(URL, argv)
+        self.assertNotIn(CLEAN, argv)
 
     def test_an_unbound_slot_gets_no_proxy_environment(self):
         argv = self.args(None)

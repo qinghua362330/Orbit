@@ -62,6 +62,16 @@ export function TerminalSlotDetails({
   const [openedApi, setOpenedApi] = useState(section === 'api')
   const [openedUsage, setOpenedUsage] = useState(section === 'usage')
   const [tab, setTab] = useState<TerminalSection>(section)
+  const terminalTab = useRef<HTMLButtonElement>(null)
+  function showTerminal() {
+    setVisited(true)
+    setTab('terminal')
+    // 授权表单收起、终端标签可见后再滚动，不重建已经打开的会话。
+    requestAnimationFrame(() => {
+      terminalTab.current?.focus({ preventScroll: true })
+      terminalTab.current?.scrollIntoView({ block: 'start' })
+    })
+  }
   const [sending, setSending] = useState(false)
   const [route, setRoute] = useState<ProbeProtocol>('messages')
   // 只在选择历史时读取草稿标记。消息正文始终留在各自的输入组件。
@@ -87,7 +97,7 @@ export function TerminalSlotDetails({
   return (
     <Sheet open onOpenChange={(open) => !open && close()}>
       <SheetContent
-        className='vm-ed ve-drawer sm:max-w-none'
+        className='vm-ed ve-drawer overflow-y-auto sm:max-w-none [&>*]:shrink-0'
         style={{ width: 'min(920px, 100vw)' }}
         onEscapeKeyDown={(e) => {
           if ((e.target as Element)?.closest?.('.xterm')) e.preventDefault()
@@ -107,10 +117,12 @@ export function TerminalSlotDetails({
           </SheetDescription>
         </header>
         <TerminalProxyBinding vm={vm} />
-        {vm.mode === 'native' ? <TerminalLoginField vm={vm} /> : null}
+        {vm.mode === 'native' ? (
+          <TerminalLoginField vm={vm} onShowTerminal={showTerminal} />
+        ) : null}
         <Tabs
           value={tab}
-          className='min-h-0 flex-1 gap-4 p-4 sm:p-6'
+          className='min-h-[22rem] flex-1 gap-4 p-4 sm:p-6'
           onValueChange={(value) => {
             setTab(value as TerminalSection)
             if (value === 'terminal') setVisited(true)
@@ -119,7 +131,9 @@ export function TerminalSlotDetails({
           }}
         >
           <TabsList aria-label='终端槽位详情'>
-            <TabsTrigger value='terminal'>终端</TabsTrigger>
+            <TabsTrigger ref={terminalTab} value='terminal'>
+              终端
+            </TabsTrigger>
             <TabsTrigger value='usage'>用量</TabsTrigger>
             <TabsTrigger value='api'>接口</TabsTrigger>
           </TabsList>

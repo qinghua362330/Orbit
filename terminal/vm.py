@@ -216,6 +216,7 @@ test -x {remote}
         "bridge",
         "browserlogin",
         "signin_browser",
+        "proxy_bridge",
         "proxyenv",
         "contracts",
         "media",

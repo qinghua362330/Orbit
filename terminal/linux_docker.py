@@ -93,12 +93,16 @@ def parameter(path):
 def proxy_env_args(proxy_url):
     """`docker run --env` pairs that force every guest process through the proxy.
 
-    Only 127.0.0.1 / localhost / ::1 bypass it, so the guest gateway and its
-    Unix socket are never proxied while all upstream egress is.
+    HTTP proxies are compatible with the CLI as-is. For a SOCKS binding
+    the managed process will supply a private HTTP endpoint instead.
     """
     if proxy_url is None:
         return []
     check(PROXY_URL.fullmatch(proxy_url))
+    # SOCKS credentials travel only in the verified control pipe. The slot
+    # owns its CONNECT endpoint, which doesn't exist until after startup.
+    if proxy_url.startswith(("socks5://", "socks5h://")):
+        return []
     args = []
     for name in PROXY_NAMES:
         args += ["--env", f"{name}={proxy_url}"]

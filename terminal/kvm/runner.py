@@ -414,12 +414,37 @@ def power_down(proc, booted, timeout=40):
     return proc.returncode == 0
 
 
+def native_config(line, lifetime):
+    # Existing KVM disks keep their original guest files. Adapt the binding
+    # before the private SSH handoff, without modifying the disk or CLI.
+    from slot.proxy_bridge import cli_proxy
+
+    try:
+        config = json.loads(line)
+        require(isinstance(config, dict), "Invalid guest configuration")
+        upstream = config.get("proxy_url")
+        endpoint = lifetime.enter_context(cli_proxy(upstream, kvm=True))
+        if endpoint == upstream:
+            return line
+        config["proxy_url"] = endpoint
+        return json.dumps(config, separators=(",", ":")).encode() + b"\n"
+    except (ValueError, OSError, RecursionError):
+        raise Refused("Invalid guest proxy configuration") from None
+
+
 def managed(proc, mode):
+    with contextlib.ExitStack() as lifetime:
+        return _managed(proc, mode, lifetime)
+
+
+def _managed(proc, mode, lifetime):
     # stdin is a dedicated lifetime pipe. The payload crosses it only once.
     # Closing it lets gateway.watch_parent finish the ledger before ACPI.
     client = subprocess.Popen(ssh(mode), stdin=subprocess.PIPE, bufsize=0, start_new_session=True)
     result = None
     try:
+        pending = bytearray()
+        configured = False
         poll = select.poll()
         poll.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
         while not STOP.is_set() and proc.poll() is None and client.poll() is None:
@@ -428,6 +453,15 @@ def managed(proc, mode):
             chunk = os.read(0, 4096)
             if not chunk:
                 break
+            if mode == "native" and not configured:
+                pending.extend(chunk)
+                require(len(pending) <= 8192, "Guest configuration too long")
+                if b"\n" not in pending:
+                    continue
+                require(pending.find(b"\n") == len(pending) - 1, "Invalid configuration frame")
+                chunk = native_config(bytes(pending), lifetime)
+                pending.clear()
+                configured = True
             require(client.stdin.write(chunk) == len(chunk), "Short control write")
     finally:
         client.stdin.close()
@@ -566,6 +600,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # -I excludes the current directory. Only import the image's read-only module.
+    sys.path.insert(0, str(SEED))
     try:
         raise SystemExit(main())
     except Refused as exc:

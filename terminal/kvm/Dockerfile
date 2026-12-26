@@ -35,7 +35,7 @@ COPY --from=guest-base /etc/debian_version /tmp/guest-debian-version
 FROM guest-base AS guest
 COPY slot/archive.py slot/attach.py slot/bridge.py slot/browserlogin.py slot/contracts.py \
      slot/gateway.py slot/media.py slot/meter.py slot/mock_model.py slot/official.py \
-     slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/signin_browser.py \
+     slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/proxy_bridge.py slot/signin_browser.py \
      slot/runtime.py slot/schema.py slot/terminal.py slot/turn_options.py slot/kin-terminal-guest \
      /opt/orbit/
 COPY kvm/guest-init kvm/guest-command.py kvm/sshd_config /usr/local/lib/orbit/
@@ -81,10 +81,11 @@ FROM runner-base AS runner
 COPY --from=disk /base.qcow2 /opt/orbit/base.qcow2
 COPY --from=guest /boot/orbit-kernel /opt/orbit/kernel
 COPY --from=guest /boot/orbit-initrd /opt/orbit/initrd
+COPY --chmod=0444 slot/proxy_bridge.py /opt/orbit/slot/proxy_bridge.py
 COPY kvm/runner.py /usr/local/bin/orbit-guest
 RUN chmod 0555 /usr/local/bin/orbit-guest \
  && chmod 0444 /opt/orbit/* \
- && python3 -IB -c 'import ast; ast.parse(open("/usr/local/bin/orbit-guest").read())' \
+ && python3 -IB -c 'import ast, sys; sys.path.insert(0,"/opt/orbit"); import slot.proxy_bridge; ast.parse(open("/usr/local/bin/orbit-guest").read())' \
  && qemu-system-x86_64 -accel help | grep -x kvm \
  && qemu-system-x86_64 -netdev help | grep -x user
 LABEL vm2api.terminal.kvm="1"

@@ -23,6 +23,7 @@ from browserlogin import Login, UNMANAGED
 from meter import UsageLedger
 from official import CLI_SHA, CLI_VERSION, IntegrityError, OfficialCLI
 from openai_compat import Adapter
+from proxy_bridge import cli_proxy
 from proxyenv import clear as clear_proxy
 from proxyenv import valid as valid_proxy
 from proxyenv import write as write_proxy
@@ -1161,7 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
         ) as e:
             if slot is None:
                 self.error(
-                    400, str(e)[:180] if type(e) == ValueError else "Malformed request"
+                    400, str(e)[:180] if type(e) is ValueError else "Malformed request"
                 )
             else:
                 self.error(502, "Unexpected CLI or adapter response")
@@ -1242,6 +1243,13 @@ def local_key(folder):
 
 
 def main(*, managed_listener=None):
+    # The resident process, auth subprocesses and a separately attached PTY
+    # must all see the same working endpoint until the gateway has stopped.
+    with contextlib.ExitStack() as lifetime:
+        return _main(lifetime, managed_listener)
+
+
+def _main(lifetime, managed_listener):
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -1305,6 +1313,8 @@ def main(*, managed_listener=None):
             proxy_url = config.get("proxy_url")
             if proxy_url is not None and not valid_proxy(proxy_url):
                 raise ValueError
+            if args.native:
+                proxy_url = lifetime.enter_context(cli_proxy(proxy_url))
             if proxy_url is None:
                 clear_proxy()
             else:

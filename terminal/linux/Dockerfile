@@ -9,7 +9,7 @@ RUN groupadd -g 32271 slot && useradd -m -d /home/slot -u 32271 -g slot -s /bin/
 ENV LANG=C.UTF-8 HOME=/home/slot PATH=/home/slot/.local/bin:/usr/local/bin:/usr/bin:/bin DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 COPY slot/archive.py slot/attach.py slot/bridge.py slot/browserlogin.py slot/contracts.py \
      slot/gateway.py slot/media.py slot/meter.py slot/mock_model.py slot/official.py \
-     slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/signin_browser.py \
+     slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/proxy_bridge.py slot/signin_browser.py \
      slot/runtime.py slot/schema.py slot/terminal.py slot/turn_options.py slot/kin-terminal-guest linux/guest.py /opt/terminal/
 RUN chmod 755 /opt/terminal && chmod 644 /opt/terminal/*.py && chmod 755 /opt/terminal/kin-terminal-guest \
  && test -x /usr/bin/chromium \

@@ -331,7 +331,7 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(child.wait(timeout=5), 0, child.stderr.read())
 
     def test_control_eof_reaches_managed_ssh(self):
-        data = [b"one JSON line\n", b""]
+        data = [b'{"client_key":"test","proxy_url":null}\n', b""]
         child = Mock()
         child.poll.return_value = None
         child.wait.return_value = 0
@@ -344,6 +344,53 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(vm.managed(child, "native"), 0)
         child.stdin.write.assert_called_once_with(data[0])
         child.stdin.close.assert_called_once()
+
+    def test_native_guest_uses_wrapper_http_and_preserves_config_and_disk(self):
+        config = dict(client_key="opaque", upstream_key=None, proxy_url="socks5h://a:b@127.0.0.1:1080")
+        line = json.dumps(config).encode() + b"\n"
+        with contextlib.ExitStack() as lifetime:
+            message = vm.native_config(line, lifetime)
+            self.assertNotIn(b"socks5", message)
+            self.assertNotIn(b"a:b", message)
+            forwarded = json.loads(message)
+            self.assertEqual(forwarded["client_key"], "opaque")
+            self.assertIsNone(forwarded["upstream_key"])
+            self.assertRegex(forwarded["proxy_url"], r"^http://10\.0\.2\.2:[0-9]+$")
+            self.assertTrue(message.endswith(b"\n"))
+            address = ("127.0.0.1", int(forwarded["proxy_url"].split(":")[-1]))
+            with socket.create_connection(address, timeout=2) as conn:
+                conn.sendall(b"CONNECT bad.invalid:443 HTTP/1.1\r\n\r\n")
+                self.assertIn(b"502", conn.recv(1024))
+        with self.assertRaises(OSError):
+            socket.create_connection(address, timeout=1).close()
+
+    def test_native_ssh_configuration_split_across_reads_and_early_eof(self):
+        config = b'{"proxy_url":"socks5://u:p@127.0.0.1:1080","client_key":"a"}\n'
+        for chunks, count in (([config[:10], config[10:], b""], 1), ([config[:10], b""], 0)):
+            child = Mock()
+            child.poll.return_value = None
+            child.wait.return_value = 0
+            child.stdin.write.side_effect = len
+            poll = Mock()
+            poll.poll.return_value = [(0, 1)]
+            with patch.object(vm.subprocess, "Popen", return_value=child), \
+                 patch.object(vm.select, "poll", return_value=poll), \
+                 patch.object(os, "read", side_effect=chunks):
+                self.assertEqual(vm.managed(child, "native"), 0)
+            self.assertEqual(child.stdin.write.call_count, count)
+            if count:
+                self.assertNotIn(b"u:p", child.stdin.write.call_args.args[0])
+            child.stdin.close.assert_called_once()
+
+    def test_native_proxy_fails_closed_without_exposing_config(self):
+        with contextlib.ExitStack() as lifetime:
+            for raw in (b"null", b"not-json", b'{"proxy_url":"socks5h://user:secret@bad:port"}',
+                        b'{"proxy_url":"ftp://bad"}', b'{"proxy_url":false}'):
+                with self.assertRaises(vm.Refused) as caught:
+                    vm.native_config(raw, lifetime)
+                self.assertNotIn("secret", str(caught.exception))
+            for line in (b'{"proxy_url":"http://example.invalid:8020"}\n', b"{}\n"):
+                self.assertEqual(vm.native_config(line, lifetime), line)
 
     def test_attach_disconnect_and_cancelled_lease(self):
         lease = "a" * 32
