@@ -1,4 +1,4 @@
-import { Fragment, useRef } from 'react'
+import { Fragment, useRef, type RefObject } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
@@ -11,6 +11,9 @@ import {
   Link2,
   MoreHorizontal,
   Play,
+  Power,
+  PowerOff,
+  SquareTerminal,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -41,6 +44,13 @@ import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { useVmActions, type VmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { useVmPerms, type VmPerms } from '@/features/vm/vm-perms'
+import {
+  canRun,
+  useTerminalCommand,
+  type TerminalCommand,
+} from './terminal-commands'
+import type { TerminalSlot } from './terminal-slots'
+import { terminalRow } from './terminal-vm'
 
 /** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
 export function refreshBlockedReason(vm: Vm): string {
@@ -114,9 +124,15 @@ function ownerItems(
 export function slotMenuGroups(
   vm: Vm,
   actions: VmActions,
-  perms: VmPerms
+  perms: VmPerms,
+  command?: TerminalCommand | null
 ): SlotMenuItem[][] {
   const admin = actions.isAdmin ?? perms.admin
+  const terminal = terminalRow(vm)
+  if (terminal)
+    return admin && !actions.readOnly && command
+      ? terminalMenuGroups(terminal.slot, command)
+      : []
   const restricted = restrictionTitle(vm)
   const test: SlotMenuItem = {
     key: 'test',
@@ -337,6 +353,164 @@ export function slotMenuGroups(
     .filter((items) => items.length > 0)
 }
 
+// Shared layout and ordering. A native slot never inherits credential,
+// kernel or ownership actions from a VM with the same public identifier.
+export function terminalMenuGroups(
+  slot: TerminalSlot,
+  command: TerminalCommand
+): SlotMenuItem[][] {
+  const ready = slot.state === 'ready'
+  const start = slot.state === 'stopped' || slot.state === 'error'
+  const power = start ? 'start' : 'stop'
+  const login =
+    slot.mode === 'native' &&
+    (slot.platform === 'docker' || slot.platform === 'kvm')
+  const busy = slot.active ? '仍有活动连接，请先结束会话' : undefined
+  function unavailable(
+    key: string,
+    label: string,
+    icon: LucideIcon,
+    title: string,
+    destructive = false
+  ): SlotMenuItem {
+    return {
+      key,
+      label,
+      icon,
+      title,
+      disabled: true,
+      destructive,
+      run: () => undefined,
+    }
+  }
+  const off = '请先启动槽位'
+  const runtime: SlotMenuItem[] = [
+    {
+      key: 'terminal',
+      label: '终端',
+      icon: SquareTerminal,
+      disabled: !ready,
+      title: ready ? undefined : off,
+      run: () => command('terminal', [slot]),
+    },
+  ]
+  if (slot.platform === 'docker' || slot.platform === 'kvm')
+    runtime.push({
+      key: 'proxy',
+      label: '代理配置',
+      icon: Globe,
+      run: () => command('proxy', [slot]),
+    })
+  runtime.push(
+    {
+      key: power,
+      label: start ? '启动' : '停止',
+      icon: start ? Power : PowerOff,
+      disabled: !canRun(slot, power),
+      title: busy,
+      run: () => command(power, [slot]),
+    },
+    {
+      key: 'restart',
+      label: '重启',
+      icon: RotateCcw,
+      disabled: !canRun(slot, 'restart'),
+      title:
+        busy ||
+        (slot.mode === 'deepseek'
+          ? '需先停止，再提供密钥启动'
+          : !ready
+            ? off
+            : undefined),
+      run: () => command('restart', [slot]),
+    }
+  )
+  return [
+    [
+      {
+        key: 'test',
+        label: '连通性测试',
+        icon: Play,
+        iconClass: 'text-[color:var(--status-ok)]',
+        run: () => command('api', [slot]),
+      },
+      {
+        key: 'stats',
+        label: '查看统计',
+        icon: BarChart3,
+        iconClass: 'text-[color:var(--tier-pro-solid)]',
+        run: () => command('usage', [slot]),
+      },
+      {
+        key: 'reauth',
+        label: '重新授权',
+        icon: Link2,
+        disabled: !login || !ready,
+        title: !login ? '此运行模式未提供授权入口' : !ready ? off : undefined,
+        run: () => command('login', [slot]),
+      },
+      unavailable(
+        'refresh',
+        '刷新令牌',
+        RefreshCw,
+        '凭证由槽内客户端管理，面板不能刷新'
+      ),
+      unavailable('package', '打包 JSON', Download, '原生槽不提供凭证导出'),
+      unavailable(
+        'assign',
+        '分配给租户',
+        UserRoundPlus,
+        '原生槽不支持租户分配'
+      ),
+      unavailable('supplier', '标记供应商', Tag, '原生槽不提供供应商字段'),
+      unavailable(
+        'expiry',
+        '设置订阅到期',
+        CalendarClock,
+        '原生槽不提供订阅到期字段'
+      ),
+      unavailable(
+        'active',
+        '设为活跃',
+        Star,
+        '原生槽按 API Key 绑定，不能设为面板默认实例'
+      ),
+    ],
+    [
+      unavailable(
+        'service',
+        '恢复服务',
+        LifeBuoy,
+        '原生槽没有托管内核恢复服务'
+      ),
+    ],
+    runtime,
+    [
+      unavailable(
+        'recover',
+        '恢复状态',
+        RotateCcw,
+        '原生槽不提供冷却或熔断重置',
+        true
+      ),
+      unavailable('reset', '重置实例', RotateCcw, '原生槽不支持重置实例', true),
+      {
+        key: 'remove',
+        label: '删除',
+        icon: Trash2,
+        destructive: true,
+        disabled: !canRun(slot, 'delete'),
+        title:
+          busy ||
+          (!canRun(slot, 'delete')
+            ? '仅允许移入回收站的已停止槽位可删除'
+            : undefined),
+        run: () => command('delete', [slot]),
+      },
+    ],
+  ]
+}
+
 /** 行尾扩展菜单；破坏性操作收在最后一条分隔线之后。 */
 export function VmActionMenu({
   vm,
@@ -348,8 +522,50 @@ export function VmActionMenu({
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
-  // 只读视图不出现任何操作入口。
   if (actions.readOnly === true) return null
+  const native = terminalRow(vm)
+  if (native)
+    return (actions.isAdmin ?? perms.admin) ? (
+      <TerminalActionMenu slot={native.slot} className={className} />
+    ) : null
+  return renderSlotMenu({
+    groups: slotMenuGroups(vm, actions, perms),
+    label: vm.gemini ? vm.name || vm.id : vm.id,
+    className,
+    moreBtnRef,
+  })
+}
+
+export function TerminalActionMenu({
+  slot,
+  className,
+}: {
+  slot: TerminalSlot
+  className?: string
+}) {
+  const command = useTerminalCommand()
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  if (!command) return null
+  return renderSlotMenu({
+    groups: terminalMenuGroups(slot, command),
+    label: slot.id,
+    className,
+    moreBtnRef,
+  })
+}
+
+function renderSlotMenu({
+  moreBtnRef,
+  groups,
+  label,
+  className,
+}: {
+  moreBtnRef: RefObject<HTMLButtonElement | null>
+  groups: SlotMenuItem[][]
+  label: string
+  className?: string
+}) {
+  if (!groups.length) return null
   return (
     <DropdownMenu>
       <Tooltip>
@@ -364,7 +580,7 @@ export function VmActionMenu({
                 'relative size-7 text-muted-foreground pointer-coarse:size-9 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11',
                 className
               )}
-              aria-label={`更多操作 ${vm.gemini ? vm.name || vm.id : vm.id}`}
+              aria-label={`更多操作 ${label}`}
               onClick={(e) => e.stopPropagation()}
             >
               <MoreHorizontal className='size-4' />
@@ -378,7 +594,7 @@ export function VmActionMenu({
         className='w-44'
         onClick={(e) => e.stopPropagation()}
       >
-        {slotMenuGroups(vm, actions, perms).map((items, i) => (
+        {groups.map((items, i) => (
           <Fragment key={items[0].key}>
             {i ? <DropdownMenuSeparator /> : null}
             {items.map((item) => (
@@ -387,6 +603,12 @@ export function VmActionMenu({
                 variant={item.destructive ? 'destructive' : 'default'}
                 disabled={item.disabled}
                 title={item.title}
+                aria-description={item.title}
+                className={
+                  item.disabled && item.title
+                    ? 'data-disabled:pointer-events-auto data-disabled:cursor-not-allowed'
+                    : undefined
+                }
                 onSelect={() => item.run(moreBtnRef.current)}
               >
                 <item.icon className={item.iconClass} />

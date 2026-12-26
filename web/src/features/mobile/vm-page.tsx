@@ -22,16 +22,19 @@ import {
 import { capabilitiesFor } from '@/features/auth/capabilities'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { TerminalSlotList } from '@/features/vm/terminal-slot-list'
+import { TerminalCommands } from '@/features/vm/terminal-commands'
+import { useTerminalInventory } from '@/features/vm/terminal-slot-list'
 import {
   terminalClusterWarning,
   useTerminalSlots,
 } from '@/features/vm/terminal-slots'
+import { terminalRow } from '@/features/vm/terminal-vm'
 import { useVmSlots } from '@/features/vm/use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from '@/features/vm/vm-batch'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
 import { fleetSummary, groupSlots } from '@/features/vm/vm-brief-model'
 import { StateMark } from '@/features/vm/vm-brief-parts'
+import { VmInventoryNotice } from '@/features/vm/vm-inventory-notice'
 import { useVmListDialogs } from '@/features/vm/vm-list-dialogs'
 import {
   PLATFORM_LABELS,
@@ -69,7 +72,7 @@ const STATES = Object.keys(VM_STATES) as VmListState[]
  */
 export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const data = useVmSlots()
-  const { me, vmsQ, gemini, isAdmin, readOnly, slots, loaded } = data
+  const { me, vmsQ, gemini, isAdmin, readOnly, slots: regular, loaded } = data
   const [prefs, patch] = useMobileVmPrefs()
   const [tree, setTree] = useTreePrefs()
   const [q, setQ] = useState('')
@@ -81,6 +84,7 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const {
     slots: allTerminals,
     failed: terminalFailed,
+    pending: terminalPending,
     clusterUnavailable,
   } = useTerminalSlots()
   const role = me.data?.role
@@ -90,7 +94,11 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const kind = prefs.platform === 'gemini' && !isAdmin ? 'all' : prefs.platform
   const dialogs = useVmListDialogs(kind, (next) => patch({ platform: next }))
   const showTerminals = kind === 'all' || kind === 'claude'
-  const terminalSlots = showTerminals ? allTerminals : undefined
+  const {
+    slots,
+    act,
+    dialogs: terminalDialogs,
+  } = useTerminalInventory(regular, readOnly ? undefined : allTerminals)
   useEffect(() => {
     document.title = '虚拟机 · Orbit'
   }, [])
@@ -129,8 +137,12 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
     () => filterVms(scoped, q, filter, kind),
     [scoped, q, filter, kind]
   )
-  // Google 清单独立加载，先到就先显示；和电脑版一致。
-  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
+  // 三套数据源独立加载。VM 清单较慢或失败时，仍可操作先返回的原生槽。
+  const showIndependentFirst =
+    (kind === 'all' && list.some((vm) => vm.gemini)) ||
+    (showTerminals && !readOnly && !!allTerminals?.length)
+  const waitingForTerminal =
+    showTerminals && !readOnly && terminalPending && !slots.length
   const rows = useMemo(
     () => (board ? [] : groupSlots(list, pin).flatMap((group) => group.vms)),
     [board, list, pin]
@@ -185,7 +197,15 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
       supplier: MOBILE_VM_DEFAULTS.supplier,
     })
   }
-  const openSlot = useCallback((vm: Vm) => setOpened({ id: vm.id }), [])
+  const openSlot = useCallback(
+    (vm: Vm) => {
+      const native = terminalRow(vm)?.slot
+      if (native)
+        return act(native.state === 'ready' ? 'terminal' : 'usage', [native])
+      setOpened({ id: vm.id })
+    },
+    [act]
+  )
   const toggle = selection?.onToggle
   const tapTile = useCallback(
     (vm: Vm) => {
@@ -213,11 +233,7 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
       {(['all', ...VM_PLATFORMS] as const)
         .filter((key) => key !== 'gemini' || isAdmin)
         .map((key) => {
-          const count =
-            scoped.filter((vm) => matchesKind(vm, key)).length +
-            (key === 'all' || key === 'claude'
-              ? (allTerminals?.length ?? 0)
-              : 0)
+          const count = scoped.filter((vm) => matchesKind(vm, key)).length
           return (
             <button
               key={key}
@@ -281,294 +297,263 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
       ))}
     </div>
   )
-  if (terminalSlots && !readOnly && !slots.length && !vmsQ.isError) {
-    return (
+  return (
+    <TerminalCommands.Provider value={act}>
       <Main fluid className='vm-ed ve-page m-page m-vms grow'>
         <h1 className='sr-only'>虚拟机</h1>
-        <HeaderActions>{views}</HeaderActions>
-        {linuxTerminals && <div className='px-4 pt-2'>{platforms}</div>}
-        {clusterUnavailable && (
+        <HeaderActions>
+          {views}
+          {linuxTerminals && canCreate && !readOnly && (
+            <button
+              type='button'
+              className='m-x'
+              aria-label='创建槽位'
+              onClick={dialogs.openCreate}
+            >
+              <Plus aria-hidden />
+            </button>
+          )}
+          <button
+            type='button'
+            className='m-x'
+            aria-label='显示和操作'
+            onClick={() => setOptionsOpen(true)}
+          >
+            <SlidersHorizontal aria-hidden />
+          </button>
+        </HeaderActions>
+        {showTerminals && clusterUnavailable && (
           <p role='alert' className='px-4 py-2 text-sm text-destructive'>
             {terminalClusterWarning}
           </p>
         )}
-        <div className='flex items-center justify-between px-4 pt-3'>
-          <h2 className='font-semibold'>终端槽位</h2>
-          <Button size='sm' aria-label='创建槽位' onClick={dialogs.openCreate}>
-            <Plus />
-            创建槽位
-          </Button>
-        </div>
-        <SlotStage
-          data={data}
-          dialogs={dialogs}
-          order={[]}
-          opened={null}
-          onOpen={setOpened}
-        >
-          <div className='min-w-0 px-4'>
-            <TerminalSlotList slots={terminalSlots} grid={board} standalone />
-          </div>
-        </SlotStage>
-      </Main>
-    )
-  }
-  return (
-    <Main fluid className='vm-ed ve-page m-page m-vms grow'>
-      <h1 className='sr-only'>虚拟机</h1>
-      <HeaderActions>
-        {views}
-        {linuxTerminals && canCreate && !readOnly && (
-          <button
-            type='button'
-            className='m-x'
-            aria-label='创建槽位'
-            onClick={dialogs.openCreate}
-          >
-            <Plus aria-hidden />
-          </button>
+        {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
+          <p className='px-4 py-2 text-sm text-destructive' role='alert'>
+            Claude Code 终端服务暂时不可用，请稍后重试。
+          </p>
         )}
-        <button
-          type='button'
-          className='m-x'
-          aria-label='显示和操作'
-          onClick={() => setOptionsOpen(true)}
+        {showIndependentFirst && (
+          <VmInventoryNotice
+            loading={vmsQ.isLoading}
+            error={vmsQ.error}
+            onRetry={() => void vmsQ.refetch()}
+          />
+        )}
+        <QueryGate
+          loading={
+            kind === 'gemini'
+              ? gemini.isLoading
+              : waitingForTerminal || (vmsQ.isLoading && !showIndependentFirst)
+          }
+          error={kind === 'gemini' || showIndependentFirst ? null : vmsQ.error}
+          onRetry={() => void vmsQ.refetch()}
+          skeleton={<VmListSkeleton />}
         >
-          <SlidersHorizontal aria-hidden />
-        </button>
-      </HeaderActions>
-      {showTerminals && clusterUnavailable && (
-        <p role='alert' className='px-4 py-2 text-sm text-destructive'>
-          {terminalClusterWarning}
-        </p>
-      )}
-      {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
-        <p className='px-4 py-2 text-sm text-destructive' role='alert'>
-          Claude Code 终端服务暂时不可用，请稍后重试。
-        </p>
-      )}
-      {!readOnly && terminalSlots?.length ? (
-        <div className='min-w-0 px-4'>
-          <TerminalSlotList slots={terminalSlots} grid={board} />
-        </div>
-      ) : null}
-      <QueryGate
-        loading={
-          kind === 'gemini'
-            ? gemini.isLoading
-            : vmsQ.isLoading && !showGoogleFirst
-        }
-        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
-        staleError={showGoogleFirst ? vmsQ.error : null}
-        isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
-        onRetry={() => void vmsQ.refetch()}
-        skeleton={<VmListSkeleton />}
-      >
-        <search aria-label='筛选槽位' className='m-stick'>
-          {board ? (
-            <>
-              <div role='group' aria-label='状态' className='m-counts'>
-                {STATES.map((key) => (
-                  <button key={key} {...state(key)}>
-                    <b data-state={key}>{counts[key]}</b>
-                    <span>
-                      <StateMark state={key} />
+          <search aria-label='筛选槽位' className='m-stick'>
+            {board ? (
+              <>
+                <div role='group' aria-label='状态' className='m-counts'>
+                  {STATES.map((key) => (
+                    <button key={key} {...state(key)}>
+                      <b data-state={key}>{counts[key]}</b>
+                      <span>
+                        <StateMark state={key} />
+                        {VM_STATES[key].label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div className='flex items-center gap-1'>
+                  {finding ? find(true) : platforms}
+                  <button
+                    type='button'
+                    className='m-x'
+                    aria-label={finding ? '关闭搜索' : '搜索虚拟机'}
+                    onClick={() => {
+                      setFinding(!finding)
+                      setQ('')
+                    }}
+                  >
+                    {finding ? <X aria-hidden /> : <Search aria-hidden />}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                {find(false)}
+                {platforms}
+                <div role='group' aria-label='状态' className='m-seg'>
+                  <button {...state('all')}>全部</button>
+                  {STATES.map((key) => (
+                    <button key={key} {...state(key)}>
                       {VM_STATES[key].label}
-                    </span>
-                  </button>
-                ))}
+                      <small>{counts[key]}</small>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            {!readOnly && supplier !== 'all' ? (
+              <button
+                type='button'
+                className='m-chip'
+                onClick={() => changeRange({ supplier: 'all' })}
+              >
+                正在按供应商筛选
+                <X aria-hidden />
+                <span className='sr-only'>取消</span>
+              </button>
+            ) : null}
+          </search>
+          <GeminiListNotice
+            kind={kind}
+            isAdmin={isAdmin}
+            failed={gemini.isError}
+            inventory={data.geminiInventory}
+            needsMaintenance={Boolean(data.geminiNeedsMaintenance)}
+          />
+          <SlotStage
+            data={data}
+            dialogs={dialogs}
+            batch={batch}
+            showSlotCode={showCode}
+            order={orderedIds.filter((id) => !terminalRow(slotById.get(id)))}
+            peek={board}
+            opened={opened}
+            onOpen={setOpened}
+          >
+            {list.length || (board && ordering) ? null : (
+              <div className='m-empty'>
+                <p>
+                  {slots.length ? '没有符合条件的虚拟机。' : '还没有虚拟机。'}
+                </p>
+                {slots.length ? (
+                  <Button type='button' variant='outline' onClick={reset}>
+                    清除筛选条件
+                  </Button>
+                ) : canCreate ? (
+                  <Button type='button' onClick={dialogs.openCreate}>
+                    创建槽位
+                  </Button>
+                ) : null}
               </div>
-              <div className='flex items-center gap-1'>
-                {finding ? find(true) : platforms}
-                <button
-                  type='button'
-                  className='m-x'
-                  aria-label={finding ? '关闭搜索' : '搜索虚拟机'}
-                  onClick={() => {
-                    setFinding(!finding)
-                    setQ('')
-                  }}
-                >
-                  {finding ? <X aria-hidden /> : <Search aria-hidden />}
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              {find(false)}
-              {platforms}
-              <div role='group' aria-label='状态' className='m-seg'>
-                <button {...state('all')}>全部</button>
-                {STATES.map((key) => (
-                  <button key={key} {...state(key)}>
-                    {VM_STATES[key].label}
-                    <small>{counts[key]}</small>
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-          {!readOnly && supplier !== 'all' ? (
-            <button
-              type='button'
-              className='m-chip'
-              onClick={() => changeRange({ supplier: 'all' })}
-            >
-              正在按供应商筛选
-              <X aria-hidden />
-              <span className='sr-only'>取消</span>
-            </button>
-          ) : null}
-        </search>
-        <GeminiListNotice
-          kind={kind}
-          isAdmin={isAdmin}
-          failed={gemini.isError}
-          inventory={data.geminiInventory}
-          needsMaintenance={Boolean(data.geminiNeedsMaintenance)}
-        />
-        <SlotStage
-          data={data}
-          dialogs={dialogs}
-          batch={batch}
-          showSlotCode={showCode}
-          order={orderedIds}
-          peek={board}
-          opened={opened}
-          onOpen={setOpened}
-        >
-          {list.length ||
-          terminalSlots?.length ||
-          (board && ordering) ? null : (
-            <div className='m-empty'>
-              <p>
-                {slots.length ? '没有符合条件的虚拟机。' : '还没有虚拟机。'}
+            )}
+            {board ? (
+              <VmBoard
+                tree={branches}
+                hits={hits}
+                metric={metric}
+                showCode={showCode}
+                collapsed={tree.collapsed}
+                openId={opened?.id ?? null}
+                selection={selection}
+                ordering={ordering}
+                orderingId={orderingId}
+                onTap={tapTile}
+                onCollapse={(key) =>
+                  setTree(({ collapsed }) => ({
+                    collapsed: collapsed.includes(key)
+                      ? collapsed.filter((item) => item !== key)
+                      : [...collapsed, key],
+                  }))
+                }
+                onMove={move}
+              />
+            ) : (
+              <MobileVmRows
+                vms={rows}
+                showCode={showCode}
+                openId={opened?.id ?? null}
+                selection={selection}
+                onOpen={openSlot}
+              />
+            )}
+          </SlotStage>
+          {selection ? (
+            <div className='m-dock m-batch'>
+              <VmBatchToolbar batch={batch} visible={list} role={role} />
+            </div>
+          ) : ordering ? (
+            <div className='m-dock m-order'>
+              <p role='status'>
+                {orderingVm
+                  ? `已选 ${slotCodeOf(orderingVm) || orderingVm.id}`
+                  : '先点选一台，再按住它拖动，或用箭头移动。只在同一状态里换位置。'}
               </p>
-              {slots.length ? (
-                <Button type='button' variant='outline' onClick={reset}>
-                  清除筛选条件
-                </Button>
-              ) : canCreate ? (
-                <Button type='button' onClick={dialogs.openCreate}>
-                  创建槽位
-                </Button>
-              ) : null}
+              <Button
+                type='button'
+                variant='outline'
+                aria-label='前移一格'
+                disabled={at <= 0}
+                onClick={() => nudge('before')}
+              >
+                <ArrowLeft aria-hidden />
+              </Button>
+              <Button
+                type='button'
+                variant='outline'
+                aria-label='后移一格'
+                disabled={at < 0 || at >= (group?.vms.length ?? 0) - 1}
+                onClick={() => nudge('after')}
+              >
+                <ArrowRight aria-hidden />
+              </Button>
+              <Button type='button' onClick={() => setOrdering(false)}>
+                完成
+              </Button>
             </div>
-          )}
-          {board ? (
-            <VmBoard
-              tree={branches}
-              hits={hits}
-              metric={metric}
-              showCode={showCode}
-              collapsed={tree.collapsed}
-              openId={opened?.id ?? null}
-              selection={selection}
-              ordering={ordering}
-              orderingId={orderingId}
-              onTap={tapTile}
-              onCollapse={(key) =>
-                setTree(({ collapsed }) => ({
-                  collapsed: collapsed.includes(key)
-                    ? collapsed.filter((item) => item !== key)
-                    : [...collapsed, key],
-                }))
-              }
-              onMove={move}
-            />
-          ) : (
-            <MobileVmRows
-              vms={rows}
-              showCode={showCode}
-              openId={opened?.id ?? null}
-              selection={selection}
-              onOpen={openSlot}
-            />
-          )}
-        </SlotStage>
-        {selection ? (
-          <div className='m-dock m-batch'>
-            <VmBatchToolbar batch={batch} visible={list} role={role} />
-          </div>
-        ) : ordering ? (
-          <div className='m-dock m-order'>
-            <p role='status'>
-              {orderingVm
-                ? `已选 ${slotCodeOf(orderingVm) || orderingVm.id}`
-                : '先点选一台，再按住它拖动，或用箭头移动。只在同一状态里换位置。'}
-            </p>
-            <Button
-              type='button'
-              variant='outline'
-              aria-label='前移一格'
-              disabled={at <= 0}
-              onClick={() => nudge('before')}
-            >
-              <ArrowLeft aria-hidden />
-            </Button>
-            <Button
-              type='button'
-              variant='outline'
-              aria-label='后移一格'
-              disabled={at < 0 || at >= (group?.vms.length ?? 0) - 1}
-              onClick={() => nudge('after')}
-            >
-              <ArrowRight aria-hidden />
-            </Button>
-            <Button type='button' onClick={() => setOrdering(false)}>
-              完成
-            </Button>
-          </div>
-        ) : board ? (
-          <div className='m-dock'>
-            <div role='group' aria-label='方格显示' className='m-seg'>
-              {BOARD_METRICS.map(([key, label]) => (
-                <button
-                  key={key}
-                  type='button'
-                  aria-pressed={metric === key}
-                  onClick={() => patch({ metric: key })}
-                >
-                  {label}
-                </button>
-              ))}
+          ) : board ? (
+            <div className='m-dock'>
+              <div role='group' aria-label='方格显示' className='m-seg'>
+                {BOARD_METRICS.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type='button'
+                    aria-pressed={metric === key}
+                    onClick={() => patch({ metric: key })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-        ) : null}
-        <VmOptions
-          open={optionsOpen}
-          onOpenChange={setOptionsOpen}
-          prefs={prefs}
-          onPrefs={(next) =>
-            'supplier' in next ? changeRange(next) : patch(next)
-          }
-          tree={tree}
-          onTree={setTree}
-          slots={slots}
-          isAfoMode={
-            me.data?.backend_mode === 'afo' ||
-            me.data?.afo_mode?.enabled === true
-          }
-          isAdmin={isAdmin}
-          terminalMode={!!allTerminals && !linuxTerminals}
-          readOnly={readOnly}
-          canCreate={canCreate}
-          canBatch={canBatch}
-          canGroupByNode={canGroupByNode}
-          onCreate={() => dialogs.openCreate()}
-          onBatch={() => {
-            setOrdering(false)
-            setOpened(null)
-            batch.enter()
-          }}
-          onOrder={() => {
-            batch.exit()
-            setOpened(null)
-            setOrderingId(null)
-            setOrdering(true)
-          }}
-        />
-      </QueryGate>
-    </Main>
+          ) : null}
+          <VmOptions
+            open={optionsOpen}
+            onOpenChange={setOptionsOpen}
+            prefs={prefs}
+            onPrefs={(next) =>
+              'supplier' in next ? changeRange(next) : patch(next)
+            }
+            tree={tree}
+            onTree={setTree}
+            slots={slots}
+            isAfoMode={
+              me.data?.backend_mode === 'afo' ||
+              me.data?.afo_mode?.enabled === true
+            }
+            isAdmin={isAdmin}
+            terminalMode={!!allTerminals && !linuxTerminals}
+            readOnly={readOnly}
+            canCreate={canCreate}
+            canBatch={canBatch}
+            canGroupByNode={canGroupByNode}
+            onCreate={() => dialogs.openCreate()}
+            onBatch={() => {
+              setOrdering(false)
+              setOpened(null)
+              batch.enter()
+            }}
+            onOrder={() => {
+              batch.exit()
+              setOpened(null)
+              setOrderingId(null)
+              setOrdering(true)
+            }}
+          />
+        </QueryGate>
+      </Main>
+      {terminalDialogs}
+    </TerminalCommands.Provider>
   )
 }

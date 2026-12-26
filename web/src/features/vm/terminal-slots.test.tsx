@@ -57,6 +57,23 @@ describe('本机终端槽', () => {
     )
   })
 
+  it('停机编辑器不在摘要或选项中渲染异常的原始代理地址', () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TerminalProxyBinding
+          vm={{
+            ...vm,
+            state: 'stopped',
+            active: 0,
+            proxy_id: 'socks5://test:secret@example.invalid:1080',
+          }}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('已绑定')
+    expect(html).not.toMatch(/socks5|secret|example.invalid/)
+  })
+
   it('仅已停止且无活动连接的槽位可更换出口', () => {
     const render = (active: number) =>
       renderToStaticMarkup(

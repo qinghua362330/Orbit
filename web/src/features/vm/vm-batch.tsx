@@ -178,6 +178,7 @@ export function VmBatchToolbar({
         onSelectIds={batch.selectIds}
         onClear={batch.clear}
         onTrigger={batch.setAction}
+        onDrop={batch.drop}
         onExit={batch.exit}
       />
     </Suspense>

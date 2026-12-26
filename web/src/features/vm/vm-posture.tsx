@@ -9,6 +9,7 @@ import { sumVmLifetimeUsage } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { DEGRADATION_LABEL, degradationKey } from './openai-degradation-state'
 import type { TerminalSlot } from './terminal-slots'
+import { terminalRow } from './terminal-vm'
 import {
   average,
   fleetSummary,
@@ -197,8 +198,9 @@ function ClaudeProfile({ vms, now }: { vms: Vm[]; now: number }) {
   let cards: number | null = null
   let warming = 0
   for (const vm of vms) {
-    const label =
-      credTypeOf(vm) === 'apikey'
+    const label = terminalRow(vm)
+      ? '未识别'
+      : credTypeOf(vm) === 'apikey'
         ? 'API Key'
         : vm.has_token
           ? claudeTier(vm).text
@@ -534,7 +536,11 @@ export function VmPosture({
       }),
     [vms]
   )
-  const lifetime = useMemo(() => sumVmLifetimeUsage(vms).cost, [vms])
+  const lifetime = useMemo(
+    () =>
+      vms.some((vm) => terminalRow(vm)) ? null : sumVmLifetimeUsage(vms).cost,
+    [vms]
+  )
   const { counts, total } = summary
   const health = healthSummary(summary.health)
   const dim = STATES.some((state) => state === filter)
@@ -628,7 +634,7 @@ export function VmPosture({
                 className='ve-life'
                 title='全周期总消耗：各槽位凭证累计，同一账号只算一次'
               >
-                全周期 {fmtUsd(lifetime, 2)}
+                全周期 {lifetime == null ? '—' : fmtUsd(lifetime, 2)}
               </span>
               <b>{summary.cost == null ? '—' : fmtUsd(summary.cost, 2)}</b>
             </div>

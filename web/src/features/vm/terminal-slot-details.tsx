@@ -52,10 +52,12 @@ const TerminalProbeCard = lazy(() =>
 export function TerminalSlotDetails({
   vm,
   section,
+  login = false,
   close,
 }: {
   vm: TerminalSlot
   section: TerminalSection
+  login?: boolean
   close: () => void
 }) {
   const [visited, setVisited] = useState(section === 'terminal')
@@ -118,7 +120,11 @@ export function TerminalSlotDetails({
         </header>
         <TerminalProxyBinding vm={vm} />
         {vm.mode === 'native' ? (
-          <TerminalLoginField vm={vm} onShowTerminal={showTerminal} />
+          <TerminalLoginField
+            vm={vm}
+            initialOpen={login}
+            onShowTerminal={showTerminal}
+          />
         ) : null}
         <Tabs
           value={tab}

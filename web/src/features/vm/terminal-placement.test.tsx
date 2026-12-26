@@ -12,7 +12,6 @@ import { CreateVmBody } from './create-vm-dialog'
 import { vmCreateOptionsQueryOptions } from './queries'
 import { TerminalIntegrity } from './terminal-integrity'
 import { TerminalSlotForm } from './terminal-slot-form'
-import { TerminalSlotList } from './terminal-slot-list'
 import {
   recyclableTerminal,
   terminalListKey,
@@ -23,6 +22,8 @@ import {
   terminalSummaryOptions,
   terminalTotals,
 } from './terminal-summary'
+import { terminalVm, terminalRow, terminalReason } from './terminal-vm'
+import { TerminalToday } from './terminal-vm-cells'
 import {
   useTerminalPlacement,
   type TerminalPlacement,
@@ -256,20 +257,19 @@ describe('混合 Docker 和 KVM 终端槽', () => {
     expect(matchesTerminal(slot, 'KVM')).toBe(true)
     expect(matchesTerminal(slot, 'n1')).toBe(true)
     expect(matchesTerminal(container, 'docker')).toBe(true)
-    for (const grid of [false, true]) {
-      const html = render(
-        <TerminalSlotList slots={slots} grid={grid} standalone />
+    for (const [i, entry] of slots.entries()) {
+      const row = terminalRow(terminalVm(entry, rows[i]))!
+      const html = render(<TerminalToday row={row} />)
+      expect(html).toContain('缓存读取 ' + (103 + i))
+      expect(terminalReason(entry)).toContain(
+        entry.platform === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)'
       )
-      for (const text of ['虚拟机 (KVM)', '容器 (Docker)', '103', '104', 'n1'])
-        expect(html).toContain(text)
     }
   })
   it('KVM 使用 Linux x64 校验，启动中不放行回收，已停槽仍以服务端授权为准', () => {
     expect(render(<TerminalIntegrity vm={slot} />)).toContain('linux-x64')
     const booting = { ...slot, state: 'booting' as const }
-    expect(render(<TerminalSlotList slots={[booting]} />)).toContain(
-      '启动可能需要几分钟'
-    )
+    expect(terminalReason(booting)).toContain('启动可能需要几分钟')
     expect(recyclableTerminal(booting)).toBe(false)
     expect(recyclableTerminal({ ...slot, state: 'stopped' })).toBe(true)
     expect(

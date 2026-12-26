@@ -17,6 +17,8 @@ import {
   type VmBatchAction,
 } from '@/features/vm/vm-batch-model'
 import { type VmBatchPermissions } from '@/features/vm/vm-batch-selection'
+import { canRun, lifecycle, useTerminalCommand } from './terminal-commands'
+import { terminalRow } from './terminal-vm'
 
 export function VmBatchBar({
   visibleVms,
@@ -27,6 +29,7 @@ export function VmBatchBar({
   onSelectIds,
   onClear,
   onTrigger,
+  onDrop,
   onExit,
   className,
 }: {
@@ -40,9 +43,17 @@ export function VmBatchBar({
   onSelectIds: (ids: string[], mode: 'replace' | 'toggle-all') => void
   onClear: () => void
   onTrigger: (action: VmBatchAction) => void
+  onDrop?: (ids: readonly string[]) => void
   onExit: () => void
   className?: string
 }) {
+  const command = useTerminalCommand()
+  const native = selectedVms.flatMap((vm) => terminalRow(vm)?.slot ?? [])
+  const terminalOnly =
+    native.length > 0 ||
+    (!selectedVms.length &&
+      visibleVms.length > 0 &&
+      visibleVms.every((vm) => terminalRow(vm)))
   const visibleIds = visibleVms.map((vm) => vm.id)
   const selectedIdSet = new Set(selectedVms.map((vm) => vm.id))
   const visibleSelectedCount = visibleIds.filter((id) =>
@@ -158,93 +169,146 @@ export function VmBatchBar({
       </div>
 
       <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto'>
-        {perms.recover ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='destructive-outline'
-            className='h-7 gap-1 px-2.5 text-xs'
-            disabled={recoverCount === 0}
-            title={
-              recoverCount === 0
-                ? '已选槽位当前没有冷却或熔断'
-                : `解除 ${recoverCount} 台槽位的冷却、熔断或降智受限`
-            }
-            onClick={() => onTrigger('recover')}
-          >
-            <RotateCcw className='size-3.5' />
-            恢复状态{recoverCount > 0 ? ` (${recoverCount})` : ''}
-          </Button>
-        ) : null}
-        {perms.schedule ? (
+        {terminalOnly ? (
+          native.length !== selectedVms.length ? (
+            <span className='text-xs'>请分开勾选不同来源的槽位</span>
+          ) : hiddenSelectedCount > 0 ? (
+            <span className='text-xs'>请先清空已隐藏的选择</span>
+          ) : (
+            (['start', 'stop', 'restart', 'delete'] as const).map((action) => {
+              if (!perms.delete || !command) return null
+              const Icon = {
+                start: Power,
+                stop: PowerOff,
+                restart: RotateCcw,
+                delete: Trash2,
+              }[action]
+              const eligible = native.filter(
+                (slot) =>
+                  canRun(slot, action) &&
+                  !(action === 'start' && slot.mode === 'deepseek')
+              )
+              return (
+                <Button
+                  key={action}
+                  type='button'
+                  size='sm'
+                  variant={
+                    action === 'delete' ? 'destructive-outline' : 'outline'
+                  }
+                  className='h-7 gap-1 px-2.5 text-xs'
+                  disabled={!eligible.length}
+                  onClick={() =>
+                    command(action, eligible, (ids) => {
+                      const done = new Set(ids)
+                      onDrop?.(
+                        selectedVms
+                          .filter((vm) =>
+                            done.has(terminalRow(vm)?.slot.id ?? '')
+                          )
+                          .map((vm) => vm.id)
+                      )
+                    })
+                  }
+                >
+                  <Icon className='size-3.5' />
+                  {lifecycle[action]}
+                  {eligible.length ? ' (' + eligible.length + ')' : ''}
+                </Button>
+              )
+            })
+          )
+        ) : (
           <>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2.5 text-xs'
-              disabled={enableCount === 0}
-              title={
-                enableCount === 0
-                  ? '已选槽位均已开启调度或已停用'
-                  : `开启 ${enableCount} 台槽位调度`
-              }
-              onClick={() => onTrigger('enable')}
-            >
-              <Power className='size-3.5' />
-              开启调度{enableCount > 0 ? ` (${enableCount})` : ''}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2.5 text-xs'
-              disabled={disableCount === 0}
-              title={
-                disableCount === 0
-                  ? '已选槽位均已关闭调度或已停用'
-                  : `关闭 ${disableCount} 台槽位调度`
-              }
-              onClick={() => onTrigger('disable')}
-            >
-              <PowerOff className='size-3.5' />
-              关闭调度{disableCount > 0 ? ` (${disableCount})` : ''}
-            </Button>
+            {perms.recover ? (
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive-outline'
+                className='h-7 gap-1 px-2.5 text-xs'
+                disabled={recoverCount === 0}
+                title={
+                  recoverCount === 0
+                    ? '已选槽位当前没有冷却或熔断'
+                    : `解除 ${recoverCount} 台槽位的冷却、熔断或降智受限`
+                }
+                onClick={() => onTrigger('recover')}
+              >
+                <RotateCcw className='size-3.5' />
+                恢复状态{recoverCount > 0 ? ` (${recoverCount})` : ''}
+              </Button>
+            ) : null}
+            {perms.schedule ? (
+              <>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 gap-1 px-2.5 text-xs'
+                  disabled={enableCount === 0}
+                  title={
+                    enableCount === 0
+                      ? '已选槽位均已开启调度或已停用'
+                      : `开启 ${enableCount} 台槽位调度`
+                  }
+                  onClick={() => onTrigger('enable')}
+                >
+                  <Power className='size-3.5' />
+                  开启调度{enableCount > 0 ? ` (${enableCount})` : ''}
+                </Button>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  className='h-7 gap-1 px-2.5 text-xs'
+                  disabled={disableCount === 0}
+                  title={
+                    disableCount === 0
+                      ? '已选槽位均已关闭调度或已停用'
+                      : `关闭 ${disableCount} 台槽位调度`
+                  }
+                  onClick={() => onTrigger('disable')}
+                >
+                  <PowerOff className='size-3.5' />
+                  关闭调度{disableCount > 0 ? ` (${disableCount})` : ''}
+                </Button>
+              </>
+            ) : null}
+            {perms.reset ? (
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive-outline'
+                className='h-7 gap-1 px-2.5 text-xs'
+                disabled={resetCount === 0}
+                title={
+                  resetCount === 0
+                    ? selectedVms.length > 0
+                      ? 'Gemini 宿主环境不支持重置槽位'
+                      : '请先选择要重置的槽位'
+                    : `串行重建 ${resetCount} 台槽位`
+                }
+                onClick={() => onTrigger('reset')}
+              >
+                <RefreshCcw className='size-3.5' />
+                重置槽位{resetCount > 0 ? ` (${resetCount})` : ''}
+              </Button>
+            ) : null}
+            {perms.delete ? (
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive-outline'
+                className='h-7 gap-1 px-2.5 text-xs'
+                disabled={deleteCount === 0}
+                onClick={() => onTrigger('delete')}
+              >
+                <Trash2 className='size-3.5' />
+                删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
+              </Button>
+            ) : null}
           </>
-        ) : null}
-        {perms.reset ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='destructive-outline'
-            className='h-7 gap-1 px-2.5 text-xs'
-            disabled={resetCount === 0}
-            title={
-              resetCount === 0
-                ? selectedVms.length > 0
-                  ? 'Gemini 宿主环境不支持重置槽位'
-                  : '请先选择要重置的槽位'
-                : `串行重建 ${resetCount} 台槽位`
-            }
-            onClick={() => onTrigger('reset')}
-          >
-            <RefreshCcw className='size-3.5' />
-            重置槽位{resetCount > 0 ? ` (${resetCount})` : ''}
-          </Button>
-        ) : null}
-        {perms.delete ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='destructive-outline'
-            className='h-7 gap-1 px-2.5 text-xs'
-            disabled={deleteCount === 0}
-            onClick={() => onTrigger('delete')}
-          >
-            <Trash2 className='size-3.5' />
-            删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
-          </Button>
-        ) : null}
+        )}
         <Separator
           orientation='vertical'
           className='mx-0.5 hidden h-4 sm:block'

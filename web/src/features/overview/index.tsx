@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
-import type { OpsWindow } from '@/types/panel-overview'
+import type { Dashboard, OpsWindow } from '@/types/panel-overview'
 import type { Vm } from '@/types/panel-vm'
 import {
   Activity,
@@ -46,7 +46,8 @@ import {
   terminalClusterWarning,
   useTerminalSlots,
 } from '@/features/vm/terminal-slots'
-import { TerminalOverview, TerminalStatusLink } from './terminal-overview'
+import { terminalVm } from '@/features/vm/terminal-vm'
+import { TerminalStatusLink } from './terminal-overview'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
 type AlertTarget = '/import' | '/logs' | '/vm'
@@ -77,7 +78,14 @@ export function OverviewPage() {
     refetchInterval: false,
   })
   const d = dash.data || {}
-  const vms: Vm[] = d.vms ?? EMPTY_VMS
+  const accounts = d.vms ?? EMPTY_VMS
+  const vms = useMemo(
+    () =>
+      terminalSlots?.length
+        ? [...accounts, ...terminalSlots.map((slot) => terminalVm(slot))]
+        : accounts,
+    [accounts, terminalSlots]
+  )
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
   const { running, withToken } = useMemo(() => {
@@ -90,11 +98,10 @@ export function OverviewPage() {
     return { running, withToken }
   }, [vms])
   const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  const terminals = Array.isArray(terminalSlots) ? terminalSlots : undefined
-  const totals = terminals?.length ? d.db_totals : undefined
-  const tokensIn = Number(totals?.input_tokens ?? summary.tokens_in ?? 0)
-  const tokensOut = Number(totals?.output_tokens ?? summary.tokens_out ?? 0)
-  const reqs = Number(totals?.requests ?? summary.requests ?? 0)
+  const totals = terminalSlots?.length ? d.db_totals : undefined
+  const tokensIn = Number(summary.tokens_in ?? 0)
+  const tokensOut = Number(summary.tokens_out ?? 0)
+  const reqs = Number(summary.requests ?? 0)
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
@@ -104,7 +111,7 @@ export function OverviewPage() {
           geminiSlot(environment, gemini.data)
         )
       : EMPTY_VMS
-  const terminalOnly = !!terminals && !vms.length && !geminiSlots.length
+  const terminalOnly = !!terminalSlots?.length && !accounts.length
   const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
   const now = useNow()
   const score = healthScore(vms)
@@ -120,6 +127,8 @@ export function OverviewPage() {
           summary.cache_creation_tokens
         )
 
+  const usage = terminalSlots?.length ? gatewayUsage(totals) : null
+
   // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
   const ops: OpsWindow | undefined = d.ops
   const serverMuted = d.muted_error_classes
@@ -131,7 +140,7 @@ export function OverviewPage() {
   }[] = []
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })
-  if (vms.length > 0 && withToken === 0)
+  if (accounts.length > 0 && withToken === 0)
     alerts.push({ t: '无凭证', to: '/import', tone: 'bad' })
   if (fableCool > 0)
     alerts.push({
@@ -156,153 +165,155 @@ export function OverviewPage() {
             {terminalClusterWarning}
           </p>
         )}
-        <JumpBar
-          items={
-            terminalOnly
-              ? JUMPS.map((item) =>
-                  item.id === 'jump-ov-quota'
-                    ? { ...item, label: '用量' }
-                    : item
-                )
-              : JUMPS
-          }
-        />
+        <JumpBar items={JUMPS} />
         <div className='space-y-3'>
-          {terminalOnly ? (
-            <TerminalOverview slots={terminals} dashboard={d} />
-          ) : (
-            <>
-              <Card id='jump-ov-health' className='shadow-none'>
-                <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
-                  <HealthDonut score={score} label='健康' />
-                  <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
-                    {!!terminals?.length && (
-                      <TerminalStatusLink slots={terminals} />
-                    )}
-                    <HealthBar buckets={buckets} total={vms.length} />
-                    <HealthLegend buckets={buckets} />
-                    <div
-                      className='flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground'
-                      aria-label='三主池二态汇总'
-                    >
-                      {MAIN_POOL_ORDER.map((pool) => {
-                        const pc = poolCounts[pool]
-                        return (
-                          <span
-                            key={pool}
-                            className='inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 tabular-nums'
-                          >
-                            <span className='font-medium text-foreground'>
-                              {MAIN_POOL_LABELS[pool]}
-                            </span>
-                            <span className='text-[color:var(--status-ok)]'>
-                              可用 {pc.available}
-                              {pc.restricted > 0
-                                ? `（含受限 ${pc.restricted}）`
-                                : ''}
-                            </span>
-                            <span>·</span>
-                            <span>不可用 {pc.unavailable}</span>
-                          </span>
-                        )
-                      })}
-                    </div>
-                    <div className='flex flex-wrap items-center gap-2'>
-                      <span className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1.5 text-[11.5px] text-muted-foreground'>
-                        <span
-                          className='block size-1.5 rounded-full'
-                          style={{
-                            background: summary.active_vm
-                              ? 'var(--status-ok)'
-                              : 'var(--status-none)',
-                          }}
-                        />
-                        活跃{' '}
+          <Card id='jump-ov-health' className='shadow-none'>
+            <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
+              <HealthDonut score={score} label='健康' />
+              <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
+                <HealthBar buckets={buckets} total={vms.length} />
+                <HealthLegend buckets={buckets} />
+                <div
+                  className='flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground'
+                  aria-label='三主池二态汇总'
+                >
+                  {MAIN_POOL_ORDER.map((pool) => {
+                    const pc = poolCounts[pool]
+                    return (
+                      <span
+                        key={pool}
+                        className='inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 tabular-nums'
+                      >
                         <span className='font-medium text-foreground'>
-                          {String(summary.active_vm || '未指定')}
+                          {MAIN_POOL_LABELS[pool]}
                         </span>
+                        <span className='text-[color:var(--status-ok)]'>
+                          可用 {pc.available}
+                          {pc.restricted > 0
+                            ? `（含受限 ${pc.restricted}）`
+                            : ''}
+                        </span>
+                        <span>·</span>
+                        <span>不可用 {pc.unavailable}</span>
                       </span>
-                      {alerts.map((a) => (
-                        <Link
-                          key={a.t}
-                          to={a.to}
-                          search={
-                            a.to === '/logs' ? { kind: 'error' } : undefined
-                          }
-                          className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80 max-md:min-h-11 max-md:px-4'
-                          style={{
-                            color: `var(--status-${a.tone})`,
-                            backgroundColor: `var(--status-${a.tone}-bg)`,
-                            borderColor: `var(--status-${a.tone})`,
-                          }}
-                        >
-                          {a.t}
-                          <ChevronRight
-                            className='size-3 opacity-70'
-                            aria-hidden
-                          />
-                        </Link>
-                      ))}
-                    </div>
-                  </div>
-                  <HostColumn host={d.host} />
-                </CardContent>
-              </Card>
-
-              <div id='jump-ov-quota'>
-                <PoolQuota vms={vms} />
+                    )
+                  })}
+                </div>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <span className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1.5 text-[11.5px] text-muted-foreground'>
+                    <span
+                      className='block size-1.5 rounded-full'
+                      style={{
+                        background: summary.active_vm
+                          ? 'var(--status-ok)'
+                          : 'var(--status-none)',
+                      }}
+                    />
+                    活跃{' '}
+                    <span className='font-medium text-foreground'>
+                      {String(summary.active_vm || '未指定')}
+                    </span>
+                  </span>
+                  {terminalSlots && (
+                    <TerminalStatusLink slots={terminalSlots} />
+                  )}
+                  {alerts.map((a) => (
+                    <Link
+                      key={a.t}
+                      to={a.to}
+                      search={a.to === '/logs' ? { kind: 'error' } : undefined}
+                      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80 max-md:min-h-11 max-md:px-4'
+                      style={{
+                        color: `var(--status-${a.tone})`,
+                        backgroundColor: `var(--status-${a.tone}-bg)`,
+                        borderColor: `var(--status-${a.tone})`,
+                      }}
+                    >
+                      {a.t}
+                      <ChevronRight className='size-3 opacity-70' aria-hidden />
+                    </Link>
+                  ))}
+                </div>
               </div>
+              <HostColumn host={d.host} />
+            </CardContent>
+          </Card>
 
-              <div className='grid grid-cols-2 gap-3 max-[359px]:grid-cols-1 xl:grid-cols-4'>
-                <KpiCard
-                  icon={ShieldCheck}
-                  label='可用账号'
-                  value={
-                    <>
-                      {available}
-                      {kpiSub(`/ ${withToken}`)}
-                    </>
-                  }
-                  hint='分母：有凭证的账号'
-                  ringPct={withToken ? (available / withToken) * 100 : 0}
-                  tone='good'
-                />
-                <KpiCard
-                  icon={Server}
-                  label='判定为运行的虚拟机'
-                  value={
-                    <>
-                      {running}
-                      {kpiSub(`/ ${vms.length}`)}
-                    </>
-                  }
-                  hint='分母：全部虚拟机'
-                  ringPct={vms.length ? (running / vms.length) * 100 : 0}
-                  tone='good'
-                />
-                <KpiCard
-                  icon={Gauge}
-                  label='5h 额度使用率'
-                  hint='取账号最高值'
-                  value={
-                    <>
-                      {peak5.toFixed(0)}
-                      {kpiSub('%')}
-                    </>
-                  }
-                  ringPct={peak5}
-                />
-                <KpiCard
-                  icon={Activity}
-                  label={`请求 · 缓存命中率 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`}
-                  value={fmtNum(reqs)}
-                  hint={`输入 ${fmtNum(tokensIn)} / 输出 ${fmtNum(tokensOut)} Token`}
-                  ringPct={cachePct}
-                  tone='good'
-                />
-              </div>
-            </>
-          )}
+          <div id='jump-ov-quota'>
+            <PoolQuota vms={accounts} terminalOnly={terminalOnly} />
+          </div>
+
+          <div className='grid grid-cols-2 gap-3 max-[359px]:grid-cols-1 xl:grid-cols-4'>
+            <KpiCard
+              icon={ShieldCheck}
+              label='可用账号'
+              value={
+                terminalOnly ? (
+                  '—'
+                ) : (
+                  <>
+                    {available}
+                    {kpiSub(`/ ${withToken}`)}
+                  </>
+                )
+              }
+              hint={
+                terminalOnly ? '授权状态在槽位详情中查看' : '分母：有凭证的账号'
+              }
+              ringPct={
+                terminalOnly
+                  ? null
+                  : withToken
+                    ? (available / withToken) * 100
+                    : 0
+              }
+              tone='good'
+            />
+            <KpiCard
+              icon={Server}
+              label='判定为运行的虚拟机'
+              value={
+                <>
+                  {running}
+                  {kpiSub(`/ ${vms.length}`)}
+                </>
+              }
+              hint='分母：全部虚拟机'
+              ringPct={vms.length ? (running / vms.length) * 100 : 0}
+              tone='good'
+            />
+            <KpiCard
+              icon={Gauge}
+              label='5h 额度使用率'
+              hint={terminalOnly ? '由槽内客户端显示' : '取账号最高值'}
+              value={
+                terminalOnly ? (
+                  '—'
+                ) : (
+                  <>
+                    {peak5.toFixed(0)}
+                    {kpiSub('%')}
+                  </>
+                )
+              }
+              ringPct={terminalOnly ? null : peak5}
+            />
+            <KpiCard
+              icon={Activity}
+              label={
+                usage?.label ??
+                `请求 · 缓存命中率 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`
+              }
+              value={usage?.requests ?? fmtNum(reqs)}
+              hint={
+                usage?.hint ??
+                `输入 ${fmtNum(tokensIn)} / 输出 ${fmtNum(tokensOut)} Token`
+              }
+              ringPct={usage ? usage.hitPct : cachePct}
+              tone='good'
+            />
+          </div>
+
           <div id='jump-ov-traffic'>
             <TrafficOps ops={ops} showModels />
           </div>
@@ -317,4 +328,17 @@ export function OverviewPage() {
       </QueryGate>
     </PageHeader>
   )
+}
+
+// 网关总量覆盖所有 API 调用。槽内交互记录会重叠，不能相加或当作订阅额度。
+function gatewayUsage(totals: Dashboard['db_totals']) {
+  const hit = totals?.cache_hit_rate
+  const hitPct = hit == null ? null : Math.round(hit * 1000) / 10
+  const num = (value?: number | null) => (value == null ? '—' : fmtNum(value))
+  return {
+    requests: num(totals?.requests),
+    hitPct,
+    label: `请求 · 缓存命中率 ${hitPct == null ? '—' : hitPct + '%'}`,
+    hint: `输入 ${num(totals?.input_tokens)} / 输出 ${num(totals?.output_tokens)} Token · 读取 ${num(totals?.cache_read_tokens)} / 写入 ${num(totals?.cache_creation_tokens)}`,
+  }
 }

@@ -76,23 +76,27 @@ async function invalidateFleet(qc: QueryClient) {
   ])
 }
 
-// 页头只观察槽位页已加载的三份清单，不额外发请求或延长轮询。
+// 页头只观察已加载的清单。清单未返回时不可把终端槽交给传统批量接口。
 function useTerminalOnly(qc: QueryClient, onVmPage: boolean) {
   const subscribe = useCallback(
-    (notify: () => void) => {
-      if (!onVmPage) return () => {}
-      return qc.getQueryCache().subscribe((event) => {
+    (notify: () => void) =>
+      qc.getQueryCache().subscribe((event) => {
         if (event.type === 'updated' || event.type === 'removed') notify()
-      })
-    },
-    [onVmPage, qc]
+      }),
+    [qc]
   )
-  const snapshot = () =>
-    onVmPage &&
-    isTerminalPanel() &&
-    Array.isArray(qc.getQueryData(terminalListKey)) &&
-    !qc.getQueryData(vmsListQueryOptions().queryKey)?.items?.length &&
-    !qc.getQueryData(geminiInventoryOptions().queryKey)?.environments?.length
+  const snapshot = () => {
+    if (!isTerminalPanel()) return false
+    const slots = qc.getQueryData(terminalListKey)
+    if (slots === null || (!onVmPage && !Array.isArray(slots))) return false
+    const regular =
+      qc.getQueryData(vmsListQueryOptions().queryKey)?.items ??
+      qc.getQueryData(dashboardQueryOptions().queryKey)?.vms
+    return (
+      !regular?.length &&
+      !qc.getQueryData(geminiInventoryOptions().queryKey)?.environments?.length
+    )
+  }
   return useSyncExternalStore(subscribe, snapshot, snapshot)
 }
 
@@ -107,7 +111,7 @@ export function FleetActions({
   const me = useQuery(meQueryOptions())
   const terminalOnly = useTerminalOnly(qc, isVmPage)
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
-  const canManage = me.data?.role === 'admin' && !terminalOnly
+  const canManage = me.data?.role === 'admin'
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
   const [opened, setOpened] = useState(false)
   const openDialog = (kind: FleetDialogKind) => {
@@ -147,10 +151,26 @@ export function FleetActions({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const extraActions: [string, boolean, () => void][] = [
-    ['额度探测', probe.isPending, () => probe.mutate()],
-    ['全槽更新', false, () => openDialog('fleet')],
-    ['重装当前内核', false, () => openDialog('kernel')],
+  // 保留原菜单与快捷键顺序。终端槽没有传统内核，不调用原虚拟机的维护接口。
+  const extraActions: [string, boolean, () => void, string][] = [
+    [
+      '额度探测',
+      probe.isPending,
+      () => probe.mutate(),
+      '请在 Claude Code 终端输入 /usage 查看订阅额度',
+    ],
+    [
+      '全槽更新',
+      false,
+      () => openDialog('fleet'),
+      '全槽更新仅适用于使用托管内核的槽位',
+    ],
+    [
+      '重装当前内核',
+      false,
+      () => openDialog('kernel'),
+      '原生 Claude Code 无需重装托管内核',
+    ],
   ]
   return (
     <div className='flex items-center md:gap-2'>
@@ -168,13 +188,19 @@ export function FleetActions({
       </Button>
       {canManage ? (
         <>
-          {extraActions.map(([label, pending, run]) => (
+          {extraActions.map(([label, pending, run, hint]) => (
             <Button
               key={label}
               variant='outline'
               size='sm'
-              className='hidden md:inline-flex'
+              className='hidden aria-disabled:cursor-help md:inline-flex'
+              title={terminalOnly ? hint : undefined}
+              aria-disabled={terminalOnly || undefined}
               onClick={(e) => {
+                if (terminalOnly) {
+                  toast.info(hint)
+                  return
+                }
                 returnFocusRef.current = e?.currentTarget ?? null
                 run()
               }}
@@ -197,11 +223,16 @@ export function FleetActions({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align='end'>
-              {extraActions.map(([label, pending, run]) => (
+              {extraActions.map(([label, pending, run, hint]) => (
                 <DropdownMenuItem
                   key={label}
                   disabled={pending}
+                  title={terminalOnly ? hint : undefined}
                   onSelect={() => {
+                    if (terminalOnly) {
+                      toast.info(hint)
+                      return
+                    }
                     returnFocusRef.current = moreBtnRef.current
                     run()
                   }}
@@ -214,7 +245,7 @@ export function FleetActions({
         </>
       ) : null}
 
-      {opened ? (
+      {opened && !terminalOnly && canManage ? (
         <Suspense fallback={null}>
           <FleetDialogs
             open={dialog}

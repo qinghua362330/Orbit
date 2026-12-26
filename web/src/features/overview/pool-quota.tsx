@@ -166,10 +166,12 @@ function MobileSegs({ win, now }: { win: PoolWindow; now: number }) {
 }
 
 function WindowCell({
+  terminalOnly,
   win,
   live,
   now,
 }: {
+  terminalOnly: boolean
   win: PoolWindow
   live: boolean
   now: number
@@ -273,7 +275,11 @@ function WindowCell({
       ) : (
         <>
           <div className='mt-0.5 text-[11px] text-muted-foreground'>
-            {win.key === 'fable' ? '无 Fable 窗口数据' : '暂无有效凭证'}
+            {terminalOnly
+              ? '未上报'
+              : win.key === 'fable'
+                ? '无 Fable 窗口数据'
+                : '暂无有效凭证'}
           </div>
           <div aria-hidden className='mt-2 h-9' />
         </>
@@ -289,7 +295,13 @@ function WindowCell({
  * 同源（都走 accountUsable，凭证有效=可用）；Fable 按套餐窗口或上游返回的窗口计入。
  * 竖条一凭证一段、按已用降序——风险集中在最左侧，值班扫一眼即得。
  */
-export function PoolQuota({ vms }: { vms: Vm[] }) {
+export function PoolQuota({
+  vms,
+  terminalOnly = false,
+}: {
+  vms: Vm[]
+  terminalOnly?: boolean
+}) {
   const { windows, eligible, withToken } = poolQuota(vms)
   const now = useNow()
   // 首帧后再放开高度，让分段条从 0 涨到实际用量；数据刷新时同一 transition 平滑跟随。
@@ -301,11 +313,21 @@ export function PoolQuota({ vms }: { vms: Vm[] }) {
   return (
     <PanelCard
       title='号池额度'
-      meta={`${eligible} 张有效凭证 / 共 ${withToken} · 无效与 revoke 不计`}
+      meta={
+        terminalOnly
+          ? '在 Claude Code 终端中输入 /usage 查看订阅额度'
+          : `${eligible} 张有效凭证 / 共 ${withToken} · 无效与 revoke 不计`
+      }
     >
       <div className='grid gap-px bg-border/60 sm:grid-cols-3'>
         {windows.map((w) => (
-          <WindowCell key={w.key} win={w} live={live} now={now} />
+          <WindowCell
+            terminalOnly={terminalOnly}
+            key={w.key}
+            win={w}
+            live={live}
+            now={now}
+          />
         ))}
       </div>
     </PanelCard>

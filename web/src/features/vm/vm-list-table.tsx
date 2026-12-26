@@ -78,6 +78,8 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
+import { terminalRow, terminalTip } from './terminal-vm'
+import { TerminalColumn } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
@@ -197,17 +199,21 @@ const SORT_VALUE = {
         ? geminiModelAvailability(r.vm.gemini).availableCount
         : null
       : leftOf('fable')(r),
-  today: (r: RowData) => r.today.req,
+  today: (r: RowData) =>
+    terminalRow(r.vm) ? (r.vm.today_requests ?? null) : r.today.req,
   seats: (r: RowData) =>
     !r.hasSeats || r.seatsUsed == null
       ? null
       : r.seatsUsed / (r.seatsMax || 1000),
-  queue: (r: RowData) => r.queue,
-  inflight: (r: RowData) => r.inflight,
-  spend: (r: RowData) => r.spend,
-  tokens: (r: RowData) => r.tokens,
+  queue: (r: RowData) =>
+    terminalRow(r.vm) ? (r.vm.queue_depth ?? null) : r.queue,
+  inflight: (r: RowData) =>
+    terminalRow(r.vm) ? (r.vm.inflight ?? null) : r.inflight,
+  spend: (r: RowData) => (terminalRow(r.vm) ? null : r.spend),
+  tokens: (r: RowData) => (terminalRow(r.vm) ? null : r.tokens),
   perReq: (r: RowData) => r.perReq,
-  cache: (r: RowData) => r.today.hit,
+  cache: (r: RowData) =>
+    terminalRow(r.vm) && r.vm.cache_hit_rate == null ? null : r.today.hit,
   expiry: (r: RowData) => resolveSubscriptionExpiry(r.vm)?.ms ?? null,
 } satisfies Record<string, (r: RowData) => number | string | null>
 
@@ -389,7 +395,7 @@ function IdentityCell({
           type='button'
           data-vm-open={vm.id}
           className='em ve-ell'
-          title={slotListTip(vm)}
+          title={terminalTip(vm) ?? slotListTip(vm)}
           onClick={() => onOpen(vm)}
         >
           {slotListName(vm)}
@@ -397,14 +403,18 @@ function IdentityCell({
         <div className='sub'>
           <TierBadge vm={vm} />
           <span className='shrink-0'>
-            {credEndpointLabel(
-              !vm.gemini
-                ? credEndpointOf(vm)
-                : vm.gemini.auth_method === 'api_key'
-                  ? 'api'
-                  : vm.has_token
-                    ? 'oauth'
-                    : 'none'
+            {terminalRow(vm) ? (
+              <KernelTag vm={vm} />
+            ) : (
+              credEndpointLabel(
+                !vm.gemini
+                  ? credEndpointOf(vm)
+                  : vm.gemini.auth_method === 'api_key'
+                    ? 'api'
+                    : vm.has_token
+                      ? 'oauth'
+                      : 'none'
+              )
             )}
           </span>
           <ActiveVmBadge vm={vm} />
@@ -970,10 +980,17 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
   const readOnly = useVmActions().readOnly === true
   const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
-  const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
+  const native = terminalRow(vm)
+  const item = (id: string, node?: ReactNode) => (
     <div key={id}>
       <dt>{colLabel(id, scope)}</dt>
-      <dd>{node}</dd>
+      <dd>
+        {native ? (
+          <TerminalColumn id={id} row={native} />
+        ) : (
+          (node ?? COLS[id].cell(r, now))
+        )}
+      </dd>
     </div>
   )
   return (
@@ -984,7 +1001,8 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
       <div>
         <dt>请求中 / 排队</dt>
         <dd>
-          {r.inflight ?? '—'} / {r.queue ?? '—'}
+          {native ? (native.usage?.queue?.running ?? '—') : (r.inflight ?? '—')}{' '}
+          / {native ? (native.usage?.queue?.waiting ?? '—') : (r.queue ?? '—')}
         </dd>
       </div>
       {readOnly ? null : item('expiry')}
@@ -1100,13 +1118,16 @@ const VmTableRow = memo(function VmTableRow({
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
   const readOnly = actions.readOnly === true
-  const recoverable = allowedAction(vm, perms, readOnly).kind === 'recover'
+  const native = terminalRow(vm)
+  const recoverable =
+    !native && allowedAction(vm, perms, readOnly).kind === 'recover'
   return (
     <div
       role='row'
       aria-rowindex={index}
       aria-selected={onToggle ? selected : undefined}
       data-vm-row={vm.id}
+      data-terminal-slot={native?.slot.id}
       data-open={open ? '' : undefined}
       data-selected={selected ? '' : undefined}
       onClick={(e) => {
@@ -1143,7 +1164,11 @@ const VmTableRow = memo(function VmTableRow({
           data-col-id={id}
           className={COLS[id].num ? 'num' : undefined}
         >
-          {COLS[id].cell(r, now)}
+          {native ? (
+            <TerminalColumn id={id} row={native} />
+          ) : (
+            COLS[id].cell(r, now)
+          )}
         </div>
       ))}
       <div role='cell' className='ops'>

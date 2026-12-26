@@ -26,6 +26,7 @@ import {
   warmupPhaseLabel,
 } from '@/lib/vm-status'
 import { restrictionTitle } from './clear-restriction'
+import { terminalRow, terminalReason } from './terminal-vm'
 import type { VmPerms } from './vm-perms'
 import {
   codexWindowMode,
@@ -102,6 +103,18 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 }
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
+  if (terminalRow(vm))
+    return {
+      kind: 'readings',
+      weeklyOnly: false,
+      items: ['5h', '7d'].map((key) => ({
+        key,
+        label: key.toUpperCase(),
+        left: null,
+        note: '未探测',
+        reset: null,
+      })),
+    }
   const env = vm.gemini
   if (vmCredDead(vm) && !needsServiceFix(vm)) {
     return {
@@ -269,6 +282,8 @@ export function degradationSaysItAll(vm: Vm): boolean {
 
 /** 一句中文说明这台槽为什么是现在的状态。预热期间不管什么状态都带上预热进度。 */
 export function slotReason(vm: Vm, now: number): string {
+  const row = terminalRow(vm)
+  if (row) return terminalReason(row.slot)
   const reason = stateReason(vm, now)
   const warmup = vm.warmup ? warmupPhaseLabel[vm.warmup.phase] : null
   if (!warmup) return reason
@@ -348,6 +363,12 @@ export type SlotAction =
 
 /** 这台槽眼下最该做的一步；没有就放调度开关。权限由界面判断。 */
 export function slotAction(vm: Vm): SlotAction {
+  const row = terminalRow(vm)
+  if (row)
+    return {
+      kind: 'detail',
+      label: row.slot.state === 'ready' ? '终端' : '详情',
+    }
   const state = vmListState(vm)
   if (state === 'normal') return { kind: 'switch' }
   if (state === 'restricted') {

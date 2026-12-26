@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 import { slotCodeOf, slotListName } from '@/lib/vm-kind'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
+import { terminalRow } from '@/features/vm/terminal-vm'
 import { useTreeDrag } from '@/features/vm/use-tree-drag'
 import { PlatformMark } from '@/features/vm/vm-account-identity'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
@@ -84,6 +85,7 @@ const Tile = memo(function Tile({
     <button
       type='button'
       className='m-tile'
+      data-terminal-slot={terminalRow(vm)?.slot.id}
       data-vm-open={vm.id}
       data-state={state}
       data-metric={metric}
@@ -169,7 +171,9 @@ export function VmBoard({
           metric === 'state'
             ? null
             : metric === 'cost'
-              ? vmTodayStats(vm).today
+              ? terminalRow(vm)
+                ? null
+                : vmTodayStats(vm).today
               : windowLeft(vm, metric, now)
         )
     return out

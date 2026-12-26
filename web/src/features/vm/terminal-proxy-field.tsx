@@ -13,6 +13,7 @@ import { proxyOptionLabel } from '@/features/proxies/proxy-sort'
 import { useCreateExit } from './create-exit-field'
 import {
   terminalPath,
+  terminalProxyId,
   useTerminalWrite,
   type TerminalSlot,
 } from './terminal-slots'
@@ -26,10 +27,10 @@ export function TerminalProxyBinding({ vm }: { vm: TerminalSlot }) {
     return <ProxyEditor key={vm.id + ':' + (vm.proxy_id ?? '')} vm={vm} />
 
   // 运行时只能查看绑定。只展示控制器的公开编号，不加载带凭证的代理池。
-  const id = vm.proxy_id
-  const binding = !id
+  const id = terminalProxyId(vm.proxy_id)
+  const binding = !vm.proxy_id
     ? '未绑定（走宿主出口）'
-    : !/^[A-Za-z0-9_-]{1,64}$/.test(id)
+    : !id
       ? '已绑定'
       : id === 'px-local' || id.startsWith('px-local-node-')
         ? '节点本机 · ' + id
@@ -42,20 +43,34 @@ export function TerminalProxyBinding({ vm }: { vm: TerminalSlot }) {
   )
 }
 
+// Radix 的空字符串表示清空选择。保留两个不会与代理编号冲突的显示值。
+const UNBOUND = ':unbound'
+const HIDDEN = ':hidden'
+
 function ProxyEditor({ vm }: { vm: TerminalSlot }) {
   const exit = useCreateExit(vm.node_id ?? '')
-  const [choice, setChoice] = useState(vm.proxy_id ?? '')
+  const id = terminalProxyId(vm.proxy_id)
+  const initial = vm.proxy_id ? (id ?? HIDDEN) : UNBOUND
+  const [choice, setChoice] = useState(initial)
+  const options = exit.options.flatMap((proxy) => {
+    const value = terminalProxyId(proxy.id)
+    return value ? [{ ...proxy, id: value }] : []
+  })
+  const current = options.find((p) => p.id === id)
+  const valid = choice === UNBOUND || options.some((p) => p.id === choice)
   const write = useTerminalWrite(
-    () =>
-      api<TerminalSlot>(terminalPath(vm.id) + '/proxy', {
+    () => {
+      if (!valid || initial === choice)
+        throw new Error('请重新选择可用的出口。')
+      return api<TerminalSlot>(terminalPath(vm.id) + '/proxy', {
         method: 'POST',
-        body: JSON.stringify({ proxy_id: choice || null }),
-      }),
+        mode: 'same-origin',
+        redirect: 'error',
+        body: JSON.stringify({ proxy_id: choice === UNBOUND ? null : choice }),
+      })
+    },
     () => undefined
   )
-  const unchanged = (vm.proxy_id ?? '') === choice
-  const options = exit.options
-  const current = options.find((p) => p.id === vm.proxy_id)
   return (
     <section className='space-y-2 rounded-lg border p-3'>
       <div className='text-sm font-medium'>
@@ -64,7 +79,7 @@ function ProxyEditor({ vm }: { vm: TerminalSlot }) {
           <span>
             {current
               ? proxyOptionLabel(current, exit.poolLimit, exit.labelOpts)
-              : vm.proxy_id}
+              : (id ?? '已绑定')}
           </span>
         ) : (
           <span className='text-muted-foreground'>未绑定（走宿主出口）</span>
@@ -77,9 +92,14 @@ function ProxyEditor({ vm }: { vm: TerminalSlot }) {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value=''>不绑定（走宿主出口）</SelectItem>
+            <SelectItem value={UNBOUND}>不绑定（走宿主出口）</SelectItem>
+            {vm.proxy_id && !current && (
+              <SelectItem disabled value={initial}>
+                {id ?? '已绑定'}
+              </SelectItem>
+            )}
             {options.map((p) => (
-              <SelectItem key={p.id} value={p.id || ''}>
+              <SelectItem key={p.id} value={p.id}>
                 {proxyOptionLabel(p, exit.poolLimit, exit.labelOpts)}
               </SelectItem>
             ))}
@@ -92,10 +112,10 @@ function ProxyEditor({ vm }: { vm: TerminalSlot }) {
       </p>
       <Button
         size='sm'
-        disabled={write.isPending || unchanged}
+        disabled={write.isPending || !valid || initial === choice}
         onClick={() => write.mutate()}
       >
-        {vm.proxy_id && !choice ? '解绑' : '换绑'}
+        {vm.proxy_id && choice === UNBOUND ? '解绑' : '换绑'}
       </Button>
     </section>
   )

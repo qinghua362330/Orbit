@@ -18,6 +18,8 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { terminalRow, terminalTip } from './terminal-vm'
+import { TerminalPower, TerminalToday } from './terminal-vm-cells'
 import { useTreeDrag } from './use-tree-drag'
 import { PlatformMark } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -122,6 +124,17 @@ function TileDetail({ vm, onOpen }: { vm: Vm; onOpen: OpenSlot }) {
   const health = healthSummary(vm.health_24h)
   const today = vmTodayStats(vm)
   const occ = vmSessionOccupancy(vm)
+  const native = terminalRow(vm)
+  if (native)
+    return (
+      <>
+        <TerminalToday row={native} />
+        <div className='ops'>
+          {readOnly ? null : <TerminalPower slot={native.slot} />}
+          <VmActionMenu vm={vm} />
+        </div>
+      </>
+    )
   return (
     <>
       <div className='pulse' title='近 24 小时请求健康'>
@@ -199,6 +212,7 @@ const Tile = memo(function Tile({
     <div
       role='listitem'
       data-vm-row={vm.id}
+      data-terminal-slot={terminalRow(vm)?.slot.id}
       data-drag-kind='tile'
       data-drag-id={vm.id}
       data-drag-group={group}
@@ -228,6 +242,7 @@ const Tile = memo(function Tile({
         {detail ? <TierBadge vm={vm} /> : null}
         {detail ? <ActiveVmBadge vm={vm} /> : null}
         <span className='end'>
+          {!detail && terminalRow(vm) ? <VmActionMenu vm={vm} /> : null}
           <PlatformMark vm={vm} />
           {onToggle ? (
             <Checkbox
@@ -246,7 +261,7 @@ const Tile = memo(function Tile({
         type='button'
         data-vm-open={vm.id}
         className='name ve-ell'
-        title={slotListTip(vm)}
+        title={terminalTip(vm) ?? slotListTip(vm)}
         aria-keyshortcuts='Alt+ArrowLeft Alt+ArrowRight'
         onClick={() => onOpen(vm)}
       >

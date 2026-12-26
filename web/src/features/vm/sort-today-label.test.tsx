@@ -1104,6 +1104,20 @@ async function setupStatefulQueryHarness(opts?: {
   vi.doMock('@tanstack/react-query', () => ({
     ...actualRQ,
     useQueryClient: () => client,
+    // The shallow harness runs outside React. Read the same cache for native
+    // inventory queries without mounting an additional React context.
+    useQueries: ({
+      queries,
+      combine,
+    }: {
+      queries: { queryKey: readonly unknown[] }[]
+      combine?: (rows: { data: unknown }[]) => unknown
+    }) => {
+      const rows = queries.map(({ queryKey }) => ({
+        data: client.getQueryData(queryKey),
+      }))
+      return combine ? combine(rows) : rows
+    },
     useQuery: ((opts: {
       queryKey?: readonly unknown[]
       enabled?: boolean

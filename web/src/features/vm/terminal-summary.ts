@@ -11,6 +11,7 @@ type TerminalCounters = {
   requests: number
   unknown_usage: number
   total_tokens: number
+  cache_hit_rate?: number | null
   input_tokens: number
   output_tokens: number
   cache_read_input_tokens: number
@@ -136,7 +137,7 @@ export function terminalCount(
   if (!stats) return null
   const value = stats[key]
   if (key !== 'requests' && stats.unknown_usage && value === 0) return null
-  return Number.isFinite(value) ? value : null
+  return value != null && Number.isFinite(value) ? value : null
 }
 
 export function terminalTotals(rows: (TerminalSummary | null | undefined)[]) {

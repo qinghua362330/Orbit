@@ -94,6 +94,13 @@ const clusterUnavailableKey = ['panel', 'terminal-cluster-unavailable'] as const
 export const terminalClusterWarning =
   '远端终端槽列表暂不可用，当前只显示网关服务器的终端槽。系统会自动重试。'
 
+// 控制器只应返回公开的代理编号，列表、详情和编辑框不得展示原始地址。
+export function terminalProxyId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value)
+    ? value
+    : undefined
+}
+
 export function terminalPath(id: string) {
   return terminalRoot + '/' + encodeURIComponent(id)
 }

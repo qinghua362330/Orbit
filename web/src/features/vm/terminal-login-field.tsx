@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Copy, ExternalLink, SquareTerminal } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
@@ -222,10 +222,11 @@ function ManualLink({ current }: { current: TerminalLoginState }) {
 
 type LoginPanelProps = {
   vm: TerminalSlot
+  initialOpen?: boolean
   onShowTerminal: () => void
 }
 
-function LoginPanel({ vm, onShowTerminal }: LoginPanelProps) {
+function LoginPanel({ vm, initialOpen, onShowTerminal }: LoginPanelProps) {
   const [session] = useState(
     () => new TerminalLoginSession(terminalPath(vm.id) + '/login')
   )
@@ -236,6 +237,12 @@ function LoginPanel({ vm, onShowTerminal }: LoginPanelProps) {
     if (ready) return session.watch(setView)
   }, [ready, session])
 
+  const openOnce = useRef(initialOpen)
+  useEffect(() => {
+    if (!openOnce.current || !ready || !current) return
+    openOnce.current = false
+    if (!current.active) session.open()
+  }, [ready, current, session])
   const mailEnabled = current?.browserAvailable === true
   const mode = current ? loginMode(current, selected) : 'manual'
   const waiting = current && waitingFor(current)
@@ -454,7 +461,11 @@ function LoginPanel({ vm, onShowTerminal }: LoginPanelProps) {
   )
 }
 
-export function TerminalLoginField({ vm, onShowTerminal }: LoginPanelProps) {
+export function TerminalLoginField({
+  vm,
+  initialOpen,
+  onShowTerminal,
+}: LoginPanelProps) {
   if (
     vm.mode !== 'native' ||
     (vm.platform !== 'kvm' && vm.platform !== 'docker')
@@ -464,6 +475,7 @@ export function TerminalLoginField({ vm, onShowTerminal }: LoginPanelProps) {
     <LoginPanel
       key={vm.id + ':' + vm.state}
       vm={vm}
+      initialOpen={initialOpen}
       onShowTerminal={onShowTerminal}
     />
   )

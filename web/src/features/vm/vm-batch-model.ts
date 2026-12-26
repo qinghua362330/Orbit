@@ -16,6 +16,7 @@ import {
 } from '@/features/vm/delete-vm'
 import { resetNotice } from '@/features/vm/reset-start-copy'
 import { vmSchedulableProps } from '@/features/vm/schedulable-switch'
+import { terminalRow } from './terminal-vm'
 
 export type VmBatchAction =
   'recover' | 'enable' | 'disable' | 'reset' | 'delete'
@@ -35,6 +36,10 @@ export function partitionBatchTargets(
   const eligible: Vm[] = []
   const skipped: { vm: Vm; reason: string }[] = []
   for (const vm of selected) {
+    if (terminalRow(vm)) {
+      skipped.push({ vm, reason: '请使用原生槽操作' })
+      continue
+    }
     if (action === 'recover') {
       if (restrictionTitle(vm) != null) eligible.push(vm)
       else skipped.push({ vm, reason: '当前无冷却或熔断' })
@@ -100,7 +105,7 @@ export function planBatchDeleteActiveVm(
 
   const deletingIds = new Set(normalTargets.map((vm) => vm.id))
   const remaining = allNormalVms.filter(
-    (vm) => !vm.gemini && !deletingIds.has(vm.id)
+    (vm) => !vm.gemini && !terminalRow(vm) && !deletingIds.has(vm.id)
   )
   if (!remaining.length) return { kind: 'sole_active', activeVm }
 
@@ -156,10 +161,15 @@ export function quickSelectIds(
 ): string[] {
   if (kind === 'restricted') {
     return visible
-      .filter((vm) => restrictionTitle(vm) != null)
+      .filter((vm) => !terminalRow(vm) && restrictionTitle(vm) != null)
       .map((vm) => vm.id)
   }
-  return visible.filter((vm) => vmCredDead(vm)).map((vm) => vm.id)
+  return visible
+    .filter((vm) => {
+      const row = terminalRow(vm)
+      return row ? row.slot.state === 'error' : vmCredDead(vm)
+    })
+    .map((vm) => vm.id)
 }
 
 export function batchConfirmPhrase(
@@ -319,6 +329,13 @@ export async function runVmBatchOperation(opts: {
   }
 
   const runOne = async (vm: Vm): Promise<VmBatchItemOutcome> => {
+    if (terminalRow(vm))
+      return {
+        id: vm.id,
+        name: vm.name,
+        status: 'skipped',
+        warning: '请使用原生槽操作',
+      }
     try {
       if (action === 'recover') {
         await executor.recover(vm)

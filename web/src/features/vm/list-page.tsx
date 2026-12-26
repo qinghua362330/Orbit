@@ -56,6 +56,7 @@ import {
   VmActionsProvider,
 } from '@/features/vm/vm-actions-provider'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
+import { VmInventoryNotice } from '@/features/vm/vm-inventory-notice'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import {
   readListPlatform,
@@ -79,8 +80,10 @@ import {
   type ListViewFilters,
   type VmListMode,
 } from './list-view-state'
-import { TerminalSlotList } from './terminal-slot-list'
+import { TerminalCommands } from './terminal-commands'
+import { useTerminalInventory } from './terminal-slot-list'
 import { terminalClusterWarning, useTerminalSlots } from './terminal-slots'
+import { terminalRow } from './terminal-vm'
 import { useVmSlots } from './use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from './vm-batch'
 import { VmBriefList, type SlotExtraRender } from './vm-brief-list'
@@ -226,13 +229,14 @@ export function VmListPage({
     isAdmin,
     readOnly,
     vms,
-    slots,
+    slots: regular,
     loaded: vmsLoaded,
   } = useVmSlots()
   const {
     slots: allTerminals,
     updatedAt: terminalUpdated,
     failed: terminalFailed,
+    pending: terminalPending,
     clusterUnavailable,
   } = useTerminalSlots()
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
@@ -240,7 +244,12 @@ export function VmListPage({
   const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
   const showTerminals = kind === 'all' || kind === 'claude'
-  const terminalSlots = showTerminals ? allTerminals : undefined
+  const {
+    slots,
+    act,
+    dialogs: terminalDialogs,
+    watch: watchTerminals,
+  } = useTerminalInventory(regular, readOnly ? undefined : allTerminals)
   // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
   const mode: VmListMode = detail ? 'detail' : 'brief'
@@ -330,8 +339,13 @@ export function VmListPage({
     section?: SlotSection
   } | null>(null)
   const handleOpen: OpenSlot = useCallback(
-    (vm, section) => setOpenSlot({ id: vm.id, section }),
-    []
+    (vm, section) => {
+      const native = terminalRow(vm)?.slot
+      if (native)
+        return act(native.state === 'ready' ? 'terminal' : 'usage', [native])
+      setOpenSlot({ id: vm.id, section })
+    },
+    [act]
   )
   /** 换模式只换排版：筛选、搜索、供应商和已选都留着，从第一页顶部看起。 */
   const changeMode = (next: VmListMode) => {
@@ -407,8 +421,12 @@ export function VmListPage({
     () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
     [supplierScoped, q, filter, kind, sort, dir]
   )
-  // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
-  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
+  // 三套数据源独立加载。VM 清单较慢或失败时，仍可操作先返回的原生槽。
+  const showIndependentFirst =
+    (kind === 'all' && list.some((vm) => vm.gemini)) ||
+    (showTerminals && !readOnly && !!allTerminals?.length)
+  const waitingForTerminal =
+    showTerminals && !readOnly && terminalPending && !slots.length
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -451,6 +469,15 @@ export function VmListPage({
           : pageIds,
     [isTree, tree, prefs.collapsed, cards, groups, pageIds]
   )
+  // Poll only the matching rows of this page or expanded branches. Hidden
+  // platforms and collapsed groups keep their inventory without guest calls.
+  useEffect(() => {
+    watchTerminals(
+      showTerminals
+        ? orderedVisibleIds.filter((id) => terminalRow(slotById.get(id)))
+        : []
+    )
+  }, [watchTerminals, showTerminals, orderedVisibleIds, slotById])
   const batch = useVmBatch({
     enabled: canBatch,
     slotById,
@@ -506,471 +533,431 @@ export function VmListPage({
   const platformTabs = (
     <VmPlatformTabs
       vms={supplierScoped}
-      terminals={allTerminals}
       kind={kind}
       showGoogle={isAdmin}
       onChange={changeKind}
     />
   )
-  if (terminalSlots && !readOnly && !slots.length && !vmsQ.isError) {
-    return (
-      <Main fluid data-vm-mode='brief' className='vm-ed ve-page grow'>
-        <VmWriteGuard />
+  const summary = VmSummary ? (
+    <VmSummary vms={scoped} list={vmsQ.data} />
+  ) : undefined
+  const latest = Math.max(vmsQ.dataUpdatedAt || 0, terminalUpdated || 0)
+  const builtinIds = orderedVisibleIds.filter(
+    (id) => !terminalRow(slotById.get(id))
+  )
+  return (
+    <TerminalCommands.Provider value={act}>
+      <Main
+        fluid
+        fixed={isTable}
+        data-vm-mode={mode}
+        className='vm-ed ve-page grow'
+      >
+        {readOnly ? null : <VmWriteGuard />}
         <header className='ve-head'>
           <h1>{VIEW_TITLES.vm}</h1>
           <div className='live'>
-            {terminalUpdated ? <SyncNote at={terminalUpdated} /> : null}
-          </div>
-          <div className='mode'>{themeControl}</div>
-          <div className='acts'>
-            {linuxTerminals && isAdmin ? (
-              <Button asChild size='sm' variant='outline'>
-                <Link
-                  to='/import'
-                  search={{ tab: 'gemini' }}
-                  aria-label='导入 Gemini'
+            {latest ? <SyncNote at={latest} /> : null}
+            {poolQueue ? (
+              <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
+                全局排队{' '}
+                <b
+                  className={cn(
+                    poolQueue.global_queue_depth > 0 &&
+                      'text-[color:var(--status-warn)]'
+                  )}
                 >
-                  <Import />
-                  <span className='tx'>导入 Gemini</span>
-                </Link>
-              </Button>
+                  {poolQueue.global_queue_depth}/{poolQueue.queue_max}
+                </b>
+              </span>
             ) : null}
-            <Button size='sm' aria-label='创建槽位' onClick={openCreate}>
-              <Plus />
-              创建槽位
-            </Button>
           </div>
+          <div className='mode'>
+            <span aria-hidden className='hint'>
+              <kbd>T</kbd> 主题 <kbd>V</kbd> 视图
+            </span>
+            {themeControl}
+            <div
+              role='group'
+              aria-label='视图模式'
+              aria-keyshortcuts='V'
+              className='ve-seg solid'
+            >
+              {MODES.map(([key, label]) => (
+                <button
+                  key={key}
+                  type='button'
+                  data-vm-mode-option={key}
+                  aria-pressed={mode === key}
+                  onClick={() => changeMode(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {isAdmin || canCreate ? (
+            <div className='acts'>
+              {isAdmin && (!allTerminals || linuxTerminals) ? (
+                <Button asChild size='sm' variant='outline'>
+                  <Link
+                    to='/import'
+                    search={{ tab: 'gemini' }}
+                    aria-label='导入 Gemini'
+                  >
+                    <Import />
+                    <span className='tx'>导入 Gemini</span>
+                  </Link>
+                </Button>
+              ) : null}
+              {canCreate ? (
+                <Button size='sm' aria-label='创建槽位' onClick={openCreate}>
+                  <Plus />
+                  <span className='tx'>创建槽位</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
         </header>
         {linuxTerminals ? platformTabs : null}
-        {clusterUnavailable && (
+        {showTerminals && clusterUnavailable && (
           <p role='alert' className='p-3 text-sm text-destructive'>
             {terminalClusterWarning}
           </p>
         )}
-        <TerminalSlotList
-          slots={terminalSlots}
-          grid={isTree}
-          standalone
-          searchRef={searchRef}
-        />
-        {renderVmListDialogs({ dialogs, vms, showSlotCode })}
-      </Main>
-    )
-  }
-  const summary = VmSummary ? (
-    <VmSummary vms={scoped} list={vmsQ.data} />
-  ) : undefined
-  return (
-    <Main
-      fluid
-      fixed={isTable}
-      data-vm-mode={mode}
-      className='vm-ed ve-page grow'
-    >
-      {readOnly ? null : <VmWriteGuard />}
-      <header className='ve-head'>
-        <h1>{VIEW_TITLES.vm}</h1>
-        <div className='live'>
-          {vmsQ.dataUpdatedAt ? <SyncNote at={vmsQ.dataUpdatedAt} /> : null}
-          {poolQueue ? (
-            <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
-              全局排队{' '}
-              <b
-                className={cn(
-                  poolQueue.global_queue_depth > 0 &&
-                    'text-[color:var(--status-warn)]'
-                )}
-              >
-                {poolQueue.global_queue_depth}/{poolQueue.queue_max}
-              </b>
-            </span>
-          ) : null}
-        </div>
-        <div className='mode'>
-          <span aria-hidden className='hint'>
-            <kbd>T</kbd> 主题 <kbd>V</kbd> 视图
-          </span>
-          {themeControl}
-          <div
-            role='group'
-            aria-label='视图模式'
-            aria-keyshortcuts='V'
-            className='ve-seg solid'
-          >
-            {MODES.map(([key, label]) => (
-              <button
-                key={key}
-                type='button'
-                data-vm-mode-option={key}
-                aria-pressed={mode === key}
-                onClick={() => changeMode(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-        {isAdmin || canCreate ? (
-          <div className='acts'>
-            {isAdmin && (!allTerminals || linuxTerminals) ? (
-              <Button asChild size='sm' variant='outline'>
-                <Link
-                  to='/import'
-                  search={{ tab: 'gemini' }}
-                  aria-label='导入 Gemini'
-                >
-                  <Import />
-                  <span className='tx'>导入 Gemini</span>
-                </Link>
-              </Button>
-            ) : null}
-            {canCreate ? (
-              <Button size='sm' aria-label='创建槽位' onClick={openCreate}>
-                <Plus />
-                <span className='tx'>创建槽位</span>
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </header>
-      {linuxTerminals ? platformTabs : null}
-      {showTerminals && clusterUnavailable && (
-        <p role='alert' className='p-3 text-sm text-destructive'>
-          {terminalClusterWarning}
-        </p>
-      )}
-      {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
-        <p role='alert' className='p-3 text-sm text-destructive'>
-          Claude Code 终端服务暂时不可用。请稍后重试，现有的其他槽位仍可管理。
-        </p>
-      )}
-      {!readOnly && terminalSlots?.length ? (
-        <>
-          <TerminalSlotList slots={terminalSlots} grid={isTree} />
-          <h2 className='mb-2 text-sm font-semibold'>其他槽位</h2>
-        </>
-      ) : null}
-      <QueryGate
-        loading={
-          kind === 'gemini'
-            ? gemini.isLoading
-            : vmsQ.isLoading && !showGoogleFirst
-        }
-        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
-        staleError={showGoogleFirst ? vmsQ.error : null}
-        isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
-        onRetry={() => void vmsQ.refetch()}
-        skeleton={<VmListSkeleton />}
-      >
-        {!linuxTerminals ? platformTabs : null}
-        <GeminiListNotice
-          kind={kind}
-          isAdmin={isAdmin}
-          failed={gemini.isError}
-          inventory={geminiInventory}
-          needsMaintenance={Boolean(geminiNeedsMaintenance)}
-        />
-        {mode === 'brief' ? (
-          <VmPosture
-            vms={scoped}
-            kind={kind}
-            filter={filter}
-            showGoogle={isAdmin}
-            onFilter={changeFilter}
-            onPlatform={changeKind}
-            summary={summary}
-          />
-        ) : (
-          <VmKpiBand
-            vms={scoped}
-            kind={kind}
-            filter={filter}
-            onFilter={changeFilter}
-            // 只读视图不看整队合计，只留状态筛选。
-            summary={summary ?? (readOnly ? null : undefined)}
+        {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
+          <p role='alert' className='p-3 text-sm text-destructive'>
+            Claude Code 终端服务暂时不可用。请稍后重试，现有的其他槽位仍可管理。
+          </p>
+        )}
+        {showIndependentFirst && (
+          <VmInventoryNotice
+            loading={vmsQ.isLoading}
+            error={vmsQ.error}
+            onRetry={() => void vmsQ.refetch()}
           />
         )}
-        <search aria-label='筛选槽位' className='ve-tool'>
-          <div className='find'>
-            <Search aria-hidden />
-            <Input
-              ref={searchRef}
-              type='search'
-              name='vm-filter'
-              autoComplete='off'
-              data-1p-ignore
-              data-lpignore='true'
-              data-bwignore
-              aria-label='搜索槽位'
-              aria-keyshortcuts='/'
-              placeholder={
-                readOnly
-                  ? '搜索编号、邮箱、名称'
-                  : '搜索编号、邮箱、供应商、代理'
-              }
-              value={q}
-              onChange={(e) => {
-                setQ(e.target.value)
-                setPage(1)
-              }}
-              onKeyDown={(e) => {
-                if (e.key !== 'Escape' || e.nativeEvent.isComposing) return
-                e.preventDefault()
-                setQ('')
-                setPage(1)
-                e.currentTarget.blur()
-              }}
+        <QueryGate
+          loading={
+            kind === 'gemini'
+              ? gemini.isLoading
+              : waitingForTerminal || (vmsQ.isLoading && !showIndependentFirst)
+          }
+          error={kind === 'gemini' || showIndependentFirst ? null : vmsQ.error}
+          onRetry={() => void vmsQ.refetch()}
+          skeleton={<VmListSkeleton />}
+        >
+          {!linuxTerminals ? platformTabs : null}
+          <GeminiListNotice
+            kind={kind}
+            isAdmin={isAdmin}
+            failed={gemini.isError}
+            inventory={geminiInventory}
+            needsMaintenance={Boolean(geminiNeedsMaintenance)}
+          />
+          {mode === 'brief' ? (
+            <VmPosture
+              vms={scoped}
+              kind={kind}
+              filter={filter}
+              showGoogle={isAdmin}
+              onFilter={changeFilter}
+              onPlatform={changeKind}
+              summary={summary}
             />
-            {q ? null : <kbd aria-hidden>/</kbd>}
-          </div>
-          {readOnly ? null : (
-            <SupplierFilterSelect
-              slots={slots}
-              value={supplierFilter}
-              onChange={(next) => changeRange(() => setSupplierFilter(next))}
-              forceShow={isAfoMode}
+          ) : (
+            <VmKpiBand
+              vms={scoped}
+              kind={kind}
+              filter={filter}
+              onFilter={changeFilter}
+              // 只读视图不看整队合计，只留状态筛选。
+              summary={summary ?? (readOnly ? null : undefined)}
             />
           )}
-          {isTree && canGroupByNode ? (
-            <Select
-              value={prefs.groupBy}
-              onValueChange={(next) =>
-                setPrefs({ groupBy: next as TreeGroupBy })
-              }
-            >
-              <SelectTrigger size='sm' className='h-8 w-28' aria-label='分支'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {TREE_GROUPS.map(([key, label]) => (
-                  <SelectItem key={key} value={key}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : null}
-          {cards ? (
-            <div className='flex items-center gap-1'>
-              <Select
-                value={manualOrder ? MANUAL_SORT : sort}
-                onValueChange={(next) => {
-                  if (next === MANUAL_SORT) return setPrefs({ manual: true })
-                  if (prefs.manual) setPrefs({ manual: false })
-                  setSort(next as VmSortKey)
-                  setDir(
-                    next === 'slot' ||
-                      next === 'name' ||
-                      next === 'status' ||
-                      next === 'remain' ||
-                      next === 'expiry'
-                      ? 'asc'
-                      : 'desc'
-                  )
+          <search aria-label='筛选槽位' className='ve-tool'>
+            <div className='find'>
+              <Search aria-hidden />
+              <Input
+                ref={searchRef}
+                type='search'
+                name='vm-filter'
+                autoComplete='off'
+                data-1p-ignore
+                data-lpignore='true'
+                data-bwignore
+                aria-label='搜索槽位'
+                aria-keyshortcuts='/'
+                placeholder={
+                  readOnly
+                    ? '搜索编号、邮箱、名称'
+                    : '搜索编号、邮箱、供应商、代理'
+                }
+                value={q}
+                onChange={(e) => {
+                  setQ(e.target.value)
+                  setPage(1)
                 }}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape' || e.nativeEvent.isComposing) return
+                  e.preventDefault()
+                  setQ('')
+                  setPage(1)
+                  e.currentTarget.blur()
+                }}
+              />
+              {q ? null : <kbd aria-hidden>/</kbd>}
+            </div>
+            {readOnly ? null : (
+              <SupplierFilterSelect
+                slots={slots}
+                value={supplierFilter}
+                onChange={(next) => changeRange(() => setSupplierFilter(next))}
+                forceShow={isAfoMode}
+              />
+            )}
+            {isTree && canGroupByNode ? (
+              <Select
+                value={prefs.groupBy}
+                onValueChange={(next) =>
+                  setPrefs({ groupBy: next as TreeGroupBy })
+                }
               >
-                <SelectTrigger
-                  size='sm'
-                  className='h-8 w-44'
-                  aria-label='组内排序'
-                >
+                <SelectTrigger size='sm' className='h-8 w-28' aria-label='分支'>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {isTree && prefs.order.length ? (
-                    <SelectItem value={MANUAL_SORT}>自定义顺序</SelectItem>
-                  ) : null}
-                  {VM_SORTS.map(([key, label]) => (
+                  {TREE_GROUPS.map(([key, label]) => (
                     <SelectItem key={key} value={key}>
                       {label}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={manualOrder}
-                title={dir === 'asc' ? '升序' : '降序'}
-                aria-label={
-                  dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
-                }
-                onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
-              >
-                {dir === 'asc' ? (
-                  <ArrowUpNarrowWide />
-                ) : (
-                  <ArrowDownWideNarrow />
-                )}
-              </Button>
-            </div>
-          ) : null}
-          {/* 详细运维的 KPI 带已经标出当前状态；旧版留下的「可用」不在那排里，要在这里能取消。 */}
-          {filter !== 'all' && (mode === 'brief' || filter === 'available') ? (
-            <ActiveChip
-              label='清除状态筛选'
-              onClear={() => changeFilter('all')}
-            >
-              只看
-              {filter === 'focus'
-                ? '需关注'
-                : filter === 'available'
-                  ? '可用'
-                  : VM_STATES[filter].label}
-            </ActiveChip>
-          ) : null}
-          {isTable && tableSort.length ? (
-            <ActiveChip label='清除排序' onClear={() => setTableSort([])}>
-              按
-              {tableSort
-                .map(
-                  ({ key, dir: by }) =>
-                    `${key === 'name' ? '账号' : key === 'code' ? '编号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
-                )
-                .join('、')}
-            </ActiveChip>
-          ) : null}
-          <div className='opts'>
+            ) : null}
             {cards ? (
-              <label className='pin'>
-                <Switch
-                  checked={pinAttention}
-                  onCheckedChange={setPinAttention}
-                />
-                需关注置顶
-              </label>
+              <div className='flex items-center gap-1'>
+                <Select
+                  value={manualOrder ? MANUAL_SORT : sort}
+                  onValueChange={(next) => {
+                    if (next === MANUAL_SORT) return setPrefs({ manual: true })
+                    if (prefs.manual) setPrefs({ manual: false })
+                    setSort(next as VmSortKey)
+                    setDir(
+                      next === 'slot' ||
+                        next === 'name' ||
+                        next === 'status' ||
+                        next === 'remain' ||
+                        next === 'expiry'
+                        ? 'asc'
+                        : 'desc'
+                    )
+                  }}
+                >
+                  <SelectTrigger
+                    size='sm'
+                    className='h-8 w-44'
+                    aria-label='组内排序'
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {isTree && prefs.order.length ? (
+                      <SelectItem value={MANUAL_SORT}>自定义顺序</SelectItem>
+                    ) : null}
+                    {VM_SORTS.map(([key, label]) => (
+                      <SelectItem key={key} value={key}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={manualOrder}
+                  title={dir === 'asc' ? '升序' : '降序'}
+                  aria-label={
+                    dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
+                  }
+                  onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
+                >
+                  {dir === 'asc' ? (
+                    <ArrowUpNarrowWide />
+                  ) : (
+                    <ArrowDownWideNarrow />
+                  )}
+                </Button>
+              </div>
             ) : null}
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              aria-pressed={showSlotCode}
-              title={
-                showSlotCode
-                  ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
-                  : '已隐藏槽位编号，点击显示'
-              }
-              onClick={() => setShowSlotCode(!showSlotCode)}
-            >
-              <Hash />
-              编号
-            </Button>
-            {isTable ? (
-              <VmColumnSettings
-                columns={columns.order
-                  .filter((id) => colAllowed(id, readOnly))
-                  .map((id) => ({ id, label: colLabel(id, kind) }))}
-                order={columns.order}
-                hidden={columns.hidden}
-                onOrderChange={columns.setOrder}
-                onHiddenChange={columns.setHidden}
-                onReset={columns.changed ? columns.reset : undefined}
-              />
+            {/* 详细运维的 KPI 带已经标出当前状态；旧版留下的「可用」不在那排里，要在这里能取消。 */}
+            {filter !== 'all' &&
+            (mode === 'brief' || filter === 'available') ? (
+              <ActiveChip
+                label='清除状态筛选'
+                onClear={() => changeFilter('all')}
+              >
+                只看
+                {filter === 'focus'
+                  ? '需关注'
+                  : filter === 'available'
+                    ? '可用'
+                    : VM_STATES[filter].label}
+              </ActiveChip>
             ) : null}
-            {canBatch ? (
+            {isTable && tableSort.length ? (
+              <ActiveChip label='清除排序' onClear={() => setTableSort([])}>
+                按
+                {tableSort
+                  .map(
+                    ({ key, dir: by }) =>
+                      `${key === 'name' ? '账号' : key === 'code' ? '编号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
+                  )
+                  .join('、')}
+              </ActiveChip>
+            ) : null}
+            <div className='opts'>
+              {cards ? (
+                <label className='pin'>
+                  <Switch
+                    checked={pinAttention}
+                    onCheckedChange={setPinAttention}
+                  />
+                  需关注置顶
+                </label>
+              ) : null}
               <Button
                 type='button'
                 size='sm'
                 variant='outline'
-                aria-pressed={batch.on}
-                onClick={batch.on ? batch.exit : batch.enter}
+                aria-pressed={showSlotCode}
+                title={
+                  showSlotCode
+                    ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
+                    : '已隐藏槽位编号，点击显示'
+                }
+                onClick={() => setShowSlotCode(!showSlotCode)}
               >
-                <CheckSquare />
-                批量操作
+                <Hash />
+                编号
               </Button>
-            ) : null}
-          </div>
-        </search>
-        <VmBatchToolbar
-          batch={batch}
-          visible={list}
-          pageIds={isTable ? pageIds : undefined}
-          role={me.data?.role}
-        />
-        <VmActionsProvider
-          slots={slots}
-          onReset={perms.admin ? openReset : undefined}
-          onDelete={perms.remove ? openDelete : undefined}
-        >
-          {!list.length ? (
-            <VmListEmptyState
-              hasSlots={slots.length > 0}
-              hasTerminalSlots={!!terminalSlots?.length}
-              canCreate={canCreate}
-              onClearFilters={() =>
-                changeRange(() => {
-                  setQ('')
-                  setFilter('all')
-                  setSupplierFilter('all')
-                  if (platform) changeKind('all')
-                })
-              }
-              onCreate={openCreate}
-            />
-          ) : isTree ? (
-            <Suspense fallback={<Skeleton className='h-96 w-full' />}>
-              <VmTree
-                tree={tree}
-                node={treeOptions.groupBy === 'node'}
-                detail={mode === 'detail'}
+              {isTable ? (
+                <VmColumnSettings
+                  columns={columns.order
+                    .filter((id) => colAllowed(id, readOnly))
+                    .map((id) => ({ id, label: colLabel(id, kind) }))}
+                  order={columns.order}
+                  hidden={columns.hidden}
+                  onOrderChange={columns.setOrder}
+                  onHiddenChange={columns.setHidden}
+                  onReset={columns.changed ? columns.reset : undefined}
+                />
+              ) : null}
+              {canBatch ? (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  aria-pressed={batch.on}
+                  onClick={batch.on ? batch.exit : batch.enter}
+                >
+                  <CheckSquare />
+                  批量操作
+                </Button>
+              ) : null}
+            </div>
+          </search>
+          <VmBatchToolbar
+            batch={batch}
+            visible={list}
+            pageIds={isTable ? pageIds : undefined}
+            role={me.data?.role}
+          />
+          <VmActionsProvider
+            slots={regular}
+            onReset={perms.admin ? openReset : undefined}
+            onDelete={perms.remove ? openDelete : undefined}
+          >
+            {!list.length ? (
+              <VmListEmptyState
+                hasSlots={slots.length > 0}
+                canCreate={canCreate}
+                onClearFilters={() =>
+                  changeRange(() => {
+                    setQ('')
+                    setFilter('all')
+                    setSupplierFilter('all')
+                    if (platform) changeKind('all')
+                  })
+                }
+                onCreate={openCreate}
+              />
+            ) : isTree ? (
+              <Suspense fallback={<Skeleton className='h-96 w-full' />}>
+                <VmTree
+                  tree={tree}
+                  node={treeOptions.groupBy === 'node'}
+                  detail={mode === 'detail'}
+                  showSlotCode={showSlotCode}
+                  collapsed={prefs.collapsed}
+                  openId={openSlot?.id ?? null}
+                  selection={batchSelection}
+                  onOpen={handleOpen}
+                  onCollapse={(key) =>
+                    setPrefs(({ collapsed }) => ({
+                      collapsed: collapsed.includes(key)
+                        ? collapsed.filter((item) => item !== key)
+                        : [...collapsed, key],
+                    }))
+                  }
+                  onMove={moveInTree}
+                />
+              </Suspense>
+            ) : isTable ? (
+              <Suspense fallback={<Skeleton className='h-96 w-full' />}>
+                <VmTable
+                  key={kind}
+                  vms={list}
+                  scope={kind}
+                  columns={columns}
+                  sort={tableSort}
+                  onSortChange={setTableSort}
+                  page={page}
+                  onPageChange={setPage}
+                  onPageIds={setPageIds}
+                  showSlotCode={showSlotCode}
+                  openId={openSlot?.id}
+                  selection={batchSelection}
+                  onOpen={handleOpen}
+                  initialScroll={vmsLoaded ? restoreY : 0}
+                />
+              </Suspense>
+            ) : (
+              <VmBriefList
+                groups={groups}
                 showSlotCode={showSlotCode}
-                collapsed={prefs.collapsed}
                 openId={openSlot?.id ?? null}
                 selection={batchSelection}
                 onOpen={handleOpen}
-                onCollapse={(key) =>
-                  setPrefs(({ collapsed }) => ({
-                    collapsed: collapsed.includes(key)
-                      ? collapsed.filter((item) => item !== key)
-                      : [...collapsed, key],
-                  }))
-                }
-                onMove={moveInTree}
+                extra={mode === 'detail' ? renderExtra : undefined}
               />
-            </Suspense>
-          ) : isTable ? (
-            <Suspense fallback={<Skeleton className='h-96 w-full' />}>
-              <VmTable
-                key={kind}
-                vms={list}
-                scope={kind}
-                columns={columns}
-                sort={tableSort}
-                onSortChange={setTableSort}
-                page={page}
-                onPageChange={setPage}
-                onPageIds={setPageIds}
-                showSlotCode={showSlotCode}
-                openId={openSlot?.id}
-                selection={batchSelection}
-                onOpen={handleOpen}
-                initialScroll={vmsLoaded ? restoreY : 0}
+            )}
+            <OnceOpened open={openSlot != null}>
+              <VmDrawer
+                vm={(openSlot && slotById.get(openSlot.id)) ?? null}
+                section={openSlot?.section}
+                order={builtinIds}
+                onOpen={(id, section) => setOpenSlot({ id, section })}
+                onClose={() => setOpenSlot(null)}
               />
-            </Suspense>
-          ) : (
-            <VmBriefList
-              groups={groups}
-              showSlotCode={showSlotCode}
-              openId={openSlot?.id ?? null}
-              selection={batchSelection}
-              onOpen={handleOpen}
-              extra={mode === 'detail' ? renderExtra : undefined}
-            />
-          )}
-          <OnceOpened open={openSlot != null}>
-            <VmDrawer
-              vm={(openSlot && slotById.get(openSlot.id)) ?? null}
-              section={openSlot?.section}
-              order={orderedVisibleIds}
-              onOpen={(id, section) => setOpenSlot({ id, section })}
-              onClose={() => setOpenSlot(null)}
-            />
-          </OnceOpened>
-        </VmActionsProvider>
-      </QueryGate>
-      {readOnly
-        ? null
-        : renderVmListDialogs({ dialogs, batch, vms, showSlotCode })}
-    </Main>
+            </OnceOpened>
+          </VmActionsProvider>
+        </QueryGate>
+        {readOnly
+          ? null
+          : renderVmListDialogs({ dialogs, batch, vms, showSlotCode })}
+      </Main>
+      {terminalDialogs}
+    </TerminalCommands.Provider>
   )
 }

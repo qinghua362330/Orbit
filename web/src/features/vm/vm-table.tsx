@@ -24,6 +24,8 @@ import {
   vmListState,
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
+import { matchesTerminal } from './terminal-summary'
+import { terminalRow } from './terminal-vm'
 import type { VmPlatform } from './vm-platform'
 
 export type VmSortKey =
@@ -161,6 +163,12 @@ export function filterVms(
     if (!matchesKind(vm, kind)) return false
     if (!matchesZone(vm, filter)) return false
     if (!needle) return true
+    const row = terminalRow(vm)
+    if (row)
+      return (
+        matchesTerminal(row.slot, needle) ||
+        !!vm.proxy_id?.toLowerCase().includes(needle)
+      )
     const hay = [
       slotCodeOf(vm),
       slotRawEmail(vm),

@@ -33,6 +33,8 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
+import { terminalRow, terminalTip } from './terminal-vm'
+import { TerminalPower, TerminalToday } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
@@ -107,6 +109,7 @@ const BriefRow = memo(function BriefRow({
   const reason = slotReason(vm, now)
   const readOnly = actions.readOnly === true
   const action = allowedAction(vm, perms, readOnly)
+  const native = terminalRow(vm)
   const health = healthSummary(vm.health_24h)
   const today = vmTodayStats(vm)
   const occ = vmSessionOccupancy(vm)
@@ -134,6 +137,7 @@ const BriefRow = memo(function BriefRow({
       aria-posinset={index + 1}
       data-index={index}
       data-vm-row={vm.id}
+      data-terminal-slot={native?.slot.id}
       data-last={index === total - 1 ? '' : undefined}
       data-open={open ? '' : undefined}
       data-selected={selected ? '' : undefined}
@@ -160,7 +164,7 @@ const BriefRow = memo(function BriefRow({
             type='button'
             data-vm-open={vm.id}
             className='em ve-ell'
-            title={slotListTip(vm)}
+            title={terminalTip(vm) ?? slotListTip(vm)}
             onClick={() => onOpen(vm)}
           >
             {slotListName(vm)}
@@ -185,7 +189,7 @@ const BriefRow = memo(function BriefRow({
             <OpenAiDegradationBadge vm={vm} compact />
           ) : null}
           <span className='ve-rest'>
-            {readOnly ? null : (
+            {readOnly || native ? null : (
               <>
                 <GeminiMockBadge vm={vm} compact />
                 {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
@@ -228,37 +232,53 @@ const BriefRow = memo(function BriefRow({
       <div className='ve-health'>
         <HealthPulse raw={vm.health_24h} />
         <div className='ve-two mt-1'>
-          <span>{health.req ? `${fmtNum(health.req)} 次` : '无请求'}</span>
+          <span>
+            {native
+              ? '未提供'
+              : health.req
+                ? `${fmtNum(health.req)} 次`
+                : '无请求'}
+          </span>
           <b className={RATE_FG[health.tone]}>{fmtHealthPct(health.pct)}</b>
         </div>
       </div>
-      <div>
-        <div className='ve-two'>
-          <b title='今日请求 · 北京时间'>{fmtNum(today.req)} 次</b>
-          <b title='今日花费 · 北京时间'>{fmtUsd(today.today, 2)}</b>
-        </div>
-        <div className='ve-two mt-1'>
-          {occ ? (
-            <span title={seatTitle(vm)}>
-              {occ.kind === 'gemini' ? '在途' : occ.label}{' '}
-              <span
-                className={cn(occ.isFull && 'text-[color:var(--status-warn)]')}
-              >
-                {occ.used ?? '—'}/{occ.max ?? '不限'}
+      {native ? (
+        <TerminalToday row={native} />
+      ) : (
+        <div>
+          <div className='ve-two'>
+            <b title='今日请求 · 北京时间'>{fmtNum(today.req)} 次</b>
+            <b title='今日花费 · 北京时间'>{fmtUsd(today.today, 2)}</b>
+          </div>
+          <div className='ve-two mt-1'>
+            {occ ? (
+              <span title={seatTitle(vm)}>
+                {occ.kind === 'gemini' ? '在途' : occ.label}{' '}
+                <span
+                  className={cn(
+                    occ.isFull && 'text-[color:var(--status-warn)]'
+                  )}
+                >
+                  {occ.used ?? '—'}/{occ.max ?? '不限'}
+                </span>
               </span>
-            </span>
-          ) : (
-            <span>—</span>
-          )}
-          {queued ? (
-            <span className='text-[color:var(--status-warn)]'>
-              排队 {queued}
-            </span>
-          ) : null}
+            ) : (
+              <span>—</span>
+            )}
+            {queued ? (
+              <span className='text-[color:var(--status-warn)]'>
+                排队 {queued}
+              </span>
+            ) : null}
+          </div>
         </div>
-      </div>
+      )}
       <div className='ve-ops'>
-        {action.kind === 'switch' ? (
+        {native ? (
+          !readOnly ? (
+            <TerminalPower slot={native.slot} />
+          ) : null
+        ) : action.kind === 'switch' ? (
           <span className='flex items-center gap-2 text-xs text-muted-foreground'>
             <SchedulableSwitch
               {...vmSchedulableProps(vm)}
@@ -285,7 +305,16 @@ const BriefRow = memo(function BriefRow({
   )
 })
 
-function groupNote({ state, attention }: SlotGroup, readOnly: boolean): string {
+function groupNote(
+  { state, attention, vms }: SlotGroup,
+  readOnly: boolean
+): string {
+  if (vms.every((vm) => terminalRow(vm)))
+    return state === 'normal'
+      ? '槽位运行中'
+      : attention
+        ? attention + ' 台需人工处理'
+        : '暂未运行'
   if (state === 'normal') return '正在参与调度'
   if (state === 'restricted') {
     return readOnly ? '多数会自动恢复' : '多数会自动恢复，也可手动解除'

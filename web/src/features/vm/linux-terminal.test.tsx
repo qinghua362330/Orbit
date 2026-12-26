@@ -18,12 +18,12 @@ import {
 import { CreateVmBody } from './create-vm-dialog'
 import { TerminalIntegrity } from './terminal-integrity'
 import { probeTerminal } from './terminal-probe'
-import { TerminalSlotList } from './terminal-slot-list'
 import {
   recyclableTerminal,
   terminalPanelAllowed,
   type TerminalSlot,
 } from './terminal-slots'
+import { terminalMenuGroups } from './vm-action-menu'
 
 vi.hoisted(() => {
   vi.stubEnv('VITE_TERMINAL_PLATFORM', 'linux')
@@ -198,12 +198,12 @@ describe('Linux 终端槽沿用现有 vm2api 面板', () => {
     expect(recyclableTerminal({ ...vm, can_delete: false })).toBe(false)
     expect(recyclableTerminal({ ...vm, active: 1 })).toBe(false)
     expect(recyclableTerminal({ ...vm, platform: 'lima' })).toBe(false)
-    expect(render(<TerminalSlotList slots={[vm]} />, [vm])).toContain(
-      '删除槽位 原生 1'
-    )
-    expect(
-      render(<TerminalSlotList slots={[running]} />, [running])
-    ).not.toContain('删除槽位')
+    const removal = (slot: TerminalSlot) =>
+      terminalMenuGroups(slot, vi.fn())
+        .flat()
+        .find((item) => item.key === 'remove')
+    expect(removal(vm)?.disabled).toBe(false)
+    expect(removal(running)?.disabled).toBe(true)
   })
   it('真实请求路径带前缀，面板令牌不进入模型请求', async () => {
     const fetch = vi.fn(async (url: string, _opts: RequestInit) => {

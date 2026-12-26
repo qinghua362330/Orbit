@@ -133,6 +133,9 @@ class ConfigTests(unittest.TestCase):
         docker = (HERE / "Dockerfile").read_text()
         self.assertIn('vm2api.terminal.kvm="1"', docker)
         self.assertIn("official.OfficialCLI().check()", docker)
+        self.assertNotIn("chmod 0444 /opt/orbit/*", docker)
+        self.assertIn("setpriv --reuid=32272 --regid=32272", docker)
+        self.assertIn("import slot.proxy_bridge", docker)
         self.assertNotIn("EXPOSE ", docker)
         self.assertNotIn("VOLUME ", docker)
         for source in ("guest-init", "guest-command.py", "runner.py"):

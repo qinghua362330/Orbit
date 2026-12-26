@@ -12,6 +12,7 @@ import {
 import { claudeTier } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { slotKernel } from './dataplane-contract'
+import { terminalRow } from './terminal-vm'
 import { useVmActions } from './vm-actions-context'
 import {
   quotaLevel,
@@ -46,6 +47,12 @@ export const RATE_FG: Record<HealthTone, string> = {
 
 /** 套餐徽章。等级是分类，用淡底，颜色留给状态。 */
 export function TierBadge({ vm }: { vm: Vm }) {
+  if (terminalRow(vm))
+    return (
+      <span className='ve-tier' title='未提供订阅信息'>
+        未识别
+      </span>
+    )
   const plan = slotGeminiPlanLabel(vm)
   const byKey = vm.gemini
     ? vm.gemini.auth_method === 'api_key'
@@ -68,6 +75,27 @@ export function TierBadge({ vm }: { vm: Vm }) {
 
 /** 状态旁边的推理内核。 */
 export function KernelTag({ vm }: { vm: Vm }) {
+  const row = terminalRow(vm)
+  if (row) {
+    const { platform, cli } = row.slot
+    const label =
+      platform === 'kvm'
+        ? 'KVM'
+        : platform === 'docker'
+          ? 'Docker'
+          : platform === 'lima'
+            ? 'Lima'
+            : 'Claude Code'
+    return (
+      <span
+        data-slot-kernel={label}
+        className='ve-kern'
+        title={cli ? 'Claude Code ' + cli : label}
+      >
+        {label}
+      </span>
+    )
+  }
   const { label, title } = slotKernel(vm)
   return (
     <span data-slot-kernel={label} className='ve-kern' title={title}>
@@ -249,7 +277,7 @@ export function SlotActionButton({
       case 'reauth':
         return actions.openReauth(vm, trigger)
       case 'detail':
-        return actions.openDetail(vm)
+        return terminalRow(vm) ? onOpen(vm) : actions.openDetail(vm)
       case 'enable':
         return actions.enableGemini?.(vm)
     }
