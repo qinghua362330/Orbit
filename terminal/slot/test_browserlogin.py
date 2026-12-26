@@ -31,6 +31,7 @@ from browserlogin import (
     login_auth_url,
     page_reference,
     BrowserSession,
+    auth_state,
     verification_code,
     valid_email,
     valid_mail_link,
@@ -660,6 +661,27 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(self.browser.applied, [])
 
+    def test_a_bare_code_is_completed_with_the_authorize_state(self):
+        self.login.start(EMAIL)
+        self.await_state("awaiting_code")
+        self.login.url = SHORT + "&state=state"
+        done = self.login.submit("oauth-code")
+        self.assertEqual(done["state"], "done")
+        self.assertTrue(done["loggedIn"])
+
+    def test_a_callback_link_from_another_login_is_refused(self):
+        self.login.start(EMAIL)
+        self.await_state("awaiting_code")
+        self.login.url = SHORT + "&state=state"
+        with self.assertRaises(Failure) as caught:
+            self.login.submit("oauth-code#other-state")
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("state", str(caught.exception))
+        # The login is still waiting: the right callback now completes it.
+        done = self.login.submit("oauth-code#state")
+        self.assertEqual(done["state"], "done")
+        self.assertTrue(done["loggedIn"])
+
     def test_a_pasted_code_or_callback_link_goes_straight_to_the_cli(self):
         for raw in ("oauth-code#state", f"{CALLBACK}?code=oauth-code&state=state"):
             with self.subTest(raw=raw[:40]):
@@ -680,8 +702,19 @@ class LoginFlowTests(unittest.TestCase):
         # The credential is never handed back through the state reply.
         self.assertNotIn("slot-pass", json.dumps(self.login.state()))
 
+    def test_without_an_email_the_cli_runs_plain_auth_login(self):
+        state = self.login.start("")
+        self.assertTrue(state["active"])
+        self.assertEqual(state["url"], SHORT)
+        self.await_state("awaiting_code")
+        args = self.spawn_args()
+        self.assertEqual(args["args"], ["auth", "login"])
+        done = self.login.submit("oauth-code#state")
+        self.assertEqual(done["state"], "done")
+        self.assertTrue(done["loggedIn"])
+
     def test_a_malformed_email_starts_nothing(self):
-        for raw in ("", "owner", "owner@example", "a@b.test\r\nX: y", "x" * 400):
+        for raw in ("owner", "owner@example", "a@b.test\r\nX: y", "x" * 400):
             with self.subTest(raw=raw[:20]):
                 with self.assertRaises(Failure) as caught:
                     self.login.start(raw)
@@ -853,7 +886,6 @@ class GatewayLoginTests(unittest.TestCase):
     def test_malformed_login_bodies_are_rejected(self):
         for path, body in (
             ("/v1/login", {}),
-            ("/v1/login", {"email": ""}),
             ("/v1/login", {"email": "owner"}),
             ("/v1/login", {"email": EMAIL, "extra": True}),
             ("/v1/login", {"code": "code#state"}),
@@ -948,3 +980,16 @@ class SubmitEmailRetryTests(unittest.TestCase):
             "browserlogin.EMAIL_SUBMIT_WAIT", 0.0
         ):
             self.assertEqual(session._submit_email("a@example.com"), "absent")
+
+
+class AuthStateTests(unittest.TestCase):
+    """`state` is read from the authorize URL to match a pasted callback link."""
+
+    def test_state_is_read_from_the_authorize_url(self):
+        url = "https://claude.com/cai/oauth/authorize?client_id=x&state=abc123&login_hint=a%40b.cv"
+        self.assertEqual(auth_state(url), "abc123")
+
+    def test_no_state_is_empty(self):
+        self.assertEqual(auth_state("https://claude.ai/oauth/authorize?z-abc"), "")
+        self.assertEqual(auth_state(""), "")
+        self.assertEqual(auth_state(None), "")

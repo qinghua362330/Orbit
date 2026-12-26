@@ -1224,14 +1224,17 @@ fn valid_login_email(value: &Value) -> bool {
                 .get("email")
                 .and_then(Value::as_str)
                 .is_some_and(|email| {
-                    (3..=320).contains(&email.len())
-                        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
+                    email.is_empty()
+                        || ((3..=320).contains(&email.len())
+                            && !email.chars().any(|c| c.is_control() || c.is_whitespace())
                         && !email.contains(['<', '>', '"', '\''])
-                        && email
-                            .split_once('@')
-                            .is_some_and(|(name, host)| {
-                                !name.is_empty() && host.contains('.') && !host.starts_with('.')
-                            })
+                            && email
+                                .split_once('@')
+                                .is_some_and(|(name, host)| {
+                                    !name.is_empty()
+                                        && host.contains('.')
+                                        && !host.starts_with('.')
+                                }))
                 })
     })
 }
@@ -1588,9 +1591,10 @@ mod tests {
     fn a_login_start_body_is_only_an_email_address() {
         assert!(valid_login_email(&json!({"email": "owner@example.test"})));
         assert!(valid_login_email(&json!({"email": "a.b+c@sub.example.co"})));
+        // Empty means: plain `claude auth login`, no --email hint on the link.
+        assert!(valid_login_email(&json!({"email": ""})));
         for bad in [
             json!({}),
-            json!({"email": ""}),
             json!({"email": "owner"}),
             json!({"email": "owner@example"}),
             json!({"email": "owner@.example"}),

@@ -1,25 +1,19 @@
-"""Automatic Claude Code login inside one slot guest, through its own browser.
+"""Slot guest Claude Code login: the CLI link, the pasted code#state, the credential.
 
 The login runs where Claude Code itself runs: this guest, this HOME, the slot's
-bound exit proxy and the guest's own timezone and language. The owner supplies
-only the account email. The official `claude auth login --email` prints an
-authorize URL, this guest's Chromium opens it (headed under Xvfb, never
-headless, its traffic through the same exit as the CLI), fills the email in and
-waits. When the owner pastes the mail's magic link - or the verification code -
-back, the very same browser session opens it, follows the consent step, and
-hands the `code#state` that platform.claude.com shows to the waiting CLI. That
-CLI writes the credential into this guest's `~/.claude`, so nothing but the
-login itself ever leaves the slot.
+bound exit proxy. The owner supplies the account email; the official
+`claude auth login --email` prints an authorize URL and waits. The owner opens
+that link themselves (in any browser), completes the sign-in and pastes the
+`code#state` (or the callback link) back; it is written straight to the waiting
+CLI's stdin, and the CLI writes the credential into this guest's `~/.claude`.
 
-Chromium cannot authenticate to a SOCKS5 (or any credentialed) upstream on its
-own, so a loopback HTTP bridge in this process dials the bound proxy for it:
-SOCKS5 with username/password and remote DNS keeps the exit's own resolution,
-and an HTTP upstream is tunnelled with Proxy-Authorization. The browser is
-therefore never able to reach the network except through the slot's exit.
+No browser runs in the guest: the module keeps the exit bridge and the
+DevTools session only as helpers an operator may use elsewhere, not on this
+path.
 
-Nothing here logs or returns the email, the pasted link, the code or the CLI
-output. A state reply carries only the phase, the authorize URL the owner may
-also open by hand, and the CLI's own login verdict.
+Nothing here logs or returns the email, the pasted link or the code. A state
+reply carries only the phase, the authorize URL the owner may also open by
+hand, and the CLI's own login verdict.
 """
 
 import base64
@@ -48,7 +42,7 @@ from runtime import Failure
 
 # A generated authorize link stays usable for ten minutes. The CLI keeps no
 # wall clock of its own, so the owner may still finish a slow mail round trip.
-LOGIN_TTL = 600
+LOGIN_TTL = 1800
 # The CLI prints the authorize URL immediately. Never hold a panel request for it.
 LOGIN_URL_WAIT = 25
 # The browser opens before the code arrives, so this only bounds the background
@@ -252,6 +246,18 @@ def login_auth_code(raw=""):
     if not CODE_PART.fullmatch(code) or not CODE_PART.fullmatch(state):
         return ""
     return f"{code}#{state}"
+
+
+def auth_state(url):
+    """The `state` an authorize URL was started with (to match a pasted callback)."""
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ""
+    found = parse_qs(parsed.query).get("state") or []
+    return found[0] if len(found) == 1 else ""
 
 
 def valid_email(value):
@@ -1516,14 +1522,16 @@ class Login:
         self._verdict = None
 
     # -- requests ------------------------------------------------------
-    def start(self, email):
+    def start(self, email=""):
         """Start the official login; the owner pastes the code the CLI wants.
 
         No browser and no automated browsing: the authorize URL the CLI prints
         is the owner's to open, and the `code#state` they paste back goes
-        straight to the CLI's stdin.
+        straight to the CLI's stdin.  The email is optional: with it the
+        authorize URL carries a login hint, without it the page asks for it.
         """
-        if not valid_email(email):
+        email = email or ""
+        if email and not valid_email(email):
             raise Failure(400, "请填写正确的邮箱地址。")
         env = self._login_env()
         with self.lock:
@@ -1568,14 +1576,19 @@ class Login:
         return reply
 
     def submit(self, raw):
-        """Apply the pasted mail link, verification code or `code#state`."""
+        """Take the callback link (or code#state) the owner pasted from the browser."""
         if not isinstance(raw, str) or len(raw) > 4096:
-            raise Failure(400, "请粘贴邮件里的链接或验证码。")
+            raise Failure(400, "请粘贴 Claude 授权后的回调链接或 code#state。")
         kind, value = classify_paste(raw)
         if not kind:
-            raise Failure(
-                400, "需要 Claude 登录邮件里的链接、验证码，或完整的授权码与回调链接。"
-            )
+            # The browser may show only the code part. Complete it with the
+            # state this login's authorize URL was started with.
+            text = raw.strip()
+            state = auth_state(self.url)
+            if state and len(text) >= 8 and CODE_PART.fullmatch(text):
+                kind, value = "code", f"{text}#{state}"
+        if not kind:
+            raise Failure(400, "需要 Claude 授权后的回调链接，或完整的 code#state。")
         with self.lock:
             self._expire()
             if not self._alive():
@@ -1585,9 +1598,13 @@ class Login:
             if self.phase == VERIFYING:
                 raise Failure(409, "正在完成上一次提交，请稍等。")
             if kind != "code":
+                raise Failure(400, "请粘贴 Claude 授权后给出的回调链接或 code#state。")
+            expected = auth_state(self.url)
+            given = value.split("#", 1)[1] if "#" in value else ""
+            if expected and given != expected:
                 raise Failure(
                     400,
-                    "请填写 Claude 授权后给出的 code#state（或回调链接）。",
+                    "这个回调链接不属于当前这次登录（state 不一致），请重新生成授权链接后再试。",
                 )
             self.phase = VERIFYING
             self.hint = HINT_VERIFYING
@@ -1760,9 +1777,10 @@ class Login:
             tz=guest_timezone(),
         )
 
-    def _spawn(self, env, email):
+    def _spawn(self, env, email=""):
         """Run the official login on pipes and read the authorize URL it prints."""
-        with self._cli(["auth", "login", "--email", email], env) as (argv, executable, fds):
+        args = ["auth", "login"] + (["--email", email] if email else [])
+        with self._cli(args, env) as (argv, executable, fds):
             process = subprocess.Popen(
                 argv,
                 executable=executable,

@@ -101,7 +101,7 @@ export function TerminalSlotDetails({
               ? '虚拟机启动可能需要几分钟。'
               : vm.mode === 'native' && tab === 'terminal'
                 ? linuxTerminals
-                  ? '首次使用请填邮箱点「生成授权链接」，登录在槽自己的浏览器里完成；也可以直接在终端登录。登录后若接口未生效，请关闭终端再重启此槽。'
+                  ? '首次使用请点「生成授权链接」，在浏览器完成授权后把授权码粘贴回来；也可以直接在终端登录。登录后若接口未生效，请关闭终端再重启此槽。'
                   : '工具权限由官方客户端管理'
                 : vm.model}
           </SheetDescription>
