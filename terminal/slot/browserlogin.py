@@ -963,6 +963,10 @@ def _code_field_script():
 
 
 def _click_script(words, deny=None):
+    """Click the button whose text matches; a button that ignores `.click()`
+    (a pointer-events overlay, a form that only listens to a real pointer
+    press) gets pressed a second way: a bubbling MouseEvent pair on the same
+    element, then its nearest <button>/<form> parent."""
     deny_check = f"!{deny}.test(textOf(el)) && " if deny else ""
     return (
         "(() => {"
@@ -974,7 +978,26 @@ def _click_script(words, deny=None):
         + deny_check
         + r"""want.test(textOf(el))) || nodes.find((el) => typeOf(el) === 'submit');
   if (!pick) return 'none';
-  pick.click();
+  try { pick.click(); } catch (e) {}
+  const fire = (el) => {
+    for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const Ctor = name.startsWith('pointer') && typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new Ctor(name, {bubbles: true, cancelable: true, view: window}));
+    }
+  };
+  fire(pick);
+  const holder = pick.closest('button, form, [role=button]');
+  if (holder && holder !== pick) fire(holder);
+  if (pick.tagName === 'BUTTON' || pick.type === 'submit') {
+    const form = pick.form || pick.closest('form');
+    if (form) {
+      if (typeof form.requestSubmit === 'function') {
+        try { form.requestSubmit(pick); } catch (e) {}
+      } else {
+        try { form.submit(); } catch (e) {}
+      }
+    }
+  }
   return 'clicked';
 })()"""
     )
