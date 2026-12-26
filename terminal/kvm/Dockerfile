@@ -7,6 +7,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       linux-image-cloud-amd64 initramfs-tools systemd-sysv udev dbus kmod iproute2 \
       openssh-server ca-certificates e2fsprogs git python3 python3-jsonschema python3-referencing \
+      chromium xvfb fonts-liberation \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /etc/ssh/ssh_host_* \
  && groupadd -g 32271 slot \
  && useradd -m -d /home/slot -u 32271 -g slot -s /bin/sh slot \
@@ -33,10 +34,11 @@ RUN apt-get -o Acquire::Retries=3 update \
 COPY --from=guest-base /etc/debian_version /tmp/guest-debian-version
 
 FROM guest-base AS guest
-COPY slot/archive.py slot/attach.py slot/bridge.py slot/contracts.py slot/gateway.py \
-     slot/media.py slot/meter.py slot/mock_model.py slot/official.py slot/openai_compat.py \
-     slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/runtime.py slot/schema.py \
-     slot/terminal.py slot/turn_options.py slot/kin-terminal-guest /opt/orbit/
+COPY slot/archive.py slot/attach.py slot/bridge.py slot/browserlogin.py slot/contracts.py \
+     slot/gateway.py slot/media.py slot/meter.py slot/mock_model.py slot/official.py \
+     slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py \
+     slot/runtime.py slot/schema.py slot/terminal.py slot/turn_options.py slot/kin-terminal-guest \
+     /opt/orbit/
 COPY kvm/guest-init kvm/guest-command.py kvm/sshd_config /usr/local/lib/orbit/
 COPY kvm/orbit-sshd.service /etc/systemd/system/
 RUN chmod 755 /opt/orbit /opt/orbit/kin-terminal-guest \
@@ -46,7 +48,7 @@ RUN chmod 755 /opt/orbit /opt/orbit/kin-terminal-guest \
  && ln -s ../orbit-sshd.service /etc/systemd/system/multi-user.target.wants/orbit-sshd.service \
  && install -d /etc/systemd/logind.conf.d /run/sshd \
  && printf '[Login]\nHandlePowerKey=poweroff\nInhibitDelayMaxSec=3\n' >/etc/systemd/logind.conf.d/orbit.conf \
- && python3 -IB -c 'import sys;sys.path.insert(0,"/opt/orbit");import gateway,attach,official,contracts,referencing,jsonschema;assert official.CLI_PLATFORM=="linux-x64";assert open("/opt/orbit/kin-terminal-guest","rb").read(20)[18:20]==b"\x3e\x00"' \
+ && python3 -IB -c 'import sys;sys.path.insert(0,"/opt/orbit");import gateway,attach,official,contracts,referencing,jsonschema,browserlogin;assert official.CLI_PLATFORM=="linux-x64";assert open("/opt/orbit/kin-terminal-guest","rb").read(20)[18:20]==b"\x3e\x00";assert browserlogin.find_chromium() and browserlogin.find_xvfb()' \
  && grep -Eq '^CONFIG_FW_CFG_SYSFS=[ym]$' /boot/config-*-amd64 \
  && grep -Eq '^CONFIG_VIRTIO_BLK=[ym]$' /boot/config-*-amd64 \
  && grep -Eq '^CONFIG_VIRTIO_NET=[ym]$' /boot/config-*-amd64 \
@@ -68,7 +70,7 @@ RUN rm -rf /guest/boot/* /guest/etc/ssh/ssh_host_* /guest/var/lib/systemd/random
  && printf '127.0.0.1 localhost orbit\n::1 localhost\n' >/guest/etc/hosts \
  && printf 'nameserver 10.0.2.3\n' >/guest/etc/resolv.conf \
  && printf '/dev/vda / ext4 defaults,noatime 0 1\n' >/guest/etc/fstab \
- && truncate -s 2G /tmp/orbit.raw \
+ && truncate -s 3G /tmp/orbit.raw \
  && mkfs.ext4 -q -F -m 1 -L orbit -d /guest /tmp/orbit.raw \
  && qemu-img convert -f raw -O qcow2 -c -o compression_type=zstd /tmp/orbit.raw /base.qcow2 \
  && qemu-img check -f qcow2 /base.qcow2 \

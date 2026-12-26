@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from archive import Archive
+from browserlogin import Login
 from meter import UsageLedger
 from official import CLI_SHA, CLI_VERSION, IntegrityError, OfficialCLI
 from openai_compat import Adapter
@@ -119,6 +120,9 @@ class Gateway(ThreadingHTTPServer):
         self.base_url = base_url
         self.official = official
         self.deepseek_key = deepseek_key
+        # The owner's native Claude Code login runs in this guest's own browser
+        # and lives in the guest HOME. Only one may be outstanding at a time.
+        self.login = Login(official=official)
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
@@ -700,6 +704,16 @@ class Gateway(ThreadingHTTPServer):
         for s in stale:
             s.close()
 
+    def login_request(self, path, raw):
+        """The owner's own Claude Code login. No mail link or code is logged."""
+        body = json.loads(raw or b"{}", parse_constant=_invalid_number)
+        check(isinstance(body, dict), "Expected object")
+        if path == "/v1/login":
+            check(set(body) == {"email"}, "Provide only the account email")
+            return self.login.start(body["email"])
+        check(set(body) == {"code"}, "Provide only the mail link or code")
+        return self.login.submit(body["code"])
+
     def server_close(self):
         with self.lock:
             self.closing = True
@@ -707,6 +721,7 @@ class Gateway(ThreadingHTTPServer):
             self.saved.clear()
         for s in slots:
             s.close()
+        self.login.close()
         self.reaper.shutdown(wait=True)
         self.deepseek_key = None
         if self.official is not None:
@@ -843,6 +858,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 return self.send_data({"status": "ok", "mode": self.server.mode})
             owner = self.auth()
+            if path == "/v1/login":
+                # Whether a login is pending, the URL the owner must open and
+                # what the official CLI itself reports for this guest HOME.
+                return self.send_data(self.server.login.state())
             if path in ("/v1/usage", "/v1/overview"):
                 params = parse_qs(self.path.partition("?")[2])
                 try:
@@ -946,6 +965,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/v1/responses",
                 "/v1/sessions",
                 "/v1/slots",
+                "/v1/login",
+                "/v1/login/code",
             ):
                 raise Failure(404, "Unknown path")
             check(
@@ -953,6 +974,14 @@ class Handler(BaseHTTPRequestHandler):
                 and len(self.headers.get_all("Content-Length", [])) == 1,
                 "Single Content-Length required",
             )
+            if path in ("/v1/login", "/v1/login/code"):
+                # A login is never an inference request: no selector, no slot,
+                # no prewarmed terminal and no metering.
+                size = int(self.headers.get("Content-Length", "0"))
+                if size > 4096:
+                    raise Failure(413, "Request exceeds 4 KiB")
+                raw = self.rfile.read(size) if size else b""
+                return self.send_data(self.server.login_request(path, raw))
             identity, affinity = selectors(self.headers, owner)
             size = int(self.headers.get("Content-Length", "0"))
             limit = 4 if path in ("/v1/sessions", "/v1/slots") else 32

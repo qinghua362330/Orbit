@@ -408,6 +408,34 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn("Cookie", headers)
         self.assertEqual(len(self.guest.calls), 4)
 
+    def test_login_routes_reach_the_guest_without_a_conversation_selector(self):
+        self.finish(self.reserve())
+        prefix = ROOT + "/slot/v1/login"
+        self.assertEqual(self.guest.calls, [])
+        self.assertEqual(self.expect(200, "GET", prefix), {})
+        self.assertEqual(self.expect(200, "POST", prefix, {}), {})
+        self.assertEqual(
+            self.expect(200, "POST", prefix + "/code", {"code": "oauth-code#state"}),
+            {},
+        )
+        self.expect(404, "GET", prefix + "/code")
+        self.expect(404, "POST", prefix + "/code/extra", {})
+        self.assertEqual(
+            [call[:2] for call in self.guest.calls],
+            [
+                ("GET", "/v1/login"),
+                ("POST", "/v1/login"),
+                ("POST", "/v1/login/code"),
+            ],
+        )
+        self.assertEqual(json.loads(self.guest.calls[-1][3]), {"code": "oauth-code#state"})
+        for _, _, headers, _ in self.guest.calls:
+            self.assertEqual(
+                headers["x-api-key"], self.registry.select("slot").spec["key"]
+            )
+            self.assertNotIn("X-Slot-Admin", headers)
+            self.assertNotIn("X-Session-ID", headers)
+
     def test_unknown_guest_paths_and_ambiguous_session_headers_stop_at_worker(self):
         self.finish(self.reserve())
         prefix = ROOT + "/slot/v1"

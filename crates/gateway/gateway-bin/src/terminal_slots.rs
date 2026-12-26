@@ -1037,6 +1037,7 @@ pub(crate) async fn panel(
     };
     let mut stats = None;
     let mut target = Worker::Local;
+    let mut login = None;
     if !suffix.is_empty() {
         let (id, action) = suffix
             .strip_prefix('/')
@@ -1082,16 +1083,16 @@ pub(crate) async fn panel(
             if includes_queue(route) {
                 stats = Some((id, key_id));
             }
-        } else if !matches!(
-            (parts.method.as_str(), action),
-            ("GET", "snapshot") | ("POST", "start" | "stop" | "ticket" | "proxy")
-        ) && !(vm2_panel::terminal_origin::linux_docker()
-            && parts.method == Method::POST
-            && action == "delete")
-        {
+        } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
+        if matches!(action, "login" | "login/code") {
+            // The panel route is a guest control call. It never becomes an
+            // inference request, so no session selector and no egress gate.
+            login = Some(format!("/{id}/v1/{action}"));
+        }
     }
+    let suffix = login.as_deref().unwrap_or(suffix);
     let body = to_bytes(body, 4096).await.map_err(|_| invalid())?;
     let body = if parts.method == Method::POST && suffix.ends_with("/proxy") {
         // The browser names a pool entry only. The credential never reaches
@@ -1114,6 +1115,22 @@ pub(crate) async fn panel(
             _ => return Err(invalid()),
         };
         Bytes::from(resolved.to_string())
+    } else if parts.method == Method::POST && suffix.ends_with("/v1/login/code") {
+        // Only the pasted mail link or code is forwarded. The gateway never
+        // reads it back and never writes it to a log.
+        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        if !valid_login_code(&value) {
+            return Err(invalid());
+        }
+        body
+    } else if parts.method == Method::POST && suffix.ends_with("/v1/login") {
+        // The account email is the only thing the owner types. It is checked
+        // here and forwarded to the slot; it is never written to a log.
+        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        if !valid_login_email(&value) {
+            return Err(invalid());
+        }
+        body
     } else {
         body
     };
@@ -1170,6 +1187,53 @@ pub(crate) async fn panel(
             .insert("queue".into(), queue::snapshot(id, limit));
     }
     Ok(wrapped(status, value))
+}
+
+/// The panel actions the browser may call for one slot. A login is a guest
+/// control call: it is never an inference request and never bills a turn.
+fn panel_action(method: &Method, action: &str) -> bool {
+    matches!(
+        (method.as_str(), action),
+        ("GET", "snapshot")
+            | ("POST", "start" | "stop" | "ticket" | "proxy")
+            | ("GET", "login")
+            | ("POST", "login" | "login/code")
+    ) || (vm2_panel::terminal_origin::linux_docker()
+        && method == Method::POST
+        && action == "delete")
+}
+
+/// Only a pasted authorization code or callback link. The gateway keeps no copy.
+fn valid_login_code(value: &Value) -> bool {
+    value.as_object().is_some_and(|input| {
+        input.len() == 1
+            && input
+                .get("code")
+                .and_then(Value::as_str)
+                .is_some_and(|code| {
+                    !code.is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
+                })
+    })
+}
+
+/// Only the account email the owner typed. Never a header, never a log line.
+fn valid_login_email(value: &Value) -> bool {
+    value.as_object().is_some_and(|input| {
+        input.len() == 1
+            && input
+                .get("email")
+                .and_then(Value::as_str)
+                .is_some_and(|email| {
+                    (3..=320).contains(&email.len())
+                        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
+                        && !email.contains(['<', '>', '"', '\''])
+                        && email
+                            .split_once('@')
+                            .is_some_and(|(name, host)| {
+                                !name.is_empty() && host.contains('.') && !host.starts_with('.')
+                            })
+                })
+    })
 }
 
 pub(crate) fn inference_path(method: &Method, path: &str) -> bool {
@@ -1466,6 +1530,83 @@ pub(crate) async fn inference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn method(name: &str) -> Method {
+        Method::from_bytes(name.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn panel_actions_allow_only_the_login_routes_that_exist() {
+        for (verb, action) in [
+            ("GET", "login"),
+            ("POST", "login"),
+            ("POST", "login/code"),
+            ("GET", "snapshot"),
+            ("POST", "proxy"),
+            ("POST", "ticket"),
+        ] {
+            assert!(panel_action(&method(verb), action), "{verb} {action}");
+        }
+        for (verb, action) in [
+            ("DELETE", "login"),
+            ("GET", "login/code"),
+            ("POST", "login/other"),
+            ("POST", "login/code/extra"),
+            ("POST", "login/code/"),
+            ("GET", "delete"),
+            ("GET", "key"),
+            ("POST", "ws"),
+        ] {
+            assert!(!panel_action(&method(verb), action), "{verb} {action}");
+        }
+    }
+
+    #[test]
+    fn a_login_code_body_is_only_a_bounded_printable_string() {
+        assert!(valid_login_code(&json!({"code": "code#state"})));
+        assert!(valid_login_code(&json!({
+            "code": "https://platform.claude.com/oauth/code/callback?code=a&state=b"
+        })));
+        assert!(valid_login_code(&json!({
+            "code": "https://claude.ai/magic-link#AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        })));
+        assert!(valid_login_code(&json!({"code": "123456"})));
+        for bad in [
+            json!({}),
+            json!({"code": ""}),
+            json!({"code": 1}),
+            json!({"code": "a\nb"}),
+            json!({"code": "a\u{7f}b"}),
+            json!({"code": "code#state", "extra": true}),
+            json!({"other": "code#state"}),
+            json!({"code": "x".repeat(4097)}),
+        ] {
+            assert!(!valid_login_code(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_login_start_body_is_only_an_email_address() {
+        assert!(valid_login_email(&json!({"email": "owner@example.test"})));
+        assert!(valid_login_email(&json!({"email": "a.b+c@sub.example.co"})));
+        for bad in [
+            json!({}),
+            json!({"email": ""}),
+            json!({"email": "owner"}),
+            json!({"email": "owner@example"}),
+            json!({"email": "owner@.example"}),
+            json!({"email": "@example.test"}),
+            json!({"email": "owner name@example.test"}),
+            json!({"email": "owner@example.test\r\nBcc: x"}),
+            json!({"email": "<owner@example.test>"}),
+            json!({"email": 7}),
+            json!({"email": "owner@example.test", "extra": true}),
+            json!({"code": "code#state"}),
+            json!({"email": format!("{}@example.test", "x".repeat(320))}),
+        ] {
+            assert!(!valid_login_email(&bad), "{bad}");
+        }
+    }
+
     #[test]
     fn terminal_runtime_defaults_to_docker_only_on_linux() {
         let input = json!({"name":"Orbit"});

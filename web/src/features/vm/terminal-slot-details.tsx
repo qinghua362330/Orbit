@@ -32,6 +32,7 @@ import {
 } from './terminal-probe-protocol'
 import { TerminalSlotUsage } from './terminal-slot-usage'
 import { TerminalProxyBinding } from './terminal-proxy-field'
+import { TerminalLoginField } from './terminal-login-field'
 import {
   terminalModes,
   terminalPath,
@@ -100,12 +101,13 @@ export function TerminalSlotDetails({
               ? '虚拟机启动可能需要几分钟。'
               : vm.mode === 'native' && tab === 'terminal'
                 ? linuxTerminals
-                  ? '首次使用请在终端登录，必要时输入 /login。登录后若接口未生效，请关闭终端再重启此槽。'
+                  ? '首次使用请填邮箱点「生成授权链接」，登录在槽自己的浏览器里完成；也可以直接在终端登录。登录后若接口未生效，请关闭终端再重启此槽。'
                   : '工具权限由官方客户端管理'
                 : vm.model}
           </SheetDescription>
         </header>
         <TerminalProxyBinding vm={vm} />
+        {vm.mode === 'native' ? <TerminalLoginField vm={vm} /> : null}
         <Tabs
           value={tab}
           className='min-h-0 flex-1 gap-4 p-4 sm:p-6'
