@@ -12,36 +12,54 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from fleet import Fleet, Invalid
+from fleet import MANAGEMENT_LIMIT, Fleet, Invalid, unique_fields
 
 LIMIT = 4 * 1024 * 1024
 INFERENCE_LIMIT = 32 * 1024 * 1024
 INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
 LOGIN_PATHS = frozenset({"/v1/login", "/v1/login/code", "/v1/login/cancel"})
+ADMIN_PATHS = LOGIN_PATHS | {"/v1/telemetry", "/v1/quota"}
+PRIVACY_FLAGS = {
+    "disable_nonessential_traffic",
+    "disable_telemetry",
+    "disable_error_reporting",
+    "disable_feedback_survey",
+    "disable_feedback_command",
+}
 LOGIN_CODE_BODY = 32 * 1024  # Includes JSON escaping for 4096 ASCII characters.
 LOGIN_ATTEMPT = re.compile(r"[0-9a-f]{32}")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 ROUTES = {
-    "GET": re.compile(r"/v1/(?:runtime|models|slots|sessions|usage|overview|login)"),
+    "GET": re.compile(
+        r"/v1/(?:runtime|models|slots|sessions|usage|overview|login|telemetry|quota)"
+    ),
     "POST": re.compile(
-        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel)"
+        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel|telemetry|quota)"
     ),
     "DELETE": re.compile(r"/v1/(?:sessions|slots)/[a-f0-9-]{36}"),
 }
 
 
-def check_login_body(path, raw):
-    """Only pass the guest one unambiguous login action, never a slot selector."""
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise Invalid(400, "登录请求包含重复字段。")
-        return result
+def check_control_body(path, raw):
+    """Only pass the guest one unambiguous action, never a slot selector."""
 
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     if not isinstance(data, dict):
-        raise Invalid(400, "登录请求格式无效。")
+        raise Invalid(400, "控制请求格式无效。")
+    if path == "/v1/quota":
+        if data:
+            raise Invalid(400, "用量探测不接受自定义参数。")
+        return
+    if path == "/v1/telemetry":
+        if (
+            data.keys() != PRIVACY_FLAGS | {"revision"}
+            or type(data["revision"]) is not int
+            or not 0 <= data["revision"] < 2**53
+            or any(type(data[k]) is not bool for k in PRIVACY_FLAGS)
+        ):
+            raise Invalid(400, "遥测设置格式无效。")
+        return
     if "attempt" in data and not (
         isinstance(data["attempt"], str) and LOGIN_ATTEMPT.fullmatch(data["attempt"])
     ):
@@ -69,7 +87,9 @@ def check_login_body(path, raw):
                 (manual and not email)
                 or (
                     email.isprintable()
-                    and re.fullmatch(r"""[^\s@<>"']+@[^\s@.<>"']+(?:\.[^\s@.<>"']+)+""", email)
+                    and re.fullmatch(
+                        r"""[^\s@<>"']+@[^\s@.<>"']+(?:\.[^\s@.<>"']+)+""", email
+                    )
                 )
             )
         )
@@ -280,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
             and match[2] in INFERENCE_PATHS,
         )
         if path == "/control/slots" and self.command == "GET":
-            return self.reply({"data": fleet.public()})
+            return self.reply({"data": fleet.admin_slots()})
         if path == "/control/slots" and self.command == "POST":
             data = json.loads(self.body(4096))
             if not isinstance(data, dict):
@@ -339,6 +359,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         if self.command != "POST":
             raise Invalid(404, "找不到这项操作。")
+        if action == "/management":
+            if "?" in self.path or selector:
+                raise Invalid(400, "管理备注不能携带查询参数或会话标识。")
+            data = json.loads(
+                self.body(MANAGEMENT_LIMIT).decode("utf-8"),
+                object_pairs_hook=unique_fields,
+            )
+            return self.reply(fleet.set_management(m, data))
         data = json.loads(self.body(4096) or b"{}")
         if not isinstance(data, dict):
             raise Invalid(400, "需要对象。")
@@ -395,13 +423,13 @@ class Handler(BaseHTTPRequestHandler):
                 "turn_timeout_seconds": 900,
             }
             return self.reply(info)
-        login = path in LOGIN_PATHS
-        if login:
+        control = path in ADMIN_PATHS
+        if control:
             if query or selector:
-                raise Invalid(400, "登录请求不能携带查询参数或会话标识。")
+                raise Invalid(400, "控制请求不能携带查询参数或会话标识。")
             if self.command == "POST":
                 data = self.body(LOGIN_CODE_BODY if path == "/v1/login/code" else 4096)
-                check_login_body(path, data)
+                check_control_body(path, data)
             else:
                 self.body(0)
                 data = None
@@ -418,12 +446,17 @@ class Handler(BaseHTTPRequestHandler):
             m.connection(http=True) as pool,
             pool.response(self.command, target, data, headers) as response,
         ):
-            if login and not 200 <= response.status < 300:
-                # Login errors must not echo the guest's diagnostics or input.
-                raise Invalid(response.status, "未能完成槽内登录操作。")
+            if control and not 200 <= response.status < 300:
+                # Never reflect diagnostics from the signed-in environment.
+                message = (
+                    "未能完成槽内登录操作。"
+                    if path in LOGIN_PATHS
+                    else "未能完成槽内控制操作。"
+                )
+                raise Invalid(response.status, message)
             self.send_response(response.status)
             sessions = response.headers.get_all("X-Session-ID", [])
-            if not login and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
+            if not control and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
                 self.send_header("X-Session-ID", sessions[0])
             if path in INFERENCE_PATHS:
                 modes = response.headers.get_all("X-Orbit-History", [])
@@ -443,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
                 "X-Request-ID",
                 "X-Accel-Buffering",
             ):
-                if k in response.headers and not (login and k == "X-Request-ID"):
+                if k in response.headers and not (control and k == "X-Request-ID"):
                     self.send_header(k, response.headers[k])
             self.end_headers()
             # read1 returns the first available bytes, even for a single

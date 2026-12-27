@@ -253,7 +253,34 @@ class UsageLedger:
             ).fetchone()[0]
         return result
 
-    def report(self, owner, limit=50, session=None, *, since_ms=None, request_id=None):
+    def _health(self, scope, params):
+        # Match the panel's rolling 24-hour timeline. A tool handoff is a
+        # successful API reply. A client cancellation is not an upstream error.
+        now = int(time.time() * 1000)
+        width = 30 * 60_000
+        start = now - 48 * width
+        buckets = [[0, 0] for _ in range(48)]
+        for index, ok, errors in self._db.execute(
+            f"""SELECT MIN(47, (created_ms - ?) / ?) AS bucket,
+                      SUM(status IN ('ok', 'tool')), SUM(status = 'error')
+                 FROM usage_log
+                WHERE {scope} AND created_ms BETWEEN ? AND ?
+                GROUP BY bucket""",
+            (start, width, *params, start, now),
+        ):
+            buckets[index] = [ok, errors]
+        return buckets
+
+    def report(
+        self,
+        owner,
+        limit=50,
+        session=None,
+        *,
+        since_ms=None,
+        request_id=None,
+        health=False,
+    ):
         """Return a consistent snapshot. Pass the host's local midnight for a VM."""
         if type(limit) is not int or not 0 <= limit <= 1000:
             raise ValueError("Expected a limit between 0 and 1000")
@@ -271,7 +298,7 @@ class UsageLedger:
             # in other processes sharing the same database.
             self._db.execute("BEGIN")
             try:
-                return {
+                result = {
                     "totals": self._summary(scope, params),
                     "today": self._summary(
                         scope + " AND created_ms >= ?", [*params, start]
@@ -283,6 +310,9 @@ class UsageLedger:
                         )
                     ],
                 }
+                if health:
+                    result["health_24h"] = self._health(scope, params)
+                return result
             finally:
                 self._db.rollback()
 

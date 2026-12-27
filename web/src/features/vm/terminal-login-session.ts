@@ -129,8 +129,11 @@ export class TerminalLoginSession {
   private reader?: AbortController
   private readonly root: string
 
-  constructor(root: string) {
+  private readonly onIdentityChange?: () => void
+
+  constructor(root: string, onIdentityChange?: () => void) {
     this.root = root
+    this.onIdentityChange = onIdentityChange
   }
 
   watch(notify: (value: View) => void) {
@@ -147,6 +150,21 @@ export class TerminalLoginSession {
   }
 
   private update(patch: Partial<View>) {
+    // A manual switch can go directly from logged-in A to logged-in B.
+    // Compare the two existing responses here. Never export an identifier.
+    const before = this.view.current
+    const after = patch.current
+    if (
+      before &&
+      after &&
+      (before.loggedIn !== after.loggedIn ||
+        before.active !== after.active ||
+        !!before.needsReview !== !!after.needsReview ||
+        (after.loggedIn &&
+          before.email?.trim().toLowerCase() !==
+            after.email?.trim().toLowerCase()))
+    )
+      this.onIdentityChange?.()
     this.view = { ...this.view, ...patch }
     this.notify?.(this.view)
   }

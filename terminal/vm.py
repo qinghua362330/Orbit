@@ -218,6 +218,8 @@ test -x {remote}
         "signin_browser",
         "proxy_bridge",
         "proxyenv",
+        "privacy",
+        "quota",
         "contracts",
         "media",
         "openai_input",
@@ -257,6 +259,10 @@ test -x {remote}
         "test_sessions",
         "test_simcache",
         "test_resident",
+        "test_contracts",
+        "test_guest_controls",
+        "test_privacy",
+        "test_quota",
     )
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
         tar.add(helper, arcname=helper.name, recursive=False)

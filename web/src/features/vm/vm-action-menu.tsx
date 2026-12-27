@@ -15,6 +15,7 @@ import {
   PowerOff,
   SquareTerminal,
   RefreshCw,
+  RadioTower,
   RotateCcw,
   SlidersHorizontal,
   Star,
@@ -49,6 +50,10 @@ import {
   useTerminalCommand,
   type TerminalCommand,
 } from './terminal-commands'
+import {
+  managementUnavailable,
+  type ManagementField,
+} from './terminal-management'
 import type { TerminalSlot } from './terminal-slots'
 import { terminalRow } from './terminal-vm'
 
@@ -383,6 +388,21 @@ export function terminalMenuGroups(
       run: () => undefined,
     }
   }
+  function note(
+    key: ManagementField,
+    label: string,
+    icon: LucideIcon
+  ): SlotMenuItem {
+    const reason = managementUnavailable(slot)
+    return reason
+      ? unavailable(key, label, icon, reason)
+      : {
+          key,
+          label,
+          icon,
+          run: () => command(key, [slot]),
+        }
+  }
   const off = '请先启动槽位'
   const runtime: SlotMenuItem[] = [
     {
@@ -441,6 +461,26 @@ export function terminalMenuGroups(
         iconClass: 'text-[color:var(--tier-pro-solid)]',
         run: () => command('usage', [slot]),
       },
+      ...(slot.mode === 'native'
+        ? [
+            {
+              key: 'quota',
+              label: '探测用量',
+              icon: Gauge,
+              disabled: !ready,
+              title: ready ? '查询 Claude 订阅额度，不发送模型请求' : off,
+              run: () => command('quota', [slot]),
+            },
+            {
+              key: 'telemetry',
+              label: '遥测设置',
+              icon: RadioTower,
+              disabled: !ready,
+              title: ready ? '管理本槽的 Claude Code 遥测' : off,
+              run: () => command('telemetry', [slot]),
+            },
+          ]
+        : []),
       {
         key: 'reauth',
         label: '重新授权',
@@ -462,13 +502,8 @@ export function terminalMenuGroups(
         UserRoundPlus,
         '原生槽不支持租户分配'
       ),
-      unavailable('supplier', '标记供应商', Tag, '原生槽不提供供应商字段'),
-      unavailable(
-        'expiry',
-        '设置订阅到期',
-        CalendarClock,
-        '原生槽不提供订阅到期字段'
-      ),
+      note('supplier', '标记供应商', Tag),
+      note('expiry', '设置订阅到期', CalendarClock),
       unavailable(
         'active',
         '设为活跃',

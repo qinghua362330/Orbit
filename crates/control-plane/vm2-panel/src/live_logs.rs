@@ -1076,10 +1076,11 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
     let account_id = nn(live.get("account_id"))
         .or_else(|| nn(o.get("accountId")))
         .unwrap_or(Value::Null);
-    let sv = logview::resolve_log_slot_view(Some(&vm_id), Some(&account_id), names);
+    let terminal = logview::is_terminal_log(row) || logview::is_terminal_log(raw);
+    let sv = logview::scoped_slot_view(terminal, Some(&vm_id), Some(&account_id), names);
     let vm_name_hit = vm_id
         .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !terminal && !s.is_empty())
         .and_then(|v| names.vms.get(v))
         .filter(|n| !n.is_empty())
         .cloned();
@@ -1105,7 +1106,7 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
         .or_else(|| {
             account_id
                 .as_str()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !terminal && !s.is_empty())
                 .and_then(|a| names.accounts.get(a))
                 .filter(|n| !n.is_empty())
                 .cloned()
@@ -1119,7 +1120,9 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
         && (GENERIC_LIVE_PROVIDERS.contains(&raw_ap.to_lowercase().as_str())
             || logview::is_gemini_raw_id(&raw_ap)
             || sv.vm_code.as_str() == Some(raw_ap.as_str()));
-    let active = if !raw_ap.is_empty() && !generic {
+    let active = if terminal {
+        sv.vm_name.as_str().map(str::to_owned)
+    } else if !raw_ap.is_empty() && !generic {
         Some(raw_ap.clone())
     } else {
         resolved.or_else(|| (!raw_ap.is_empty()).then(|| raw_ap.clone()))
@@ -1450,6 +1453,7 @@ pub async fn overlay_active_sessions(
             key_ids: logview::uniq_ids(flat.iter().map(|e| e.get("api_key_id"))),
             vm_ids: logview::uniq_ids(
                 flat.iter()
+                    .filter(|e| !logview::is_terminal_log(e))
                     .map(|e| pick(e, "vm_id", "vm_id"))
                     .collect::<Vec<_>>()
                     .iter()
@@ -1457,6 +1461,7 @@ pub async fn overlay_active_sessions(
             ),
             account_ids: logview::uniq_ids(
                 flat.iter()
+                    .filter(|e| !logview::is_terminal_log(e))
                     .map(|e| {
                         pick(e, "account_id", "final_account_id")
                             .or_else(|| e.get("account_id").cloned())
@@ -1484,7 +1489,12 @@ pub async fn overlay_active_sessions(
             let acc = pick(newest, "account_id", "final_account_id")
                 .or_else(|| newest.get("account_id").filter(|v| !v.is_null()).cloned())
                 .unwrap_or(Value::Null);
-            let sv = logview::resolve_log_slot_view(Some(&vm_id), Some(&acc), &names);
+            let sv = logview::scoped_slot_view(
+                logview::is_terminal_log(newest),
+                Some(&vm_id),
+                Some(&acc),
+                &names,
+            );
             let name_of = |k: &str, m: &HashMap<String, String>| {
                 newest
                     .get(k)
@@ -1565,6 +1575,25 @@ pub async fn inflight_count(d: &UsageDeps, owner: Option<&str>, now: i64) -> usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_log_live_provider_ignores_same_named_managed_vm() {
+        let mut names = Names::default();
+        names.vms.insert("slot5873".into(), "managed-name".into());
+        names
+            .accounts
+            .insert("account".into(), "managed@example.test".into());
+        let raw = json!({
+            "request_id":"req-live", "in_flight":true, "via":"terminal",
+            "_live":{"vm_id":"slot5873", "account_id":"account", "active_provider":"managed-name"}
+        });
+        let now = 1_700_000_000_000;
+        let row = normalize_live_raw_entry(&raw, now);
+        let view = live_entry_to_row(&raw, &names, now, &row);
+        assert_eq!(view["vmName"], "slot5873");
+        assert_eq!(view["_live"]["active_provider"], "slot5873");
+        assert!(!view.to_string().contains("managed"));
+    }
 
     #[test]
     fn failed_only_filter_ignores_verified_and_legacy_short_circuits() {

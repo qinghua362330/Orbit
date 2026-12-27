@@ -602,6 +602,12 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
 }
 
 function HealthCell({ vm }: { vm: Vm }) {
+  if (terminalRow(vm) && !vm.health_24h)
+    return (
+      <span className='ve-3' title='未提供 24h 请求统计'>
+        —
+      </span>
+    )
   const h = healthSummary(vm.health_24h)
   if (!h.req) return <span className='ve-3'>24h 无请求</span>
   return (
@@ -986,7 +992,7 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
       <dt>{colLabel(id, scope)}</dt>
       <dd>
         {native ? (
-          <TerminalColumn id={id} row={native} />
+          <TerminalColumn id={id} row={native} now={now} />
         ) : (
           (node ?? COLS[id].cell(r, now))
         )}
@@ -1164,8 +1170,8 @@ const VmTableRow = memo(function VmTableRow({
           data-col-id={id}
           className={COLS[id].num ? 'num' : undefined}
         >
-          {native ? (
-            <TerminalColumn id={id} row={native} />
+          {native && id !== '5h' && id !== '7d' && id !== 'health' ? (
+            <TerminalColumn id={id} row={native} now={now} />
           ) : (
             COLS[id].cell(r, now)
           )}

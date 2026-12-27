@@ -107,13 +107,7 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
     return {
       kind: 'readings',
       weeklyOnly: false,
-      items: ['5h', '7d'].map((key) => ({
-        key,
-        label: key.toUpperCase(),
-        left: null,
-        note: '未探测',
-        reset: null,
-      })),
+      items: vmWindows(vm, now).map(quotaReading),
     }
   const env = vm.gemini
   if (vmCredDead(vm) && !needsServiceFix(vm)) {

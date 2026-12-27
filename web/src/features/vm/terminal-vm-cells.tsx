@@ -1,14 +1,17 @@
 import { fmtNum } from '@/lib/format'
 import { fmtHitPct } from '@/lib/vm-usage'
 import { Switch } from '@/components/ui/switch'
+import { SupplierBadge } from '@/features/afo/supplier-badge'
+import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { canRun, useTerminalCommand } from './terminal-commands'
+import { managementUnavailable } from './terminal-management'
 import {
   terminalStates,
   terminalProxyId,
   terminalStatus,
   type TerminalSlot,
 } from './terminal-slots'
-import { terminalFacts, type TerminalRow } from './terminal-vm'
+import { terminalFacts, terminalVm, type TerminalRow } from './terminal-vm'
 
 const number = (value: number | null | undefined) =>
   value == null ? '—' : fmtNum(value)
@@ -57,10 +60,47 @@ export function TerminalToday({ row }: { row: TerminalRow }) {
 
 // Unsupported columns keep their width; never invoke a legacy VM cell
 // that might offer an in-place credential, supplier or scheduler edit.
-export function TerminalColumn({ id, row }: { id: string; row: TerminalRow }) {
+export function TerminalColumn({
+  id,
+  row,
+  now,
+}: {
+  id: string
+  row: TerminalRow
+  now?: number
+}) {
+  const command = useTerminalCommand()
   const { slot } = row
   const x = terminalFacts(row)
   switch (id) {
+    case 'supplier':
+    case 'expiry': {
+      const reason = managementUnavailable(slot)
+      if (reason)
+        return (
+          <span className='ve-3' title={reason}>
+            {slot.mode === 'native' && slot.management !== undefined
+              ? '配置不可读'
+              : '—'}
+          </span>
+        )
+      const vm = terminalVm(slot)
+      const open = command ? () => command(id, [slot]) : undefined
+      if (id === 'supplier')
+        return <SupplierBadge vm={vm} compact showUntagged onClick={open} />
+      if (!vm.subscription_expires_at)
+        return (
+          <span className='ve-3' title='未登记到期日期'>
+            —
+          </span>
+        )
+      return (
+        <div>
+          <SubscriptionExpiryBadge vm={vm} now={now} compact onClick={open} />
+          <div className='sub'>{vm.subscription_expires_at}</div>
+        </div>
+      )
+    }
     case 'account':
       return (
         <span className='ve-ell'>

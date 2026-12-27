@@ -17,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 
+import privacy
 from official import CLI_PATH, IntegrityError
 from proxyenv import env as proxy_env
 from proxyenv import read as read_proxy
@@ -123,6 +124,7 @@ class Login:
         sessions=None,
         expected_proxy=UNMANAGED,
         on_confirmed=None,
+        on_account_change=None,
     ):
         self.official = official
         self.home = Path(home) if home is not None else Path.home()
@@ -130,6 +132,7 @@ class Login:
         self.sessions = sessions
         self.expected_proxy = expected_proxy
         self.on_confirmed = on_confirmed
+        self.on_account_change = on_account_change
         self.lock = threading.RLock()
         self.phase = IDLE
         self.message = ""
@@ -553,7 +556,7 @@ class Login:
             "LANG": "C.UTF-8",
             "DISABLE_AUTOUPDATER": "1",
         }
-        return proxy_env(proxy, env)
+        return proxy_env(proxy, privacy.apply(env, self.home))
 
     def _proxy(self):
         try:
@@ -564,12 +567,17 @@ class Login:
         except ValueError:
             raise Failure(503, "出口配置无效，已拒绝登录。") from None
 
-    def status(self):
+    def status(self, *, fresh=False):
         with self.lock:
             cached = self._verdict
             generation = self._generation
-            if cached is not None and time.monotonic() - cached[0] < STATUS_TTL:
+            if (
+                not fresh
+                and cached is not None
+                and time.monotonic() - cached[0] < STATUS_TTL
+            ):
                 return dict(cached[1])
+            started = time.monotonic()
         try:
             verdict = self._cli_status(self._proxy())
         except Failure:
@@ -577,7 +585,21 @@ class Login:
         verdict = verdict or {"loggedIn": False, "statusUnknown": True}
         with self.lock:
             if generation == self._generation:
-                self._verdict = (time.monotonic(), verdict)
+                # An earlier check cannot undo a newer observation. A manual
+                # CLI login can switch accounts without an intervening logout
+                # being visible to the panel. Compare only inside Login.
+                previous = self._verdict
+                if previous and previous[0] > started:
+                    return dict(previous[1])
+                self._verdict = (started, verdict)
+                if self.on_account_change and previous is not None:
+                    old = previous[1]
+                    if (
+                        old.get("loggedIn") != verdict.get("loggedIn")
+                        or old.get("email", "").casefold()
+                        != verdict.get("email", "").casefold()
+                    ):
+                        self.on_account_change()
         return dict(verdict)
 
     def _cli_status(self, proxy):

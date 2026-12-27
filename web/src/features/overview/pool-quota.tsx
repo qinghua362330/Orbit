@@ -5,6 +5,7 @@ import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
+import { Button } from '@/components/ui/button'
 import {
   Tooltip,
   TooltipContent,
@@ -12,6 +13,8 @@ import {
 } from '@/components/ui/tooltip'
 import { BottomSheet } from '@/features/mobile/bottom-sheet'
 import { PanelCard } from '@/features/overview/panel-card'
+import { TerminalQuotaCard } from '@/features/vm/terminal-quota-card'
+import type { TerminalSlot } from '@/features/vm/terminal-slots'
 
 /**
  * 单凭证竖条：高度 = 已用比例，颜色走 `statusColorForPct` 三档阈值
@@ -298,9 +301,11 @@ function WindowCell({
 export function PoolQuota({
   vms,
   terminalOnly = false,
+  terminals = [],
 }: {
   vms: Vm[]
   terminalOnly?: boolean
+  terminals?: TerminalSlot[]
 }) {
   const { windows, eligible, withToken } = poolQuota(vms)
   const now = useNow()
@@ -310,26 +315,59 @@ export function PoolQuota({
     const id = requestAnimationFrame(() => setLive(true))
     return () => cancelAnimationFrame(id)
   }, [])
-  return (
+  const [shown, show] = useState(6)
+  const native = terminals.length ? (
     <PanelCard
-      title='号池额度'
-      meta={
-        terminalOnly
-          ? '在 Claude Code 终端中输入 /usage 查看订阅额度'
-          : `${eligible} 张有效凭证 / 共 ${withToken} · 无效与 revoke 不计`
-      }
+      title={terminalOnly ? '号池额度' : '原生槽订阅额度'}
+      meta='Claude Code · /usage'
     >
-      <div className='grid gap-px bg-border/60 sm:grid-cols-3'>
-        {windows.map((w) => (
-          <WindowCell
-            terminalOnly={terminalOnly}
-            key={w.key}
-            win={w}
-            live={live}
-            now={now}
-          />
+      <div
+        className={
+          terminals.length > 1
+            ? 'grid divide-y sm:grid-cols-2 sm:divide-x'
+            : undefined
+        }
+      >
+        {terminals.slice(0, shown).map((slot) => (
+          <TerminalQuotaCard key={slot.id} slot={slot} compact />
         ))}
       </div>
+      {shown < terminals.length ? (
+        <Button
+          className='w-full'
+          type='button'
+          variant='ghost'
+          onClick={() => show(shown + 6)}
+        >
+          显示更多槽位（剩余 {terminals.length - shown} 台）
+        </Button>
+      ) : null}
     </PanelCard>
+  ) : null
+  if (terminalOnly && native) return native
+  return (
+    <>
+      <PanelCard
+        title='号池额度'
+        meta={
+          terminalOnly
+            ? '当前运行模式不提供 Claude 订阅额度'
+            : `${eligible} 张有效凭证 / 共 ${withToken} · 无效与 revoke 不计`
+        }
+      >
+        <div className='grid gap-px bg-border/60 sm:grid-cols-3'>
+          {windows.map((w) => (
+            <WindowCell
+              terminalOnly={terminalOnly}
+              key={w.key}
+              win={w}
+              live={live}
+              now={now}
+            />
+          ))}
+        </div>
+      </PanelCard>
+      {native && <div className='mt-3'>{native}</div>}
+    </>
   )
 }

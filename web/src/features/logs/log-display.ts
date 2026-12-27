@@ -10,6 +10,7 @@ import type {
 } from '@/types/panel-usage-logs'
 import { toast } from 'sonner'
 import { parseSlotCode } from '@/lib/vm-name'
+import { logSlotSource } from '@/features/vm/slot-route'
 
 export async function copyText(text: string) {
   try {
@@ -274,6 +275,7 @@ export function livePhaseBadgeClass(phase: string | null | undefined): string {
 
 /** 在飞请求当前尝试节点展示名：优先槽位短编号。 */
 export function liveProviderName(row: UsageLogRow): string {
+  if (logSlotSource(row)) return row.vmId || '未知'
   const live = resolveLiveMeta(row)
   if (live.vmCode) return live.vmCode
   if (row.vmCode && (!live.vmId || live.vmId === row.vmId)) return row.vmCode
@@ -961,6 +963,7 @@ export function finalChainItem(
 
 /** 行级虚拟机编号：优先最终尝试的编号 → 行上的编号/名称 → 未知。 */
 export function finalProviderName(row: UsageLogRow): string {
+  if (logSlotSource(row)) return row.vmId || '未知'
   const last = finalChainItem(row.providerChain ?? [])
   if (last) {
     if (last.vmCode) return last.vmCode

@@ -1,0 +1,300 @@
+//! Validate subscription probes, privacy preferences and management notes.
+//! Never forward arbitrary CLI fields or diagnostics to the browser.
+use super::{Reply, failure, invalid, unavailable, wrapped};
+use axum::response::Response;
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+const MAX_REPLY: usize = 4096;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    revision: u64,
+    disable_nonessential_traffic: bool,
+    disable_telemetry: bool,
+    disable_error_reporting: bool,
+    disable_feedback_survey: bool,
+    disable_feedback_command: bool,
+}
+
+fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn policy(bytes: &[u8]) -> Option<Policy> {
+    let v: Policy = object(bytes)?;
+    (v.revision <= MAX_SAFE_INTEGER).then_some(v)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Management {
+    revision: u64,
+    // Clearing one field requires an explicit null, never an omitted value.
+    #[serde(deserialize_with = "Option::deserialize")]
+    supplier: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    subscription_expires_at: Option<String>,
+}
+
+fn management(bytes: &[u8]) -> Option<Management> {
+    let record: Management = object(bytes)?;
+    if record.revision > MAX_SAFE_INTEGER {
+        return None;
+    }
+    if let Some(label) = record.supplier.as_deref()
+        && (label.is_empty() || label.trim() != label || !super::printable_search(label))
+    {
+        return None;
+    }
+    if let Some(date) = record.subscription_expires_at.as_deref() {
+        if date.len() != 10 || !date.starts_with("20") || !date.is_ascii() {
+            return None;
+        }
+        let ms = vm2_slot::lifecycle::parse_iso_ms(date)?;
+        if !vm2_slot::util::iso_from_ms(ms).starts_with(date) {
+            return None;
+        }
+    }
+    Some(record)
+}
+
+pub(super) fn check_body(action: &str, bytes: &[u8]) -> Reply<()> {
+    let valid = match action {
+        "telemetry" => policy(bytes).is_some(),
+        "management" => management(bytes).is_some(),
+        "quota" => {
+            matches!(serde_json::from_slice(bytes), Ok(Value::Object(ref v)) if v.is_empty())
+        }
+        _ => false,
+    };
+    valid.then_some(()).ok_or_else(invalid)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Window {
+    used_percentage: f64,
+    resets_at: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Quota {
+    status: String,
+    checked_at_ms: Option<u64>,
+    stale: bool,
+    five_hour: Option<Window>,
+    seven_day: Option<Window>,
+    seven_day_sonnet: Option<Window>,
+    seven_day_opus: Option<Window>,
+}
+
+impl Quota {
+    fn valid(&self) -> bool {
+        let mut any = false;
+        for w in [
+            &self.five_hour,
+            &self.seven_day,
+            &self.seven_day_sonnet,
+            &self.seven_day_opus,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !(0.0..=100.0).contains(&w.used_percentage)
+                || w.resets_at
+                    .is_some_and(|t| !(1..10_000_000_000).contains(&t))
+            {
+                return false;
+            }
+            any = true;
+        }
+        if self
+            .checked_at_ms
+            .is_some_and(|t| !(1..=MAX_SAFE_INTEGER).contains(&t))
+            || any != self.checked_at_ms.is_some()
+        {
+            return false;
+        }
+        match self.status.as_str() {
+            "ok" => any,
+            "empty" | "signed_out" | "unsupported" => !any,
+            "busy" | "unavailable" | "timeout" | "limited" => !any || self.stale,
+            _ => false,
+        }
+    }
+}
+
+fn sanitized(action: &str, buf: &[u8]) -> Option<Value> {
+    match action {
+        "telemetry" => serde_json::to_value(policy(buf)?).ok(),
+        "management" => serde_json::to_value(management(buf)?).ok(),
+        "quota" => {
+            let q: Quota = object(buf)?;
+            if !q.valid() {
+                return None;
+            }
+            serde_json::to_value(q).ok()
+        }
+        _ => None,
+    }
+}
+
+pub(super) async fn reply(action: &str, mut res: reqwest::Response) -> Reply<Response> {
+    let status = res.status();
+    if status != StatusCode::OK {
+        let message = match status {
+            StatusCode::BAD_REQUEST => "槽位操作参数无效，请刷新后重试。",
+            StatusCode::NOT_FOUND => "该槽不支持此操作，请核对运行模式和镜像版本。",
+            StatusCode::CONFLICT => "槽位有进行中的操作或设置已变更，请刷新后再试。",
+            StatusCode::TOO_MANY_REQUESTS => "操作过于频繁，请稍后重试。",
+            _ => "槽位控制操作失败，请检查登录、连接和槽位状态。",
+        };
+        let code = if status.is_client_error() || status.is_server_error() {
+            status
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(failure(code, "terminal_control_error", message));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|_| unavailable())? {
+        if chunk.len() > MAX_REPLY - bytes.len() {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let v = sanitized(action, &bytes).ok_or_else(unavailable)?;
+    Ok(wrapped(status, v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_slots::{aux_path, panel_action};
+    use http::Method;
+    use serde_json::json;
+
+    #[test]
+    fn admin_only_telemetry_and_quota_are_not_key_routes() {
+        for action in ["telemetry", "quota"] {
+            let path = format!("/v1/{action}");
+            for method in [Method::GET, Method::POST, Method::DELETE] {
+                assert_eq!(panel_action(&method, action), method != Method::DELETE);
+                assert!(!aux_path(&method, &path));
+                assert!(!panel_action(&method, &format!("{action}/")));
+                assert!(!panel_action(&method, &format!("v1/{action}")));
+            }
+        }
+    }
+
+    #[test]
+    fn notes_are_admin_only_and_validate_both_nullable_fields() {
+        assert!(panel_action(&Method::POST, "management"));
+        assert!(!panel_action(&Method::GET, "management"));
+        assert!(!aux_path(&Method::POST, "/v1/management"));
+        let mut data = json!({"revision": 0, "supplier": null, "subscription_expires_at": null});
+        let valid = |v: &Value| management(v.to_string().as_bytes()).is_some();
+        assert!(valid(&data));
+        assert!(!valid(&json!({"revision":0, "supplier":null})));
+        assert!(!valid(
+            &json!({"revision":0, "subscription_expires_at":null})
+        ));
+        assert!(!valid(&json!([0, null, null])));
+        assert!(
+            management(
+                br#"{"revision":0,"revision":1,"supplier":null,"subscription_expires_at":null}"#
+            )
+            .is_none()
+        );
+        data["supplier"] = json!("原生槽");
+        for day in ["2000-01-01", "2028-02-29", "2099-12-31"] {
+            data["subscription_expires_at"] = json!(day);
+            assert!(valid(&data));
+        }
+        for day in [
+            "",
+            "1999-12-31",
+            "2026-02-29",
+            "2028-04-31",
+            "2100-01-01",
+            "2026-12-27Z",
+        ] {
+            data["subscription_expires_at"] = json!(day);
+            assert!(!valid(&data));
+        }
+        data["subscription_expires_at"] = Value::Null;
+        for label in [
+            json!(""),
+            json!(" a"),
+            json!("a\u{200b}b"),
+            json!("a\nb"),
+            json!("x".repeat(65)),
+            json!(2),
+        ] {
+            data["supplier"] = label;
+            assert!(!valid(&data));
+        }
+    }
+
+    #[test]
+    fn settings_are_a_strict_versioned_object() {
+        let good = br#"{"revision":1,"disable_nonessential_traffic":true,"disable_telemetry":false,"disable_error_reporting":true,"disable_feedback_survey":true,"disable_feedback_command":false}"#;
+        assert!(check_body("telemetry", good).is_ok());
+        assert!(sanitized("telemetry", good).is_some());
+        let mut value = serde_json::from_slice::<Value>(good).unwrap();
+        let dup = format!(r#"{{"revision":1,{}"#, &value.to_string()[1..]);
+        assert!(check_body("telemetry", dup.as_bytes()).is_err());
+        for bad in [
+            json!(-1),
+            json!(true),
+            json!("1"),
+            json!(MAX_SAFE_INTEGER + 1),
+        ] {
+            value["revision"] = bad;
+            assert!(check_body("telemetry", value.to_string().as_bytes()).is_err());
+        }
+        for bad in [
+            b"{}".as_slice(),
+            b"[]",
+            b"[1,true,true,true,true,true]",
+            b"null",
+        ] {
+            assert!(check_body("telemetry", bad).is_err());
+        }
+        assert!(check_body("quota", b"{}").is_ok());
+        assert!(check_body("quota", br#"{"prompt":"x"}"#).is_err());
+        assert!(check_body("quota", b"[]").is_err());
+    }
+
+    #[test]
+    fn bounded_quota_schema_never_returns_unexpected_cli_fields() {
+        let mut data = json!({"status":"ok","checked_at_ms":10,"stale":false,
+            "five_hour":{"used_percentage":0.2,"resets_at":null}});
+        let encode = |v: &Value| sanitized("quota", v.to_string().as_bytes());
+        assert!(encode(&data).is_some());
+        data["status"] = json!("signed_out");
+        assert!(encode(&data).is_none());
+        data["status"] = json!("unavailable");
+        assert!(encode(&data).is_none());
+        data["stale"] = json!(true);
+        assert!(encode(&data).is_some());
+        data["five_hour"]["used_percentage"] = json!(101);
+        assert!(encode(&data).is_none());
+        data["five_hour"]["used_percentage"] = json!(0);
+        data["five_hour"]["email"] = json!("unrelated");
+        assert!(encode(&data).is_none());
+        data["five_hour"] = Value::Null;
+        data["checked_at_ms"] = Value::Null;
+        assert!(encode(&data).is_some());
+        data["debug"] = json!("not for the panel");
+        assert!(encode(&data).is_none());
+    }
+}

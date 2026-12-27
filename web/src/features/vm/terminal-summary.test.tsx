@@ -7,6 +7,7 @@ import { FleetActions } from '@/features/fleet/fleet-actions'
 import { MobileVmPage } from '@/features/mobile/vm-page'
 import { VmListPage } from './list-page'
 import { runTerminalAction } from './terminal-commands'
+import { quotaKey } from './terminal-quota'
 import { terminalListKey, type TerminalSlot } from './terminal-slots'
 import {
   matchesTerminal,
@@ -65,6 +66,34 @@ function local() {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('终端槽位列表', () => {
+  it('简明巡检的原生槽直接展示五小时和每周剩余，支持从列表探测用量', () => {
+    local()
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'me'], { role: 'admin', user: 'test' })
+    client.setQueryData(['panel', 'vms'], { items: [] })
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: false,
+      environments: [],
+    })
+    const native: TerminalSlot = { ...vm, mode: 'native', platform: 'kvm' }
+    client.setQueryData(terminalListKey, [native])
+    client.setQueryData(quotaKey(native), {
+      status: 'ok',
+      stale: false,
+      checked_at_ms: Date.now(),
+      five_hour: { used_percentage: 37, resets_at: null },
+      seven_day: { used_percentage: 63, resets_at: null },
+      seven_day_sonnet: null,
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    for (const value of ['探测用量 独立终端', '5H', '7D', '63%', '37%'])
+      expect(html).toContain(value)
+    client.clear()
+  })
   it.each([
     ['电脑', VmListPage],
     ['手机', MobileVmPage],
@@ -269,6 +298,8 @@ describe('终端槽位列表', () => {
     expect(menu.map((i) => i.label)).toEqual([
       '连通性测试',
       '查看统计',
+      '探测用量',
+      '遥测设置',
       '重新授权',
       '刷新令牌',
       '打包 JSON',
@@ -288,11 +319,13 @@ describe('终端槽位列表', () => {
     for (const item of menu.filter((i) => i.disabled)) {
       expect(item.title).toBeTruthy()
     }
-    for (const item of menu.filter((i) => !i.disabled).slice(0, 4))
+    for (const item of menu.filter((i) => !i.disabled).slice(0, 6))
       item.run(null)
     expect(command.mock.calls.map(([key]) => key)).toEqual([
       'api',
       'usage',
+      'quota',
+      'telemetry',
       'login',
       'terminal',
     ])

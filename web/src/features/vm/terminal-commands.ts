@@ -15,7 +15,16 @@ export const lifecycle = {
 } as const
 export type Lifecycle = keyof typeof lifecycle
 export type SlotCommand =
-  Lifecycle | 'terminal' | 'api' | 'usage' | 'login' | 'proxy'
+  | Lifecycle
+  | 'terminal'
+  | 'api'
+  | 'usage'
+  | 'quota'
+  | 'telemetry'
+  | 'supplier'
+  | 'expiry'
+  | 'login'
+  | 'proxy'
 export type TerminalCommand = (
   command: SlotCommand,
   slots: TerminalSlot[],

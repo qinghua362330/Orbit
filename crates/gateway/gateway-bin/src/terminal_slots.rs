@@ -2,6 +2,7 @@
 //! owns VM lifetimes. It never receives a panel cookie or vm2api client key.
 mod accounting;
 mod catalog;
+mod controls;
 pub(crate) mod linux;
 pub(crate) mod payload;
 mod proxy_guard;
@@ -1100,7 +1101,7 @@ pub(crate) async fn panel(
     let mut stats = None;
     let mut catalog_key = None;
     let mut target = Worker::Local;
-    let mut login = None;
+    let mut control = None;
     if !suffix.is_empty() {
         let (id, action) = suffix
             .strip_prefix('/')
@@ -1151,9 +1152,12 @@ pub(crate) async fn panel(
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
-        if matches!(action, "login" | "login/code" | "login/cancel") {
-            // The panel route is a guest control call. It never becomes an
-            // inference request. Keep credentials out of URLs and selectors.
+        if matches!(
+            action,
+            "login" | "login/code" | "login/cancel" | "telemetry" | "quota" | "management"
+        ) {
+            // Neither worker nor guest controls may become inference
+            // requests. Keep private data out of URLs and selectors.
             let mut sites = parts.headers.get_all("sec-fetch-site").iter();
             if sites
                 .next()
@@ -1165,19 +1169,29 @@ pub(crate) async fn panel(
             if selector.is_some() || parts.uri.query().is_some() {
                 return Err(invalid());
             }
-            login = Some((action, format!("/{id}/v1/{action}")));
+            let route = if action == "management" {
+                // Slot notes stay at the worker and work when powered off.
+                suffix.to_owned()
+            } else {
+                format!("/{id}/v1/{action}")
+            };
+            control = Some((action, route));
         }
     }
-    let suffix = login.as_ref().map_or(suffix, |(_, path)| path.as_str());
-    let limit = if matches!(login, Some(("login/code", _))) {
+    let suffix = control.as_ref().map_or(suffix, |(_, path)| path.as_str());
+    let limit = if matches!(control, Some(("login/code", _))) {
         LOGIN_CODE_BODY
     } else {
         4096
     };
     let body = to_bytes(body, limit).await.map_err(|_| invalid())?;
-    if let Some((action, _)) = &login {
+    if let Some((action, _)) = &control {
         if parts.method == Method::POST {
-            check_login_body(action, &body)?;
+            if matches!(*action, "telemetry" | "quota" | "management") {
+                controls::check_body(action, &body)?;
+            } else {
+                check_login_body(action, &body)?;
+            }
         } else if !body.is_empty() {
             return Err(invalid());
         }
@@ -1245,7 +1259,10 @@ pub(crate) async fn panel(
     });
     let res = res?;
     let status = res.status();
-    if login.is_some() && !status.is_success() {
+    if let Some((action @ ("telemetry" | "quota" | "management"), _)) = &control {
+        return controls::reply(action, res).await;
+    }
+    if control.is_some() && !status.is_success() {
         // Never reflect guest diagnostics, callback URLs or input in a panel error.
         return Err(login_error(status));
     }
@@ -1267,13 +1284,14 @@ pub(crate) async fn panel(
     Ok(wrapped(status, value))
 }
 
-/// The panel actions the browser may call for one slot. A login is a guest
-/// control call: it is never an inference request and never bills a turn.
+/// Only administrators may use these guest control calls. They must never
+/// become client API routes or bill an inference turn.
 fn panel_action(method: &Method, action: &str) -> bool {
     matches!(
         (method.as_str(), action),
         ("GET", "snapshot")
-            | ("POST", "start" | "stop" | "ticket" | "proxy")
+            | ("GET" | "POST", "quota" | "telemetry")
+            | ("POST", "start" | "stop" | "ticket" | "proxy" | "management")
             | ("GET", "login")
             | ("POST", "login" | "login/code" | "login/cancel")
     ) || (vm2_panel::terminal_origin::linux_docker()

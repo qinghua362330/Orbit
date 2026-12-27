@@ -1039,6 +1039,9 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
         return Ok(items);
     }
     let acc = |r: &Value| -> Option<Value> {
+        if logview::is_terminal_log(r) {
+            return None;
+        }
         match r.get("final_account_id") {
             Some(v) if truthy(v) => Some(v.clone()),
             _ => r.get("account_id").cloned(),
@@ -1046,7 +1049,12 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
     };
     let accounts: Vec<Option<Value>> = items.iter().map(acc).collect();
     let ids = logview::NameIds {
-        vm_ids: logview::uniq_ids(items.iter().map(|r| r.get("vm_id"))),
+        vm_ids: logview::uniq_ids(
+            items
+                .iter()
+                .filter(|r| !logview::is_terminal_log(r))
+                .map(|r| r.get("vm_id")),
+        ),
         account_ids: logview::uniq_ids(accounts.iter().map(|v| v.as_ref())),
         ..Default::default()
     };
@@ -1058,7 +1066,12 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
         .zip(accounts)
         .map(|(row, acc)| {
             let acc = acc.filter(truthy).unwrap_or(Value::Null);
-            let sv = logview::resolve_log_slot_view(row.get("vm_id"), Some(&acc), &names);
+            let sv = logview::scoped_slot_view(
+                logview::is_terminal_log(&row),
+                row.get("vm_id"),
+                Some(&acc),
+                &names,
+            );
             let mut o = row.as_object().cloned().unwrap_or_default();
             o.insert("vm_name".into(), sv.vm_name);
             o.insert("vm_code".into(), sv.vm_code);

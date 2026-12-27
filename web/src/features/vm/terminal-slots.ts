@@ -33,7 +33,15 @@ export const terminalStates = {
   error: '异常',
 } as const
 
+export type TerminalManagement = {
+  revision: number
+  supplier: string | null
+  subscription_expires_at: string | null
+}
+
 export type TerminalSlot = {
+  /** 未升级的节点不返回此字段。null 表示无法安全读取本槽备注。 */
+  management?: TerminalManagement | null
   id: string
   name: string
   mode: keyof typeof terminalModes

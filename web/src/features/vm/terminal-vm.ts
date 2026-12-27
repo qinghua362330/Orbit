@@ -1,4 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
+import { terminalManagement } from './terminal-management'
+import type { TerminalQuota } from './terminal-quota'
 import {
   terminalModes,
   terminalProxyId,
@@ -7,6 +9,7 @@ import {
 } from './terminal-slots'
 import {
   isConversation,
+  terminalHealth,
   terminalCount,
   type TerminalSummary,
 } from './terminal-summary'
@@ -17,6 +20,7 @@ const source = Symbol('terminal-slot')
 export type TerminalRow = {
   slot: TerminalSlot
   usage?: TerminalSummary | null
+  quota?: TerminalQuota
 }
 type InventoryVm = Vm & { [source]?: TerminalRow }
 
@@ -28,21 +32,40 @@ export const terminalSelectionId = (id: string) => 'terminal/' + id
 
 export function terminalVm(
   slot: TerminalSlot,
-  usage?: TerminalSummary | null
+  usage?: TerminalSummary | null,
+  quota?: TerminalQuota
 ): Vm {
   const sequence = Number(/^slot(\d+)$/.exec(slot.id)?.[1])
   const today = usage?.today
+  const note = terminalManagement(slot)
+  const supplier = note?.supplier
+  // The shared filter reserves all and untagged. Escape only those labels
+  // and the escape prefix, so normal supplier tags retain their grouping.
+  const supplierId =
+    supplier &&
+    (supplier === 'all' ||
+      supplier === 'untagged' ||
+      supplier.startsWith('terminal/'))
+      ? 'terminal/' + supplier
+      : supplier
   const n = (k: keyof NonNullable<typeof today>) =>
     terminalCount(today, k) ?? undefined
   // The internal selection key contains a separator forbidden in VM IDs.
   // Never send it to a service. Keep the guest's public ID in slot_code.
   const vm: InventoryVm = {
-    [source]: { slot, usage },
+    [source]: { slot, usage, quota },
     id: terminalSelectionId(slot.id),
     slot_code: slot.id,
     slot_seq:
       Number.isSafeInteger(sequence) && sequence > 0 ? sequence : undefined,
     name: slot.name,
+    health_24h: terminalHealth(usage),
+    supplier_id: supplierId,
+    supplier_name: supplier,
+    subscription_expires_at: note?.subscription_expires_at,
+    subscription_expires_source: note?.subscription_expires_at
+      ? 'manual'
+      : null,
     node_id: slot.node_id,
     proxy_id: terminalProxyId(slot.proxy_id),
     platform: 'anthropic',

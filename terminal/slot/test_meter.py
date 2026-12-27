@@ -79,6 +79,35 @@ class TestUsageLedger(unittest.TestCase):
         record(db, "cold", usage=usage(3, 1, 0, 2))
         self.assertEqual(db.report(A)["totals"]["cache_hit_rate"], 0)
 
+    def test_rolling_health_is_independent_of_today_recent_limit_and_other_owners(self):
+        db = self.open_db()
+        now = 2_000_000_000
+        with patch("meter.time.time", return_value=now) as clock:
+            for dt, status in [
+                (-86401, "error"),
+                (-86400, "ok"),
+                (-84600, "tool"),
+                (-1801, "error"),
+                (-1800, "ok"),
+                (-2, "cancelled"),
+                (0, "error"),
+                (1, "error"),
+            ]:
+                clock.return_value = now + dt
+                record(db, "request_" + str(dt), status=status)
+            clock.return_value = now
+            record(db, "another", owner=B, status="error")
+            record(db, "other_session", session=S2, status="ok")
+            report = db.report(A, 0, S1, since_ms=now * 1000, health=True)
+            buckets = report["health_24h"]
+            self.assertEqual(len(buckets), 48)
+            self.assertEqual(buckets[:2], [[1, 0], [1, 0]])
+            self.assertEqual(buckets[-2:], [[0, 1], [1, 1]])
+            self.assertEqual(sum(sum(b) for b in buckets), 5)
+            self.assertEqual(report["recent"], [])
+            self.assertNotIn("health_24h", db.report(A))
+            self.assertEqual(db.report(A, health=True)["health_24h"][-1], [2, 1])
+
     def test_totals_weighted_hits_and_percentiles(self):
         db = self.open_db()
         record(db, "a", first_ms=20, status="tool")

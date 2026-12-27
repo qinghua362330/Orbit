@@ -33,6 +33,7 @@ import {
   formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from '@/features/risk/upstream-400'
+import { logSlotSource } from '@/features/vm/slot-route'
 import { ThinkingEffortDisplay } from '../log-cells'
 import {
   actualCacheRate,
@@ -402,9 +403,13 @@ export function SummaryTab({
       ? finalProviderName(row)
       : null
   const clientSession = clientSessionLabel(row)
-  const slotEmail = row.vmEmail || row.providerName || null
+  const slotSource = logSlotSource(row)
+  // 旧日志服务按裸编号关联普通 VM，同名时不能把普通账号标成终端槽账号。
+  const slotEmail = slotSource ? null : row.vmEmail || row.providerName || null
   const canLinkVm = Boolean(
-    row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
+    slotSource !== 'invalid' &&
+    row.vmId &&
+    !String(row.vmId).toLowerCase().startsWith('gemini:')
   )
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const effectiveInputTokens = displayInputTokens(row)
@@ -574,6 +579,9 @@ export function SummaryTab({
                     <Link
                       to='/vm/$id'
                       params={{ id: row.vmId }}
+                      search={
+                        slotSource === 'terminal' ? { source: 'terminal' } : {}
+                      }
                       className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground hover:border-primary/50 hover:text-primary'
                     >
                       {slotCode}

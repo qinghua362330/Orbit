@@ -99,9 +99,35 @@ fn seed_path(path: &str, session: &str) -> bool {
         && !source.eq_ignore_ascii_case(session)
 }
 
+// Only this fixed, stateless control process may ask not to persist a session.
+// In particular it cannot resume a transcript or load a user-supplied tool.
+const QUOTA_OPTIONS: &[&str] = &[
+    "--restricted",
+    "--settings",
+    r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
+    "-p",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--verbose",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--no-session-persistence",
+];
+
 // runtime.py constructs these options. No command name, prompt, shell, or
 // free-form argument is accepted by this executable.
 fn valid_options(args: &[String]) -> bool {
+    if args
+        .iter()
+        .map(String::as_str)
+        .eq(QUOTA_OPTIONS.iter().copied())
+    {
+        return true;
+    }
     let mut it = args.iter().map(String::as_str);
     let mut input = false;
     let mut output = false;
@@ -411,7 +437,27 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_options;
+    use super::{valid_options, QUOTA_OPTIONS};
+
+    #[test]
+    fn stateless_usage_requires_the_exact_control_options() {
+        let args: Vec<String> = QUOTA_OPTIONS.iter().map(|s| s.to_string()).collect();
+        assert!(valid_options(&args));
+        for option in [
+            "--resume",
+            "--session-id",
+            "--mcp-config",
+            "--system-prompt-file",
+        ] {
+            let mut modified = args.clone();
+            modified.extend([option.to_string(), "other".to_string()]);
+            assert!(!valid_options(&modified));
+        }
+        assert!(!valid(&["--no-session-persistence"]));
+        let mut changed = args;
+        changed[5] = "Bash".to_string();
+        assert!(!valid_options(&changed));
+    }
 
     fn valid(extra: &[&str]) -> bool {
         let flags = [

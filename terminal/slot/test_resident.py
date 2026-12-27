@@ -491,7 +491,19 @@ class GuestTerminal(unittest.TestCase):
         self.assertEqual(env["HOME"], home)
         self.assertEqual(
             set(env),
-            {"HOME", "PATH", "LANG", "TERM", "COLORTERM", "DISABLE_AUTOUPDATER"},
+            {
+                "HOME",
+                "PATH",
+                "LANG",
+                "TERM",
+                "COLORTERM",
+                "DISABLE_AUTOUPDATER",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "DISABLE_TELEMETRY",
+                "DISABLE_ERROR_REPORTING",
+                "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+                "DISABLE_FEEDBACK_COMMAND",
+            },
         )
 
 

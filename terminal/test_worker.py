@@ -25,6 +25,13 @@ import worker
 ROOT = "/control/slots"
 UPSTREAM = "fixture-only-upstream-value"
 SESSION = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+MANAGEMENT = ROOT + "/slot/management"
+EMPTY_NOTES = {"revision": 0, "supplier": None, "subscription_expires_at": None}
+NOTES = {
+    "revision": 0,
+    "supplier": "测试 供应商",
+    "subscription_expires_at": "2028-02-29",
+}
 
 
 @contextmanager
@@ -111,7 +118,7 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(res.getheader("Cache-Control"), "no-store")
                 self.assertIsNone(res.getheader("X-Conversation-ID"))
                 self.assertIsNone(res.getheader("X-Claude-Code-Session-ID"))
-                if "/v1/login" in path:
+                if any(route in path for route in worker.ADMIN_PATHS):
                     self.assertIsNone(res.getheader("X-Session-ID"))
                     self.assertIsNone(res.getheader("X-Request-ID"))
                 else:
@@ -143,6 +150,180 @@ class WorkerTest(unittest.TestCase):
 
     def listing(self):
         return self.expect(200, "GET")["data"]
+
+    def test_management_is_native_admin_only_and_works_offline(self):
+        machine = self.registry.add("one", "native", start=False)
+        self.registry.add("two", "demo", start=False)
+        self.registry.add("three", "deepseek", UPSTREAM, start=False)
+        registry = self.registry.file.read_bytes()
+        self.assertEqual(self.listing()[0]["management"], EMPTY_NOTES)
+        for row in self.listing()[1:]:
+            self.assertNotIn("management", row)
+            self.expect(400, "POST", f"{ROOT}/{row['id']}/management", NOTES)
+        self.expect(401, "POST", MANAGEMENT, NOTES, admin=False)
+        self.expect(404, "GET", MANAGEMENT)
+        self.expect(404, "POST", ROOT + "/slot4/management", NOTES)
+        self.assertFalse(machine.management_file.exists())
+        saved = self.expect(200, "POST", MANAGEMENT, NOTES)
+        self.assertEqual(saved, dict(NOTES, revision=1))
+        self.assertEqual(self.registry.file.read_bytes(), registry)
+        self.assertEqual(stat.S_IMODE(machine.management_file.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(machine.management_file.read_text()), saved)
+        self.assertFalse(machine.snapshot.exists())
+        self.assertEqual(self.starts, [])
+        self.assertEqual(self.guest.calls, [])
+        self.restart()
+        self.assertEqual(self.listing()[0]["management"], saved)
+        self.expect(401, "GET", ROOT, admin=False)
+        self.expect(409, "POST", MANAGEMENT, EMPTY_NOTES)
+        self.expect(404, "POST", ROOT + "/slot/v1/management", NOTES)
+        for row in (
+            self.registry.public()[0],
+            self.expect(200, "GET", ROOT + "/slot/v1/runtime"),
+            self.expect(202, "POST", ROOT + "/slot/start"),
+            self.expect(200, "GET", ROOT + "/slot/v1/slots"),
+        ):
+            self.assertNotIn("management", row)
+            self.assertNotIn(NOTES["supplier"], json.dumps(row, ensure_ascii=False))
+        self.assertEqual(len(self.guest.calls), 1)
+        self.assertEqual(self.guest.calls[0][3], b"")
+        cleared = self.expect(200, "POST", MANAGEMENT, dict(EMPTY_NOTES, revision=1))
+        self.assertEqual(cleared, dict(EMPTY_NOTES, revision=2))
+
+    def test_management_requires_exact_body_and_no_selectors(self):
+        machine = self.registry.add("one", "native", start=False)
+        for selector in (
+            "X-Session-ID",
+            "X-Conversation-ID",
+            "X-Claude-Code-Session-ID",
+        ):
+            self.expect(400, "POST", MANAGEMENT, NOTES, headers=[(selector, SESSION)])
+        for suffix in ("?", "?slot=slot2"):
+            self.expect(400, "POST", MANAGEMENT + suffix, NOTES)
+        for bad in (
+            b"",
+            b"\xff",
+            b"[]",
+            b"null",
+            b"{}",
+            b'{"revision":0,"revision":0,"supplier":null,"subscription_expires_at":null}',
+            {"revision": 0, "supplier": None},
+            dict(NOTES, slot="slot2"),
+        ):
+            with self.subTest(body=bad):
+                self.expect(400, "POST", MANAGEMENT, bad)
+        invalid = {
+            "revision": (None, False, 1.0, -1, 2**53, "1"),
+            "supplier": (
+                "",
+                False,
+                {},
+                " 前",
+                "后 ",
+                "a\nb",
+                "\u200b",
+                "\ud800",
+                "汉" * 65,
+            ),
+            "subscription_expires_at": (
+                "",
+                1,
+                [],
+                "20260201",
+                "2026-2-01",
+                "2026-02-29",
+                "2025-04-31",
+                "1999-12-31",
+                "2100-01-01",
+                "2025-01-01T00:00:00Z",
+                "２０２５-01-01",
+            ),
+        }
+        for field, values in invalid.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.expect(400, "POST", MANAGEMENT, NOTES | {field: value})
+        padded = json.dumps(NOTES).encode().ljust(4096)
+        self.expect(413, "POST", MANAGEMENT, padded + b" ")
+        self.assertFalse(machine.management_file.exists())
+        self.expect(200, "POST", MANAGEMENT, padded)
+        for revision, date in enumerate(("2000-01-01", "2099-12-31"), 1):
+            value = dict(
+                NOTES,
+                revision=revision,
+                supplier="😀" * 64,
+                subscription_expires_at=date,
+            )
+            result = self.expect(200, "POST", MANAGEMENT, value)
+            self.assertEqual(result, dict(value, revision=revision + 1))
+        self.assertEqual(self.guest.calls, [])
+
+    def test_management_cas_survives_concurrent_worker_generations(self):
+        self.registry.add("one", "native", start=False)
+        workers = [fleet.Fleet(self.directory) for _ in range(8)]
+        barrier = threading.Barrier(len(workers))
+
+        def save(item):
+            number, registry = item
+            machine = registry.select("slot")
+            barrier.wait(3)
+            try:
+                return registry.set_management(
+                    machine, dict(NOTES, supplier=str(number))
+                )
+            except fleet.Invalid as exc:
+                self.assertEqual(exc.code, 409)
+                return None
+
+        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+            results = list(pool.map(save, enumerate(workers)))
+        (winner,) = [record for record in results if record]
+        self.assertEqual(winner["revision"], 1)
+        self.restart()
+        self.assertEqual(self.listing()[0]["management"], winner)
+
+    def test_management_sidecar_is_bound_to_both_key_and_id(self):
+        machine = self.registry.add("one", "native", start=False)
+        self.expect(200, "POST", MANAGEMENT, NOTES)
+        for spec in (
+            dict(machine.spec, key="slot-" + "B" * 43),
+            dict(machine.spec, id="slot2"),
+            machine.spec,
+        ):
+            # Simulate restoring a different private registry in this fixture.
+            fleet.write_private(self.registry.file, json.dumps([spec]))
+            self.restart()
+            expected = dict(NOTES, revision=1) if spec == machine.spec else EMPTY_NOTES
+            self.assertEqual(self.listing()[0]["management"], expected)
+
+    def test_management_corruption_is_local_and_never_overwritten(self):
+        one = self.registry.add("one", "native", start=False)
+        two = self.registry.add("two", "native", start=False)
+        path = one.management_file
+        saved = self.expect(200, "POST", ROOT + "/slot2/management", NOTES)
+
+        def unavailable():
+            first, second = self.listing()
+            self.assertIsNone(first["management"])
+            self.assertEqual(second["management"], saved)
+            self.expect(503, "POST", MANAGEMENT, NOTES)
+
+        path.symlink_to(two.management_file)
+        unavailable()
+        self.assertTrue(path.is_symlink())
+        for raw in ("{", " " * 4097, json.dumps(dict(NOTES, revision=1, extra=0))):
+            fleet.write_private(path, raw)
+            unavailable()
+            self.assertEqual(path.read_text(), raw)
+        fleet.write_private(path, json.dumps(saved))
+        path.chmod(0o644)
+        unavailable()
+        path.chmod(0o600)
+        original = set(self.directory.iterdir())
+        with patch.object(os, "replace", side_effect=OSError("fixture write failed")):
+            self.expect(503, "POST", MANAGEMENT, dict(EMPTY_NOTES, revision=1))
+        self.assertEqual(set(self.directory.iterdir()), original)
+        self.assertEqual(self.listing()[0]["management"], saved)
 
     def test_reserve_abort_reuse_and_commit_are_separate(self):
         first = self.reserve()
@@ -414,6 +595,49 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn("X-Slot-Admin", headers)
                 self.assertNotIn("Cookie", headers)
         self.assertEqual(len(self.guest.calls), 4)
+
+    def test_quota_and_telemetry_use_only_selected_guest_credentials(self):
+        self.finish(self.reserve())
+        self.finish(self.reserve("second"))
+        policy = dict.fromkeys(worker.PRIVACY_FLAGS, True) | {"revision": 3}
+        for slot in ("slot", "slot2"):
+            for path, data in (("/v1/quota", {}), ("/v1/telemetry", policy)):
+                for method, payload in (("GET", None), ("POST", data)):
+                    self.expect(
+                        200,
+                        method,
+                        ROOT + "/" + slot + path,
+                        payload,
+                        headers=[("Cookie", "unused"), ("Authorization", "Bearer ignored")],
+                    )
+                    verb, target, headers, body = self.guest.calls[-1]
+                    self.assertEqual((verb, target), (method, path))
+                    self.assertEqual(json.loads(body) if body else None, payload)
+                    self.assertTrue(
+                        headers["x-api-key"] == self.registry.select(slot).spec["key"]
+                    )
+                    for name in ("X-Slot-Admin", "Cookie", "Authorization", "X-Session-ID"):
+                        self.assertNotIn(name, headers)
+        self.assertEqual(len(self.guest.calls), 8)
+
+    def test_quota_and_telemetry_reject_untrusted_or_ambiguous_control(self):
+        self.finish(self.reserve())
+        policy = dict.fromkeys(worker.PRIVACY_FLAGS, True) | {"revision": 0}
+        for path, data in (("/v1/quota", {}), ("/v1/telemetry", policy)):
+            route = ROOT + "/slot" + path
+            for method, payload in (("GET", None), ("POST", data)):
+                self.expect(401, method, route, payload, admin=False)
+                self.expect(400, method, route + "?slot=other", payload)
+                for name in ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID"):
+                    self.expect(400, method, route, payload, headers=[(name, SESSION)])
+            self.expect(404, "DELETE", route)
+            self.expect(413, "POST", route, b" " * 4097)
+            for bad in ([], data | {"slot": "other"}, b'{"revision":0,"revision":1}'):
+                self.expect(400, "POST", route, bad)
+        for bad in ({"revision": -1}, {"revision": True}, {"revision": 2**53},
+                    {"disable_telemetry": 1}, {"disable_error_reporting": "true"}):
+            self.expect(400, "POST", ROOT + "/slot/v1/telemetry", policy | bad)
+        self.assertEqual(self.guest.calls, [])
 
     def test_login_routes_reach_the_guest_without_a_conversation_selector(self):
         self.finish(self.reserve())

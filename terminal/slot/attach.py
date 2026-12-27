@@ -14,6 +14,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+import privacy
 from official import CLI_PATH, IntegrityError, OfficialCLI
 from proxyenv import apply as apply_proxy
 
@@ -117,7 +118,7 @@ def main():
         # The local administrator runs an ordinary interactive Claude Code.
         # Its approvals, settings, tools and profile belong to the guest.
         os.chdir(workspace)
-        cli.execute([], env)
+        cli.execute([], privacy.apply(env, home))
         return 1
     # Key-scoped directories retain interactive preferences, separate from
     # the native profile. The client talks only to the metered guest gateway.

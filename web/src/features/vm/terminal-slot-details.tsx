@@ -1,5 +1,5 @@
 import { lazy, Suspense, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Copy } from 'lucide-react'
 import { toast } from 'sonner'
@@ -42,6 +42,8 @@ import {
   type ProbeProtocol,
 } from './terminal-probe-protocol'
 import { TerminalProxyBinding } from './terminal-proxy-field'
+import { terminalQuotaBoundary } from './terminal-quota'
+import { TerminalQuotaCard } from './terminal-quota-card'
 import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
   terminalModes,
@@ -50,8 +52,9 @@ import {
   terminalStatus,
   type TerminalSlot,
 } from './terminal-slots'
+import { TerminalTelemetryEditor } from './terminal-telemetry-editor'
 
-export type TerminalSection = 'terminal' | 'api' | 'usage'
+export type TerminalSection = 'terminal' | 'api' | 'usage' | 'telemetry'
 
 const TerminalProbeCard = lazy(() =>
   import('./terminal-probe-card').then((m) => ({
@@ -63,19 +66,24 @@ export function TerminalSlotDetails({
   vm,
   section,
   login = false,
+  skipInitialProbe,
   close,
 }: {
   vm: TerminalSlot
   section: TerminalSection
   login?: boolean
+  skipInitialProbe?: boolean
   close: () => void
 }) {
+  const client = useQueryClient()
+  const [quotaBoundary] = useState(() => terminalQuotaBoundary(client, vm))
   const [visited, setVisited] = useState(section === 'terminal')
   const [openedApi, setOpenedApi] = useState(section === 'api')
   const [openedUsage, setOpenedUsage] = useState(section === 'usage')
   const [tab, setTab] = useState<TerminalSection>(section)
   const terminalTab = useRef<HTMLButtonElement>(null)
   function showTerminal() {
+    quotaBoundary.enter()
     setVisited(true)
     setTab('terminal')
     // 授权表单收起、终端标签可见后再滚动，不重建已经打开的会话。
@@ -149,6 +157,9 @@ export function TerminalSlotDetails({
           value={tab}
           className='min-h-[22rem] flex-1 gap-4 p-4 sm:p-6'
           onValueChange={(value) => {
+            if (tab === 'terminal' && value !== 'terminal')
+              quotaBoundary.leave()
+            if (value === 'terminal') quotaBoundary.enter()
             setTab(value as TerminalSection)
             if (value === 'terminal') setVisited(true)
             if (value === 'api') setOpenedApi(true)
@@ -161,8 +172,11 @@ export function TerminalSlotDetails({
             </TabsTrigger>
             <TabsTrigger value='usage'>用量</TabsTrigger>
             <TabsTrigger value='api'>接口</TabsTrigger>
+            {vm.mode === 'native' && (
+              <TabsTrigger value='telemetry'>遥测</TabsTrigger>
+            )}
           </TabsList>
-          {/* 查看用量和接口时保留已经打开的 PTY；单独查用量不启动 CLI。 */}
+          {/* 查看用量和接口时保留已经打开的 PTY；查询额度不启动交互式终端。 */}
           <TabsContent
             value='terminal'
             forceMount={visited || undefined}
@@ -172,6 +186,9 @@ export function TerminalSlotDetails({
               <WsTerminal
                 ticketPath={root + '/ticket'}
                 socketPath={root + '/ws'}
+                onConnectionChange={(open) =>
+                  quotaBoundary.connection(open, tab === 'terminal')
+                }
               />
             ) : (
               <p className='text-sm text-muted-foreground'>
@@ -184,6 +201,15 @@ export function TerminalSlotDetails({
             forceMount={openedUsage || undefined}
             className='min-h-0 overflow-y-auto data-[state=inactive]:hidden'
           >
+            {vm.mode === 'native' ? (
+              <div className='mb-4'>
+                <TerminalQuotaCard
+                  slot={vm}
+                  active={tab === 'usage'}
+                  skipInitialProbe={skipInitialProbe}
+                />
+              </div>
+            ) : null}
             <TerminalSlotUsage
               vm={vm}
               onResume={resume}
@@ -191,6 +217,18 @@ export function TerminalSlotDetails({
               active={tab === 'usage'}
             />
           </TabsContent>
+          {vm.mode === 'native' ? (
+            <TabsContent value='telemetry' className='min-h-0 overflow-y-auto'>
+              <TerminalTelemetryEditor slot={vm} expanded />
+              <Link
+                to='/settings/$tab'
+                params={{ tab: 'anthropic-telemetry' }}
+                className='mt-3 inline-flex text-sm text-primary underline underline-offset-4'
+              >
+                管理所有原生槽的遥测
+              </Link>
+            </TabsContent>
+          ) : null}
           <TabsContent
             value='api'
             forceMount={openedApi || undefined}

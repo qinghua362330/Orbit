@@ -57,6 +57,9 @@ import './settings.css'
 import { SlotLoading } from './slots'
 import { useSettingsSave } from './use-settings-save'
 
+const TerminalTelemetry = lazy(() =>
+  import('./terminal-telemetry').then((m) => ({ default: m.TerminalTelemetry }))
+)
 const ProbePanel = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.ProbePanel }))
 )
@@ -357,6 +360,11 @@ export function SettingsPage() {
                 ) : null}
                 {page.status === 'host' ? <HostStatus /> : null}
               </div>
+              {scope.id === 'anthropic' && page.id === 'telemetry' ? (
+                <Suspense fallback={<SlotLoading />}>
+                  <TerminalTelemetry />
+                </Suspense>
+              ) : null}
               <QueryGate
                 loading={loading}
                 error={error}

@@ -1275,17 +1275,17 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
     label: '遥测',
     icon: RadioTower,
     basic: [
-      G('遥测', [
+      G('传统 VM 遥测', [
         S('新实例默认开启', 'telemetry.default_enabled', {
-          hint: '打开时，现有实例也会一起开启。',
+          hint: '打开时，现有传统 VM 也会一起开启，不影响原生槽。',
         }),
-        X('各实例开关', '@instances', 'telemetry-instances', {
+        X('传统 VM 实例开关', '@instances', 'telemetry-instances', {
           action: '管理',
         }),
       ]),
     ],
     more: [
-      G('上传', [
+      G('传统 VM 上传', [
         N('上传间隔', 'telemetry.upload_interval_seconds', '分钟', 1, 1440, {
           scale: 60,
         }),
@@ -1295,7 +1295,7 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
           [30, '30 天'],
         ]),
         S('关闭非必要流量', 'telemetry.disable_nonessential_traffic', {
-          hint: '打开后，Claude Code 里的 /usage 不可用。',
+          hint: '仅影响传统 VM，打开后可能无法在该实例使用 /usage。',
         }),
       ]),
     ],
@@ -1347,7 +1347,9 @@ const INIT: SettingPage = {
       S('先清空旧状态', cc('wipe')),
       S('完成后写入实例配置', cc('apply_seed')),
       S('使用实例的设备标识', cc('reconcile_fingerprint')),
-      S('同步遥测开关', cc('sync_telemetry')),
+      S('同步遥测开关', cc('sync_telemetry'), {
+        hint: '仅适用于传统 VM 初装，不改变原生槽的设置。',
+      }),
     ]),
     G('资源', [
       SEC('超时', cc('timeout_ms'), 30000, 900000),

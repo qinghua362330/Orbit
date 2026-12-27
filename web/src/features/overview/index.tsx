@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
 import type { Dashboard, OpsWindow } from '@/types/panel-overview'
@@ -43,7 +43,12 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
+  quotaWindows,
+  terminalQuotaOptions,
+} from '@/features/vm/terminal-quota'
+import {
   terminalClusterWarning,
+  type TerminalSlot,
   useTerminalSlots,
 } from '@/features/vm/terminal-slots'
 import { terminalVm } from '@/features/vm/terminal-vm'
@@ -65,6 +70,60 @@ const JUMPS = [
   { id: 'jump-ov-traffic', label: '服务质量' },
   { id: 'jump-ov-errors', label: '错误' },
 ]
+
+function FiveHourKpi({ peak5, hint }: { peak5: number | null; hint: string }) {
+  return (
+    <KpiCard
+      icon={Gauge}
+      label='5h 额度使用率'
+      hint={hint}
+      value={
+        peak5 == null ? (
+          '—'
+        ) : (
+          <>
+            {peak5.toFixed(0)}
+            {kpiSub('%')}
+          </>
+        )
+      }
+      ringPct={peak5}
+    />
+  )
+}
+
+function NativeFiveHourKpi({
+  slots,
+  accountPeak,
+  now,
+}: {
+  slots: TerminalSlot[]
+  accountPeak: number | null
+  now: number
+}) {
+  // Only observe cached reads. Visible cards in PoolQuota request snapshots.
+  const quota = useQueries({
+    queries: slots.map((slot) => terminalQuotaOptions(slot, false)),
+  })
+  const peaks = slots.flatMap((slot, i) => {
+    if (quota[i].isError) return []
+    const used = quotaWindows(slot, quota[i].data, now)[0].pct
+    return used == null ? [] : [used]
+  })
+  if (accountPeak != null) peaks.push(accountPeak)
+  return (
+    <FiveHourKpi
+      peak5={peaks.length ? Math.max(...peaks) : null}
+      hint={
+        peaks.length
+          ? '取有效读数中的最高值'
+          : slots.some((slot) => slot.state === 'ready')
+            ? '请先探测原生槽用量'
+            : '启动原生槽后可探测'
+      }
+    />
+  )
+}
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
@@ -102,7 +161,6 @@ export function OverviewPage() {
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
-  const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
   const geminiSlots: Vm[] =
@@ -114,6 +172,8 @@ export function OverviewPage() {
   const terminalOnly = !!terminalSlots?.length && !accounts.length
   const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
   const now = useNow()
+  const native = terminalSlots?.filter((s) => s.mode === 'native') ?? []
+  const accountPeak = terminalOnly ? null : pct(summary.peak_5h)
   const score = healthScore(vms)
   const fableCool = vms.filter(
     (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
@@ -240,7 +300,11 @@ export function OverviewPage() {
           </Card>
 
           <div id='jump-ov-quota'>
-            <PoolQuota vms={accounts} terminalOnly={terminalOnly} />
+            <PoolQuota
+              vms={accounts}
+              terminalOnly={terminalOnly}
+              terminals={native}
+            />
           </div>
 
           <div className='grid grid-cols-2 gap-3 max-[359px]:grid-cols-1 xl:grid-cols-4'>
@@ -282,22 +346,18 @@ export function OverviewPage() {
               ringPct={vms.length ? (running / vms.length) * 100 : 0}
               tone='good'
             />
-            <KpiCard
-              icon={Gauge}
-              label='5h 额度使用率'
-              hint={terminalOnly ? '由槽内客户端显示' : '取账号最高值'}
-              value={
-                terminalOnly ? (
-                  '—'
-                ) : (
-                  <>
-                    {peak5.toFixed(0)}
-                    {kpiSub('%')}
-                  </>
-                )
-              }
-              ringPct={terminalOnly ? null : peak5}
-            />
+            {native.length ? (
+              <NativeFiveHourKpi
+                slots={native}
+                accountPeak={accountPeak}
+                now={now}
+              />
+            ) : (
+              <FiveHourKpi
+                peak5={accountPeak}
+                hint={terminalOnly ? '当前模式不提供订阅额度' : '取账号最高值'}
+              />
+            )}
             <KpiCard
               icon={Activity}
               label={

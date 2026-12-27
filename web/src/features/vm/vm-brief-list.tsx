@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import { RefreshCw } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
@@ -33,6 +34,9 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
+import { useTerminalCommand } from './terminal-commands'
+import { managementUnavailable } from './terminal-management'
+import { canCheckQuota } from './terminal-quota'
 import { terminalRow, terminalTip } from './terminal-vm'
 import { TerminalPower, TerminalToday } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
@@ -110,6 +114,7 @@ const BriefRow = memo(function BriefRow({
   const readOnly = actions.readOnly === true
   const action = allowedAction(vm, perms, readOnly)
   const native = terminalRow(vm)
+  const command = useTerminalCommand()
   const health = healthSummary(vm.health_24h)
   const today = vmTodayStats(vm)
   const occ = vmSessionOccupancy(vm)
@@ -189,7 +194,37 @@ const BriefRow = memo(function BriefRow({
             <OpenAiDegradationBadge vm={vm} compact />
           ) : null}
           <span className='ve-rest'>
-            {readOnly || native ? null : (
+            {readOnly ? null : native ? (
+              native.slot.mode !== 'native' ||
+              native.slot.management ===
+                undefined ? null : managementUnavailable(native.slot) ? (
+                <span className='text-xs text-destructive'>配置不可读</span>
+              ) : (
+                <>
+                  {expiry && expiry.tone !== 'muted' ? (
+                    <SubscriptionExpiryBadge
+                      vm={vm}
+                      now={now}
+                      compact
+                      onClick={
+                        command
+                          ? () => command('expiry', [native.slot])
+                          : undefined
+                      }
+                    />
+                  ) : null}
+                  <SupplierBadge
+                    vm={vm}
+                    compact
+                    onClick={
+                      command
+                        ? () => command('supplier', [native.slot])
+                        : undefined
+                    }
+                  />
+                </>
+              )
+            ) : (
               <>
                 <GeminiMockBadge vm={vm} compact />
                 {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
@@ -227,13 +262,43 @@ const BriefRow = memo(function BriefRow({
         ) : null}
       </div>
       <div className='quota'>
-        <QuotaSummary vm={vm} now={now} />
+        {native && command && !readOnly && canCheckQuota(native.slot) ? (
+          <div className='flex items-center gap-1'>
+            <div className='min-w-0 flex-1'>
+              <QuotaSummary vm={vm} now={now} />
+            </div>
+            <Button
+              type='button'
+              variant='ghost'
+              size='icon'
+              className='size-8 text-muted-foreground'
+              title='探测用量'
+              aria-label={'探测用量 ' + native.slot.name}
+              onClick={() => command('quota', [native.slot])}
+            >
+              <RefreshCw className='size-3.5' />
+            </Button>
+          </div>
+        ) : (
+          <QuotaSummary vm={vm} now={now} />
+        )}
       </div>
-      <div className='ve-health'>
+      <div
+        className='ve-health'
+        title={
+          native && vm.health_24h
+            ? (native.usage?.snapshot_ms ? '停机快照 · ' : '') +
+              '近 24h 成功 ' +
+              fmtNum(health.ok) +
+              ' / 总数 ' +
+              fmtNum(health.req)
+            : undefined
+        }
+      >
         <HealthPulse raw={vm.health_24h} />
         <div className='ve-two mt-1'>
           <span>
-            {native
+            {native && !vm.health_24h
               ? '未提供'
               : health.req
                 ? `${fmtNum(health.req)} 次`

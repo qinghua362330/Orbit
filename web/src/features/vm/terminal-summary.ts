@@ -1,5 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { terminalManagement } from './terminal-management'
 import {
   terminalModes,
   terminalPath,
@@ -71,14 +72,31 @@ export function isConversation(session: SessionState) {
 
 export type TerminalSummary = {
   today: TerminalCounters
+  /** 近 24 小时，从早到晚，每半小时记录成功和失败的实际请求数。 */
+  health_24h?: Array<[number, number]>
   sessions?: SessionState[]
   history?: TerminalHistory
   queue?: TerminalQueue
   snapshot_ms?: number
 }
 
+export function terminalHealth(usage?: TerminalSummary | null) {
+  const buckets = usage?.health_24h
+  if (!Array.isArray(buckets) || buckets.length !== 48) return undefined
+  let total = 0
+  for (const pair of buckets) {
+    if (!Array.isArray(pair) || pair.length !== 2) return undefined
+    for (const value of pair) {
+      if (!Number.isSafeInteger(value) || value < 0) return undefined
+      total += value
+    }
+  }
+  return Number.isSafeInteger(total) ? buckets : undefined
+}
+
 export function matchesTerminal(vm: TerminalSlot, text: string) {
   const q = text.trim().toLowerCase()
+  const note = terminalManagement(vm)
   return [
     vm.id,
     vm.name,
@@ -87,6 +105,8 @@ export function matchesTerminal(vm: TerminalSlot, text: string) {
     vm.cli,
     terminalRuntimeLabel(vm),
     vm.node_id,
+    note?.supplier,
+    note?.subscription_expires_at,
   ].some((field) => field?.toLowerCase().includes(q))
 }
 

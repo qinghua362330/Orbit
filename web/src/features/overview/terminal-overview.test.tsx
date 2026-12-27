@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Dashboard } from '@/types/panel-overview'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { quotaKey, type TerminalQuota } from '@/features/vm/terminal-quota'
 import type { TerminalSlot } from '@/features/vm/terminal-slots'
 import { terminalListKey } from '@/features/vm/terminal-slots'
 import { OverviewPage } from './index'
@@ -24,11 +25,16 @@ const vm: TerminalSlot = {
   cli: '2.1.357',
 }
 
-function overview(slots: TerminalSlot[], dashboard: Dashboard) {
+function overview(
+  slots: TerminalSlot[],
+  dashboard: Dashboard,
+  quota?: TerminalQuota
+) {
   const client = new QueryClient()
   client.setQueryData(['panel', 'me'], { role: 'admin', user: 'demo' })
   client.setQueryData(['panel', 'dashboard'], dashboard)
   client.setQueryData(terminalListKey, slots)
+  if (quota) client.setQueryData(quotaKey(slots[0]), quota)
   vi.stubGlobal('location', {
     origin: 'http://localhost',
     hostname: 'localhost',
@@ -82,6 +88,31 @@ describe('终端槽总览', () => {
       expect(html).toContain(value)
     expect(html).not.toContain('暂无有效凭证')
     expect(html).not.toContain('无凭证')
+  })
+  it('只用有效的原生槽缓存计算五小时最高用量，不把空缓存或过期数据当成 0%', () => {
+    const native: TerminalSlot = { ...vm, mode: 'native' }
+    const cached: TerminalQuota = {
+      status: 'ok',
+      checked_at_ms: Date.now(),
+      stale: false,
+      five_hour: { used_percentage: 43, resets_at: null },
+      seven_day: { used_percentage: 10, resets_at: null },
+      seven_day_sonnet: null,
+    }
+    const html = overview([native], {}, cached)
+    for (const label of [
+      '取有效读数中的最高值',
+      '探测用量',
+      '57%',
+      '90%',
+      '>43<small',
+    ])
+      expect(html).toContain(label)
+    const old = overview([native], {}, { ...cached, stale: true })
+    expect(old).toContain('上次剩余')
+    expect(old).toContain('请先探测原生槽用量')
+    expect(old).not.toContain('>43<small')
+    expect(overview([native], {})).toContain('请先探测原生槽用量')
   })
   it('无日志时不填 0% 命中率', () => {
     expect(overview([], {})).toContain('创建第一个终端槽位')

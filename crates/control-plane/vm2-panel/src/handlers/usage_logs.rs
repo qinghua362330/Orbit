@@ -796,7 +796,7 @@ pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
 }
 
 fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
-    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
+    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, via, vm_id, model, status, duration_ms, final_account_id, account_id";
     let (scoped, limit_ph) = if key_scope {
         (
             format!(
@@ -908,7 +908,7 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
         FROM flagged
       )
       SELECT a.sid, a.last_at, a.first_at, a.requests, a.tokens, a.cost, a.one_off,
-             r.session_id AS client_session_id, r.outbound_ids, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
+             r.session_id AS client_session_id, r.outbound_ids, r.user_id, r.api_key_id, r.via, r.vm_id, r.model, r.status, r.duration_ms,
              COALESCE(r.final_account_id, r.account_id) AS account,
              t.total AS _total, t.one_off_total AS _one_off_total
       FROM flagged a
@@ -922,7 +922,12 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
 
 /// `mapRawActiveSessionRow(r, names)`.
 fn map_active_session(r: &Value, names: &Names) -> Value {
-    let sv = logview::resolve_log_slot_view(r.get("vm_id"), r.get("account"), names);
+    let sv = logview::scoped_slot_view(
+        logview::is_terminal_log(r),
+        r.get("vm_id"),
+        r.get("account"),
+        names,
+    );
     let name_of = |k: &str, map: &std::collections::HashMap<String, String>| match r.get(k) {
         Some(v) if vm2_store::jscompat_local::truthy(v) => map
             .get(&to_js_string(v))
@@ -1006,8 +1011,16 @@ pub async fn active_sessions_base(
         &NameIds {
             user_ids: uniq_ids(rows.iter().map(|r| r.get("user_id"))),
             key_ids: uniq_ids(rows.iter().map(|r| r.get("api_key_id"))),
-            vm_ids: uniq_ids(rows.iter().map(|r| r.get("vm_id"))),
-            account_ids: uniq_ids(rows.iter().map(|r| r.get("account"))),
+            vm_ids: uniq_ids(
+                rows.iter()
+                    .filter(|r| !logview::is_terminal_log(r))
+                    .map(|r| r.get("vm_id")),
+            ),
+            account_ids: uniq_ids(
+                rows.iter()
+                    .filter(|r| !logview::is_terminal_log(r))
+                    .map(|r| r.get("account")),
+            ),
         },
     )
     .await
@@ -1226,4 +1239,36 @@ async fn overview(
         o.insert("inflight_count".into(), json!(inflight));
     }
     send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_log_active_session_respects_namespace_in_every_scope() {
+        for (owner, keys, key_scope) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let sql = active_sessions_sql(owner, keys, key_scope);
+            assert!(sql.contains("api_key_id, via, vm_id") && sql.contains("r.via"));
+        }
+        let mut names = Names::default();
+        names.vms.insert("slot5873".into(), "managed-name".into());
+        names
+            .accounts
+            .insert("account".into(), "managed@example.test".into());
+        let mut row = json!({"vm_id":"slot5873","account":"account","via":"terminal"});
+        let native = map_active_session(&row, &names);
+        assert_eq!(native["vmName"], "slot5873");
+        assert!(native["providerName"].is_null());
+        assert!(native["vmEmail"].is_null());
+        row["via"] = Value::Null;
+        let managed = map_active_session(&row, &names);
+        assert_eq!(managed["vmName"], "managed-name");
+        assert_eq!(managed["vmEmail"], "managed@example.test");
+    }
 }

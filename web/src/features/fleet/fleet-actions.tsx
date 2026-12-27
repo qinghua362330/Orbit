@@ -14,7 +14,6 @@ import {
 } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -23,24 +22,17 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import { isTerminalPanel, terminalListKey } from '@/features/vm/terminal-slots'
+import { terminalListKey } from '@/features/vm/terminal-slots'
 import type { FleetDialogKind } from './fleet-dialogs'
+import { fleetMode, probeFleet } from './terminal-probe'
 
 // 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
 const FleetDialogs = lazy(() =>
   import('./fleet-dialogs').then((m) => ({ default: m.FleetDialogs }))
 )
-
-type ProbeItem = {
-  vm_id?: string
-  id?: string
-  ok?: boolean
-  error?: unknown
-}
 
 function errorText(value: unknown): string {
   if (!value) return ''
@@ -77,7 +69,7 @@ async function invalidateFleet(qc: QueryClient) {
 }
 
 // 页头只观察已加载的清单。清单未返回时不可把终端槽交给传统批量接口。
-function useTerminalOnly(qc: QueryClient, onVmPage: boolean) {
+function useFleetMode(qc: QueryClient, onVmPage: boolean) {
   const subscribe = useCallback(
     (notify: () => void) =>
       qc.getQueryCache().subscribe((event) => {
@@ -85,18 +77,7 @@ function useTerminalOnly(qc: QueryClient, onVmPage: boolean) {
       }),
     [qc]
   )
-  const snapshot = () => {
-    if (!isTerminalPanel()) return false
-    const slots = qc.getQueryData(terminalListKey)
-    if (slots === null || (!onVmPage && !Array.isArray(slots))) return false
-    const regular =
-      qc.getQueryData(vmsListQueryOptions().queryKey)?.items ??
-      qc.getQueryData(dashboardQueryOptions().queryKey)?.vms
-    return (
-      !regular?.length &&
-      !qc.getQueryData(geminiInventoryOptions().queryKey)?.environments?.length
-    )
-  }
+  const snapshot = () => fleetMode(qc, onVmPage)
   return useSyncExternalStore(subscribe, snapshot, snapshot)
 }
 
@@ -109,7 +90,8 @@ export function FleetActions({
 } = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  const terminalOnly = useTerminalOnly(qc, isVmPage)
+  const mode = useFleetMode(qc, isVmPage)
+  const terminalOnly = mode !== 'legacy'
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
   const canManage = me.data?.role === 'admin'
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
@@ -125,13 +107,11 @@ export function FleetActions({
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
-    mutationFn: () =>
-      api<{ items?: ProbeItem[] }>('/api/panel/probe', {
-        method: 'POST',
-        body: JSON.stringify({ hop: true, force: true }),
-      }),
-    onSuccess: async (data) => {
-      const items = data.items || []
+    mutationFn: () => probeFleet(qc),
+    retry: false,
+    onSuccess: async ({ items, skipped, warnings }) => {
+      const omitted = skipped ? ` · 跳过 ${skipped} 个非原生或未运行的槽` : ''
+      const warning = warnings.length ? ` · ${warnings.join('，')}` : ''
       const ok = items.filter((x) => x && x.ok).length
       const failed = items.filter((x) => x && !x.ok)
       if (failed.length) {
@@ -142,22 +122,32 @@ export function FleetActions({
           )
           .join('；')
         toast.error(
-          `探测 ${ok}/${items.length} · 失败 ${failed.length}${reasons ? ` · ${reasons}` : ''}`
+          `探测 ${ok}/${items.length} · 失败 ${failed.length}${reasons ? ` · ${reasons}` : ''}${omitted}${warning}`
         )
+      } else if (warnings.length) {
+        toast.error(
+          items.length
+            ? `已探测 ${ok} 个槽${omitted}${warning}`
+            : warnings.join('，')
+        )
+      } else if (items.length) {
+        toast.success(`探测完成 ${ok}/${items.length}${omitted}`)
       } else {
-        toast.success(`探测完成 ${ok}/${items.length}`)
+        toast.info(`没有可探测的槽位${omitted}`)
       }
       await invalidateFleet(qc)
     },
     onError: (error: Error) => toast.error(error.message),
   })
   // 保留原菜单与快捷键顺序。终端槽没有传统内核，不调用原虚拟机的维护接口。
-  const extraActions: [string, boolean, () => void, string][] = [
+  const extraActions: [string, boolean, () => void, string | undefined][] = [
     [
       '额度探测',
       probe.isPending,
       () => probe.mutate(),
-      '请在 Claude Code 终端输入 /usage 查看订阅额度',
+      mode === 'inactive'
+        ? '仅运行中的原生 Claude Code 槽可读取 /usage 额度'
+        : undefined,
     ],
     [
       '全槽更新',
@@ -195,9 +185,9 @@ export function FleetActions({
               size='sm'
               className='hidden aria-disabled:cursor-help md:inline-flex'
               title={terminalOnly ? hint : undefined}
-              aria-disabled={terminalOnly || undefined}
+              aria-disabled={(terminalOnly && !!hint) || undefined}
               onClick={(e) => {
-                if (terminalOnly) {
+                if (terminalOnly && hint) {
                   toast.info(hint)
                   return
                 }
@@ -229,7 +219,7 @@ export function FleetActions({
                   disabled={pending}
                   title={terminalOnly ? hint : undefined}
                   onSelect={() => {
-                    if (terminalOnly) {
+                    if (terminalOnly && hint) {
                       toast.info(hint)
                       return
                     }

@@ -35,6 +35,7 @@ COPY --from=guest-base /etc/debian_version /tmp/guest-debian-version
 FROM guest-base AS guest
 COPY slot/archive.py slot/attach.py slot/bridge.py slot/browserlogin.py slot/contracts.py \
      slot/gateway.py slot/media.py slot/meter.py slot/mock_model.py slot/official.py \
+     slot/privacy.py slot/quota.py \
      slot/openai_compat.py slot/openai_input.py slot/openai_web.py slot/proxyenv.py slot/proxy_bridge.py slot/signin_browser.py \
      slot/runtime.py slot/schema.py slot/terminal.py slot/turn_options.py slot/kin-terminal-guest \
      /opt/orbit/

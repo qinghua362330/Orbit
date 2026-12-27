@@ -10,6 +10,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover'
+import { logSlotSource } from '@/features/vm/slot-route'
 import { LOG_FOCUS_RING, TooltipButton } from './log-cells'
 import {
   chainItemName,
@@ -89,9 +90,11 @@ function SingleAttempt({
 }) {
   const sticky = isStickySelectionReason(item?.selectionReason)
   const dot = providerDotClass(name)
-  const email =
-    item?.vmEmail || row.vmEmail || item?.providerName || row.providerName
-  const displayName = item?.vmDisplayName || row.vmDisplayName
+  const terminal = logSlotSource(row)
+  const email = terminal
+    ? null
+    : item?.vmEmail || row.vmEmail || item?.providerName || row.providerName
+  const displayName = terminal ? null : item?.vmDisplayName || row.vmDisplayName
   const rawVmId = item?.vmId || row.vmId
   return (
     <TooltipButton
@@ -383,7 +386,8 @@ export function ProviderCell({
                         ? ` · 第 ${attempts} 次尝试`
                         : ''}
                     </div>
-                    {row.providerName || live.accountId ? (
+                    {!logSlotSource(row) &&
+                    (row.providerName || live.accountId) ? (
                       <div className='text-[11px] opacity-80'>
                         账号：{row.providerName || live.accountId}
                       </div>

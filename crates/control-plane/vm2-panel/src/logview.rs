@@ -9,7 +9,7 @@
 //! `clientSessionIdOf` (protocol/log-fields.mjs:166) and `totalTokens` (usage-log-preds.mjs:27).
 
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use vm2_store::Store;
 use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, number_value, parse_date_ms, to_js_string, to_number, truthy,
@@ -393,6 +393,7 @@ pub fn lookup_slot<'a>(
 }
 
 /// `resolveLogSlotView(vmId, accountId, names)`.
+#[derive(Default)]
 pub struct SlotView {
     pub vm_code: Value,
     pub vm_email: Value,
@@ -403,6 +404,32 @@ pub struct SlotView {
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
+}
+
+// Terminal and managed inventories can contain the same VM ID. Only a
+// gateway marker or an immutable terminal key identifies the namespace.
+pub(crate) fn is_terminal_log(row: &Value) -> bool {
+    row.get("via").and_then(Value::as_str) == Some("terminal")
+        || row
+            .get("api_key_id")
+            .and_then(Value::as_str)
+            .and_then(crate::handlers::keys::terminal_slot_id)
+            .is_some()
+}
+
+pub(crate) fn scoped_slot_view(
+    terminal: bool,
+    vm_id: Option<&Value>,
+    account_id: Option<&Value>,
+    names: &Names,
+) -> SlotView {
+    if terminal {
+        return SlotView {
+            vm_name: vm_id.filter(|v| v.is_string()).cloned().unwrap_or_default(),
+            ..Default::default()
+        };
+    }
+    resolve_log_slot_view(vm_id, account_id, names)
 }
 
 pub fn resolve_log_slot_view(
@@ -910,8 +937,17 @@ pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
 
 /// `toProviderChainItem(r, names)`.
 pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
+    provider_chain_item(r, names, false)
+}
+
+fn provider_chain_item(r: &Value, names: &Names, terminal_request: bool) -> Value {
     let error_details = parse_error_details(r.get("error_details_json"));
-    let sv = resolve_log_slot_view(r.get("vm_id"), r.get("account_id"), names);
+    let sv = scoped_slot_view(
+        terminal_request || is_terminal_log(r),
+        r.get("vm_id"),
+        r.get("account_id"),
+        names,
+    );
     let upstream_type = match r.get("upstream_type") {
         Some(v) if !v.is_null() => v.clone(),
         _ => error_details
@@ -979,7 +1015,12 @@ pub fn to_usage_log_row(
     let actual_input = billed.max(from_live).max(from_attempt);
     let blocked = blocked_by(row);
     let error_details = parse_error_details(row.get("error_details"));
-    let sv = resolve_log_slot_view(row.get("vm_id"), Some(&account_id), names);
+    let sv = scoped_slot_view(
+        is_terminal_log(row),
+        row.get("vm_id"),
+        Some(&account_id),
+        names,
+    );
     let name_of = |k: &str, map: &HashMap<String, String>| -> Value {
         match row.get(k) {
             Some(v) if truthy(v) => map
@@ -1174,9 +1215,11 @@ pub fn hydrate_with_names(
                 .into_iter()
                 .filter(|a| attempt_within_row(a, row))
                 .collect();
+            // Attempts may lack their parent's via and API key columns.
+            let terminal = is_terminal_log(row);
             let chain: Vec<Value> = within
                 .iter()
-                .map(|a| to_provider_chain_item(a, names))
+                .map(|a| provider_chain_item(a, names, terminal))
                 .collect();
             let merged: &[Value] = match row.get("request_id").filter(|v| truthy(v)) {
                 Some(id) => continuations
@@ -1198,18 +1241,35 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
             _ => r.get("account_id").cloned(),
         }
     };
-    let accounts: Vec<Option<Value>> = rows
+    let terminal_requests: HashSet<&str> = rows
         .iter()
+        .filter(|r| is_terminal_log(r))
+        .filter_map(|r| r.get("request_id").and_then(Value::as_str))
+        .collect();
+    let managed_rows = rows.iter().filter(|r| !is_terminal_log(r));
+    let managed_attempts = attempts.iter().filter(|a| {
+        !is_terminal_log(a)
+            && !a
+                .get("request_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| terminal_requests.contains(id))
+    });
+    let accounts: Vec<Option<Value>> = managed_rows
+        .clone()
         .map(acc)
-        .chain(attempts.iter().map(|a| a.get("account_id").cloned()))
+        .chain(
+            managed_attempts
+                .clone()
+                .map(|a| a.get("account_id").cloned()),
+        )
         .collect();
     NameIds {
         user_ids: uniq_ids(rows.iter().map(|r| r.get("user_id"))),
         key_ids: uniq_ids(rows.iter().map(|r| r.get("api_key_id"))),
         vm_ids: uniq_ids(
-            rows.iter()
+            managed_rows
                 .map(|r| r.get("vm_id"))
-                .chain(attempts.iter().map(|a| a.get("vm_id"))),
+                .chain(managed_attempts.map(|a| a.get("vm_id"))),
         ),
         account_ids: uniq_ids(accounts.iter().map(|v| v.as_ref())),
     }
@@ -1218,6 +1278,63 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_log_keeps_managed_identity_out_of_receipts_and_attempts() {
+        let mut names = Names::default();
+        names.vms.insert("slot5873".into(), "managed-name".into());
+        names
+            .accounts
+            .insert("account".into(), "managed@example.test".into());
+        names.slots.insert(
+            "slot5873".into(),
+            SlotIdentity {
+                slot_id: "slot5873".into(),
+                raw_id: "slot5873".into(),
+                provider: "anthropic".into(),
+                slot_seq: 8,
+                slot_code: "vm-a-08".into(),
+                email: Some("managed@example.test".into()),
+                display_name: Some("managed-display".into()),
+                active: true,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+        );
+        let mut row = json!({
+            "request_id":"req-test", "created_at":"2026-12-20T00:00:01Z",
+            "vm_id":"slot5873", "final_account_id":"account", "via":"terminal",
+        });
+        let attempt = json!({
+            "request_id":"req-test", "started_at":"2026-12-20T00:00:00Z",
+            "vm_id":"slot5873", "account_id":"account",
+        });
+        let ids = page_name_ids(std::slice::from_ref(&row), std::slice::from_ref(&attempt));
+        assert!(ids.vm_ids.is_empty() && ids.account_ids.is_empty());
+
+        let mut managed = row.clone();
+        managed["request_id"] = json!("req-managed");
+        managed["via"] = json!("rust-kernel");
+        let logs = hydrate_with_names(&[row.clone(), managed], &[attempt], &names, &HashMap::new());
+        let native = &logs[0];
+        assert_eq!(native["vmName"], "slot5873");
+        assert_eq!(native["providerChain"][0]["vmName"], "slot5873");
+        for field in ["vmDisplayName", "vmCode", "vmEmail", "providerName"] {
+            assert!(native[field].is_null());
+            assert!(native["providerChain"][0][field].is_null());
+        }
+        assert!(!native.to_string().contains("managed"));
+        assert_eq!(logs[1]["vmName"], "managed-name");
+        assert_eq!(logs[1]["vmCode"], "vm-a-08");
+        assert_eq!(logs[1]["vmEmail"], "managed@example.test");
+
+        row["via"] = Value::Null;
+        row["api_key_id"] = json!("key_terminal_slot5873");
+        let by_key = to_usage_log_row(&row, &names, Vec::new(), &[], &[]);
+        assert_eq!(by_key["vmName"], "slot5873");
+        assert!(by_key["vmEmail"].is_null());
+        assert!(!by_key.to_string().contains("managed"));
+    }
 
     #[test]
     fn to_usage_log_row_projects_codex_degradation_and_special_setting() {

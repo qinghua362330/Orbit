@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+import privacy
+import quota
 from archive import Archive
 from browserlogin import Login, UNMANAGED
 from meter import UsageLedger
@@ -42,6 +44,7 @@ from schema import (
 from turn_options import OPTIONS
 
 MAX_SESSIONS = 128
+ADMIN_CONTROLS = frozenset({"/v1/telemetry", "/v1/quota"})
 # Two idle terminals cover two back-to-back new chats. Only the CLI's
 # initialize handshake is sent, never a user or model turn.
 STANDBY_TARGET = 2
@@ -49,6 +52,13 @@ STANDBY_TARGET = 2
 
 def _invalid_number(_):
     raise ValueError("Invalid JSON number")
+
+
+def _unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("Duplicate key")
+    return value
 
 
 def selectors(headers, owner):
@@ -285,10 +295,13 @@ class Gateway(ThreadingHTTPServer):
         # The owner's native Claude Code login runs in this guest's own browser
         # and lives in the guest HOME. Only one may be outstanding at a time.
         self.login_epoch = 0
+        self.control_lock = threading.Lock()
+        self.quota = quota.Cache()
         self.login = Login(
             official=official,
             expected_proxy=expected_proxy,
             on_confirmed=self._refresh_signed_in_standby,
+            on_account_change=self._refresh_signed_in_standby,
         )
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
@@ -596,8 +609,7 @@ class Gateway(ThreadingHTTPServer):
                 slot.cooling = self.retiring.pop(slot.id, None)
                 slot.reserved = preparing
                 slot.standby = standby
-                if standby:
-                    slot.login_epoch = self.login_epoch
+                slot.login_epoch = self.login_epoch
             slot.started = now
             slot.pending_echo = None
             if not slot.prefix:
@@ -680,11 +692,13 @@ class Gateway(ThreadingHTTPServer):
                         slot, "waiting_tool" if slot.pending else "ready"
                     )
             self.running.discard(slot)
-            if slot.standby and slot.login_epoch != self.login_epoch:
-                # A blank process was still initializing during sign-in.
-                self._retire(slot)
-                self._schedule_standby()
-                return
+            if slot.login_epoch != self.login_epoch:
+                if slot.standby:
+                    # A blank process was still initializing during sign-in.
+                    self._retire(slot)
+                    self._schedule_standby()
+                    return
+                self._cool_idle(slot)
             if slot.standby and self.mode == "live" and slot.discovered_models:
                 self.discovered_models = slot.discovered_models
             slot.warming = False
@@ -752,8 +766,17 @@ class Gateway(ThreadingHTTPServer):
             self.drop(slot)
             raise
 
+    def _cool_idle(self, slot):
+        # A pending tool must finish on its original process. Its history and
+        # session ID stay intact when the process is replaced after the turn.
+        if not slot.pending:
+            if slot.terminal and not slot.cooling:
+                slot.cooling = self.reaper.submit(slot.end_process)
+            slot.login_epoch = self.login_epoch
+
     def _refresh_signed_in_standby(self):
-        """After the CLI confirms, retire only blank automatic workers."""
+        """Replace idle native processes on account change, preserving history."""
+        self.quota.clear()
         with self.lock:
             if self.closing:
                 return
@@ -762,6 +785,10 @@ class Gateway(ThreadingHTTPServer):
             for slot in list(self.saved.values()):
                 if slot.standby and not slot.turns and not slot.pending:
                     self._retire(slot)
+                elif self.mode == "live":
+                    self._cool_idle(slot)
+                else:
+                    slot.login_epoch = self.login_epoch
             self.refresh_after = 0
             self._schedule_standby()
 
@@ -1056,22 +1083,96 @@ class Gateway(ThreadingHTTPServer):
         for s in stale:
             s.close()
 
+    def _fetch_quota(self):
+        # A nonblocking lease keeps an account switch and a privacy update
+        # from racing the read. The inference lock is never held for a probe.
+        if not self.control_lock.acquire(blocking=False):
+            return self.quota.read("busy")
+        try:
+            with self.login.lock:
+                if self.login.current is not None:
+                    return self.quota.read("busy")
+                self.login.check_ready()
+            # Even during a quota cooldown the terminal may have changed
+            # accounts. Verify with the official CLI before using a snapshot.
+            status = self.login.status(fresh=True)
+            if status.get("statusUnknown"):
+                return self.quota.clear("unavailable")
+            if not status.get("loggedIn"):
+                return self.quota.clear("signed_out")
+            env = self.login._base_env(self.login._proxy())
+            return self.quota.refresh(
+                lambda: quota.probe(self.official, self.login.home, env)
+            )
+        except Failure:
+            return self.quota.clear("unavailable")
+        finally:
+            self.control_lock.release()
+
+    def _update_privacy(self, data):
+        # Login callbacks take login.lock before the session lock too. Don't
+        # stop a turn or disconnect a tool in order to apply new settings.
+        if not self.control_lock.acquire(blocking=False):
+            raise Failure(409, "A slot control operation is in progress")
+        try:
+            with self.login.lock, self.lock:
+                if self.closing:
+                    raise Failure(503, "Stopping")
+                if (
+                    self.login.current is not None
+                    or any(not s.standby for s in self.running)
+                    or any(s.pending for s in self.saved.values())
+                ):
+                    raise Failure(409, "Finish the active request, tool or login first")
+                saved = privacy.write_policy(data, self.login.home)
+                # Blank workers already inside initialize retire on keep().
+                # Never discard session history just to replace the CLI.
+                self.login_epoch += 1
+                for slot in list(self.saved.values()):
+                    if slot.standby:
+                        self._retire(slot)
+                    else:
+                        self._cool_idle(slot)
+                self.refresh_after = 0
+                self._schedule_standby()
+                return saved
+        finally:
+            self.control_lock.release()
+
+    def admin_request(self, path, raw=None):
+        if self.mode != "live" or path not in ADMIN_CONTROLS:
+            raise Failure(404, "Control unavailable on this slot")
+        if raw is None:
+            if path == "/v1/telemetry":
+                return privacy.read_policy(self.login.home)
+            return self.quota.read()
+        try:
+            data = json.loads(
+                raw.decode("utf8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_invalid_number,
+            )
+        except (ValueError, RecursionError):
+            raise Failure(400, "Invalid control request") from None
+        if path == "/v1/telemetry":
+            return self._update_privacy(data)
+        if data != {}:
+            raise Failure(400, "Quota probes do not accept parameters")
+        return self._fetch_quota()
+
     def login_request(self, path, raw=None):
         """Only a native, single-owner guest may start a login."""
         if self.mode != "live":
             raise Failure(404, "Login is only available on native slots")
         if raw is None:
-            return self.login.state()
-
-        def unique_object(pairs):
-            data = dict(pairs)
-            if len(data) != len(pairs):
-                raise ValueError("Duplicate key")
-            return data
+            state = self.login.state()
+            if not state.get("loggedIn") and not state.get("statusUnknown"):
+                self.quota.clear()
+            return state
 
         try:
             body = json.loads(
-                raw, object_pairs_hook=unique_object, parse_constant=_invalid_number
+                raw, object_pairs_hook=_unique_object, parse_constant=_invalid_number
             )
         except (ValueError, RecursionError):
             raise Failure(400, "Invalid login request") from None
@@ -1082,7 +1183,14 @@ class Gateway(ThreadingHTTPServer):
                 or (set(body) == {"email", "browser"} and body["browser"] is True),
                 "Provide the account email",
             )
-            return self.login.start(body["email"], browser="browser" in body)
+            if not self.control_lock.acquire(blocking=False):
+                raise Failure(409, "A slot control operation is in progress")
+            try:
+                result = self.login.start(body["email"], browser="browser" in body)
+                self.quota.clear()
+                return result
+            finally:
+                self.control_lock.release()
         if path == "/v1/login/cancel":
             check(set(body) == {"attempt"}, "Invalid cancellation")
             return self.login.cancel(body["attempt"])
@@ -1260,10 +1368,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 return self.send_data({"status": "ok", "mode": self.server.mode})
             owner = self.auth()
+            if path in ADMIN_CONTROLS:
+                self.check_admin_target(path)
+                return self.send_data(self.server.admin_request(path))
             if path == "/v1/login":
                 # Whether a login is pending, the URL the owner must open and
                 # what the official CLI itself reports for this guest HOME.
-                check(self.path == path, "Unexpected login query")
+                self.check_admin_target(path)
                 return self.send_data(self.server.login_request(path))
             if path in ("/v1/usage", "/v1/overview"):
                 params = parse_qs(self.path.partition("?")[2])
@@ -1282,6 +1393,7 @@ class Handler(BaseHTTPRequestHandler):
                         session=params.get("session", [None])[0],
                         since_ms=since,
                         request_id=params.get("request_id", [None])[0],
+                        health=path == "/v1/overview",
                     )
                     report["record_errors"] = self.server.meter_errors
                     if path == "/v1/overview":
@@ -1325,6 +1437,13 @@ class Handler(BaseHTTPRequestHandler):
         except Failure as e:
             self.error(e.code, str(e))
 
+    def check_admin_target(self, path):
+        if self.path != path or any(
+            h in self.headers
+            for h in ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID")
+        ):
+            raise Failure(400, "Unexpected control query or session selector")
+
     def do_DELETE(self):
         try:
             owner = self.auth()
@@ -1343,7 +1462,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             owner = self.auth()
             path = self.path.partition("?")[0]
-            if path not in (
+            if path not in ADMIN_CONTROLS and path not in (
                 "/v1/messages",
                 "/v1/chat/completions",
                 "/v1/responses",
@@ -1359,10 +1478,19 @@ class Handler(BaseHTTPRequestHandler):
                 and len(self.headers.get_all("Content-Length", [])) == 1,
                 "Single Content-Length required",
             )
+            if path in ADMIN_CONTROLS:
+                self.check_admin_target(path)
+                size = int(self.headers["Content-Length"])
+                if not 0 < size <= 4096:
+                    raise Failure(413 if size else 400, "Invalid control request size")
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise Failure(400, "Incomplete control request")
+                return self.send_data(self.server.admin_request(path, raw))
             if path in ("/v1/login", "/v1/login/code", "/v1/login/cancel"):
                 # A login is never an inference request: no selector, no slot,
                 # no prewarmed terminal and no metering.
-                check(self.path == path, "Unexpected login query")
+                self.check_admin_target(path)
                 size = int(self.headers.get("Content-Length", "0"))
                 check(size > 0, "Missing login request")
                 if size > (32768 if path == "/v1/login/code" else 4096):

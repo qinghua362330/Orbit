@@ -10,6 +10,7 @@ import {
 } from '@/lib/vm-status'
 import { fableRow } from '@/features/vm/usage-meter'
 import { degradationKey } from './openai-degradation-state'
+import { quotaWindows } from './terminal-quota'
 import { terminalRow } from './terminal-vm'
 
 /**
@@ -153,7 +154,8 @@ export function leftPct(used: number): number {
 
 /** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
-  if (terminalRow(vm)) return []
+  const terminal = terminalRow(vm)
+  if (terminal) return quotaWindows(terminal.slot, terminal.quota, now)
   if (vm.gemini?.auth_method === 'api_key') return []
   const codex = isCodexVm(vm) ? vm.codex_usage : undefined
   const mode = codexWindowMode(vm)

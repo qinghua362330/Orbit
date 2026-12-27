@@ -23,6 +23,7 @@ from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, THOUGHT_BLOCKS, json_chunks
 from turn_options import PREFIX, bridge_name, encode
 
 import contracts
+import privacy
 from terminal import Terminal
 
 HERE = Path(__file__).resolve().parent
@@ -169,6 +170,7 @@ class Slot:
         self.process_tokens = None
         self.cooling = None
         self.process_profile = None
+        self.process_privacy = None
         self.process_extra = ""
         self.process_short_cache = False
         self.legacy_cache = False
@@ -200,16 +202,24 @@ class Slot:
                 self.tmp.cleanup()
                 raise
 
+    @property
+    def privacy_revision(self):
+        return self.process_privacy["revision"] if self.process_privacy else None
+
     def launch(self, req, base_url, timeout, deepseek_key=None):
         self.resuming = False
         if self.cooling:
             self.cooling.result()
             self.cooling = None
+        # Use a single snapshot for reuse and launch. A changed policy applies
+        # on the next user turn, never mid-delivery of a pending tool result.
+        policy = None if base_url or deepseek_key else privacy.launch_policy()
         if self.terminal:
             if (
                 self.terminal.process.poll() is None
                 and req.tokens == self.process_tokens
                 and req.profile == self.process_profile
+                and policy == self.process_privacy
                 and time.monotonic() < self.warm_until
             ):
                 self.reused = True
@@ -235,12 +245,14 @@ class Slot:
             "XDG_CACHE_HOME": str(self.scratch / "cache"),
             "TERM": "xterm-256color",
             "DISABLE_AUTOUPDATER": "1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "ENABLE_TOOL_SEARCH": "false",
             "LANG": "en_US.UTF-8",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(req.tokens),
         }
-        if base_url or deepseek_key:
+        if policy is not None:
+            env = privacy.apply_policy(env, policy)
+        else:
+            env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             if self.archive and not self.resuming:
                 (self.root / "config").mkdir(mode=0o700, exist_ok=True)
                 self.archive.verify_workspace(self.owner, self.id)
@@ -362,6 +374,7 @@ class Slot:
             self.cli_idle = False
             self.process_tokens = req.tokens
             self.process_profile = req.profile
+            self.process_privacy = policy
             self.process_extra = env.get("CLAUDE_CODE_EXTRA_BODY", "")
             self.process_short_cache = req.short_cache
             proc = self.terminal.process
@@ -547,6 +560,7 @@ class Slot:
             if self.terminal:
                 self.terminal.close(idle=self.cli_idle and not self.pending)
                 self.terminal = None
+                self.process_privacy = None
                 with contextlib.suppress(ValueError):
                     self.events.close()
                 self.events = None

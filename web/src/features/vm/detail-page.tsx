@@ -109,6 +109,8 @@ import {
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
+import { needsSlotLookup, type SlotSource } from './slot-route'
+import { SlotRouteDetail } from './slot-route-detail'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
@@ -124,10 +126,19 @@ type VmJob = {
 }
 
 /** 页签留在外层：切槽位时主体按 id 重挂清掉上一个槽的输入，但停在同一页签。 */
-export function VmDetailPage() {
+export function VmDetailPage({ source }: { source?: SlotSource } = {}) {
   const { id } = useParams({ from: '/_authenticated/vm/$id' })
   const [tab, setTab] = useState('overview')
-  return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
+  const managed = (
+    <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
+  )
+  return needsSlotLookup(id, source) ? (
+    <SlotRouteDetail key={id} id={id} source={source}>
+      {managed}
+    </SlotRouteDetail>
+  ) : (
+    managed
+  )
 }
 
 const SeedPolicyCard = lazy(() =>

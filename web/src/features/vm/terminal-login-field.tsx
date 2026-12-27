@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Copy, ExternalLink, SquareTerminal } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
@@ -17,6 +18,7 @@ import {
   type LoginMode,
   type TerminalLoginState,
 } from './terminal-login-session'
+import { discardTerminalQuota } from './terminal-quota'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
 
 export type {
@@ -227,8 +229,12 @@ type LoginPanelProps = {
 }
 
 function LoginPanel({ vm, initialOpen, onShowTerminal }: LoginPanelProps) {
+  const client = useQueryClient()
   const [session] = useState(
-    () => new TerminalLoginSession(terminalPath(vm.id) + '/login')
+    () =>
+      new TerminalLoginSession(terminalPath(vm.id) + '/login', () =>
+        discardTerminalQuota(client, vm)
+      )
   )
   const [view, setView] = useState(session.view)
   const { expanded, pending, current, selected, error, unavailable } = view

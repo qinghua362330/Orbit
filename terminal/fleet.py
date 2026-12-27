@@ -1,6 +1,7 @@
-"""Local VZ instances. Only registry keys and slot names persist on the host."""
+"""Local slot registry, private host metadata and VM lifecycle."""
 
 import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date
 from pathlib import Path
 
 import offline
@@ -29,6 +31,9 @@ LOCAL_KEY = re.compile(r"slot-[A-Za-z0-9_-]{43}")
 PROXY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PROXY_URL = re.compile(r"(?:socks5h|socks5|http)://[!-~]{4,2040}")
 PROXY_EXPECT = re.compile(r"[0-9A-Fa-f:.]{0,45}")
+MANAGEMENT_LIMIT = 4096
+_MANAGEMENT_DEFAULT = {"revision": 0, "supplier": None, "subscription_expires_at": None}
+_MANAGEMENT_MAX = 2**53 - 1
 
 
 def local_egress_id(proxy_id):
@@ -94,7 +99,7 @@ def private_directory(path):
         raise Invalid(500, "控制台目录必须归当前用户所有，权限为 700。")
 
 
-def private_text(path):
+def private_text(path, *, max_bytes=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf8") as f:
         st = os.fstat(fd)
@@ -103,19 +108,101 @@ def private_text(path):
             or st.st_uid != os.getuid()
             or st.st_nlink != 1
             or st.st_mode & 0o077
+            or (max_bytes is not None and st.st_size > max_bytes)
         ):
             raise Invalid(500, "控制台文件必须为私有文件。")
-        return f.read(4_000_000)
+        return f.read(max_bytes or 4_000_000)
 
 
 def write_private(path, data):
     partial = path.with_suffix("." + secrets.token_hex(8))
     fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf8") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(partial, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(partial, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            partial.unlink()
+        raise
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Invalid(400, "控制请求包含重复字段。")
+    return result
+
+
+def _management_record(value):
+    if (
+        not isinstance(value, dict)
+        or value.keys() != _MANAGEMENT_DEFAULT.keys()
+        or type(value["revision"]) is not int
+        or not 0 <= value["revision"] <= _MANAGEMENT_MAX
+    ):
+        raise Invalid(400, "请提交完整的管理备注和有效的版本。")
+    supplier = value["supplier"]
+    if supplier is not None and not (
+        isinstance(supplier, str)
+        and 1 <= len(supplier) <= 64
+        and supplier.strip() == supplier
+        and supplier.isprintable()
+    ):
+        raise Invalid(400, "供应商必须是 1 至 64 个可打印字符，且首尾不能有空白。")
+    expires = value["subscription_expires_at"]
+    if expires is not None:
+        try:
+            if not isinstance(expires, str) or not re.fullmatch(
+                r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", expires
+            ):
+                raise ValueError
+            date.fromisoformat(expires)
+        except ValueError:
+            raise Invalid(400, "请填写 2000 至 2099 年的有效订阅到期日。") from None
+    return value.copy()
+
+
+@contextlib.contextmanager
+def _management_lock(directory, *, write=False):
+    # Lock the stable directory, not a file replaced on each revision. The
+    # list takes one shared lock for all slots, including during worker swaps.
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OSError
+            flags = (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB
+            deadline = time.monotonic() + 0.45
+            while True:
+                try:
+                    fcntl.flock(fd, flags)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.005)
+            yield fd
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Invalid(503, "暂时无法安全读写槽位管理备注。") from None
+
+
+def _read_management(path):
+    try:
+        raw = private_text(path, max_bytes=MANAGEMENT_LIMIT)
+        value = _management_record(json.loads(raw, object_pairs_hook=unique_fields))
+        if not value["revision"]:  # Version zero only denotes a missing sidecar.
+            raise ValueError
+        return value
+    except FileNotFoundError:
+        return _MANAGEMENT_DEFAULT.copy()
+    except (OSError, Invalid, ValueError, RecursionError):
+        raise Invalid(503, "槽位管理备注不可读，请检查文件及权限。") from None
 
 
 def free_port():
@@ -228,9 +315,11 @@ class Machine:
     def __init__(self, spec, installer, directory=None):
         self.spec = spec
         self.snapshot = None
+        self.management_file = None
         if directory is not None:
             tag = hashlib.sha256(spec["key"].encode()).hexdigest()[:24]
             self.snapshot = directory / f"usage-{tag}.json"
+            self.management_file = directory / f"management-{spec['id']}-{tag}.json"
         self.installer = installer
         self.lock = threading.RLock()
         self.idle = threading.Condition(self.lock)
@@ -765,6 +854,38 @@ class Fleet:
     def public(self):
         with self.lock:
             return [m.public() for m in self.machines.values()]
+
+    def admin_slots(self):
+        # Never attach administrative notes to spec, Machine.public or guest API.
+        with self.lock:
+            machines = list(self.machines.values())
+        rows = [m.public() for m in machines]
+        native = [(r, m) for r, m in zip(rows, machines) if r["mode"] == "native"]
+        if native:
+            for row, _ in native:
+                row["management"] = None  # Unreadable is distinct from never set.
+            with contextlib.suppress(Invalid), _management_lock(self.directory):
+                for row, machine in native:
+                    with contextlib.suppress(Invalid):
+                        row["management"] = _read_management(machine.management_file)
+        return rows
+
+    def set_management(self, machine, value):
+        if machine.spec["mode"] != "native":
+            raise Invalid(400, "仅原生槽位支持管理备注。")
+        record = _management_record(value)
+        with _management_lock(self.directory, write=True) as fd, self.lock:
+            if self.closed or self.machines.get(machine.spec["id"]) is not machine:
+                raise Invalid(409, "槽位已变更，请刷新后重试。")
+            path = machine.management_file
+            if record["revision"] != _read_management(path)["revision"]:
+                raise Invalid(409, "槽位管理备注已更新，请刷新后重试。")
+            if record["revision"] == _MANAGEMENT_MAX:
+                raise Invalid(409, "槽位管理备注版本已达上限。")
+            record["revision"] += 1
+            write_private(path, json.dumps(record, ensure_ascii=False))
+            os.fsync(fd)
+        return record
 
     def close(self):
         with self.lock:

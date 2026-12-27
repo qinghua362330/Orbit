@@ -6,7 +6,13 @@ import { ModelDisplayWithRedirect } from '../log-cells'
 import { SummaryTab } from './summary-tab'
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+  Link: ({
+    children,
+    search,
+  }: {
+    children?: React.ReactNode
+    search?: { source?: string }
+  }) => <a data-source={search?.source}>{children}</a>,
 }))
 
 function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
@@ -89,6 +95,32 @@ function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
     ...overrides,
   }
 }
+
+describe('原生槽日志', () => {
+  it('只显示原生编号，链接带来源，编号冲突时不显示错误的托管槽账号或链接', () => {
+    const view = (keyId: string) =>
+      renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab
+            scrollToRedirect={false}
+            row={baseRow({
+              via: 'terminal',
+              vmId: 'slot5873',
+              keyId,
+              vmName: '同名的其他虚拟机',
+              vmEmail: 'other@example.test',
+              vmCode: 'vm-a-08',
+            })}
+          />
+        </TooltipProvider>
+      )
+    const html = view('key_terminal_slot5873')
+    expect(html).toContain('<a data-source="terminal">slot5873</a>')
+    expect(html).not.toContain('vm-a-08')
+    expect(html).not.toContain('other@example.test')
+    expect(view('key_terminal_slot2')).not.toContain('<a')
+  })
+})
 
 describe('SummaryTab structured error diagnostics (#1845)', () => {
   it('shows locked image counts and the reason when reported usage is incomplete', () => {
