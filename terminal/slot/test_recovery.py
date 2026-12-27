@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mock_model
+import runtime
 from gateway import Handler, start_gateway
 from runtime import Failure
 from schema import digest
@@ -84,6 +85,58 @@ class RecoveryTests(unittest.TestCase):
             sid=sid,
             status=status,
         )
+
+    def test_legacy_cache_breakpoints_survive_resume_without_new_conflicts(self):
+        terminal = runtime.Terminal
+
+        def force_default(cmd, cwd, env, **kwargs):
+            env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = default
+            return terminal(cmd, cwd, env, **kwargs)
+
+        self.enterContext(patch.object(runtime, "Terminal", force_default))
+        for old, default_after in (("1h", "5m"), ("5m", "1h")):
+            # The loopback fixture retains explicit user blocks, like an
+            # older native workspace. The mock and HOME stay isolated.
+            self.restart()
+            default = old
+            marker = {"type": "ephemeral", "ttl": old}
+            self.send([{"type": "text", "text": "old turn", "cache_control": marker}])
+            sid = self.sid
+            default = default_after
+            for i in range(3):
+                if i != 1:
+                    self.restart()
+                    self.g.mode = self.g.archive.mode = "live"
+                reply = self.send(
+                    "history?",
+                    sid=sid,
+                    **({"cache_control": marker} if i == 1 else {}),
+                )
+                self.assertIn("old turn", text_of(reply))
+                wire = self.calls.call_args.args[0]
+                self.assertEqual(wire["cache_control"]["ttl"], "5m")
+                self.assertFalse(any("cache_control" in t for t in wire["system"]))
+                self.assertEqual(
+                    [
+                        b["cache_control"]
+                        for m in wire["messages"]
+                        if isinstance(m["content"], list)
+                        for b in m["content"]
+                        if "cache_control" in b
+                    ],
+                    [marker],
+                )
+        self.assertEqual(self.calls.call_count, 8)
+
+    def test_native_cache_owner_persists_after_gateway_restart(self):
+        self.g.mode = self.g.archive.mode = "live"
+        self.send("native")
+        sid = self.sid
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        self.assertIn("native", text_of(self.send("history?", sid=sid)))
+        self.assertFalse(self.g.saved[sid].legacy_cache)
+        self.assertNotIn("cache_control", self.calls.call_args.args[0])
 
     def test_large_system_blocks_reach_cli_on_first_turn_and_cold_resume(self):
         first = "system-only start\n" + "测试🌍" * 14_000

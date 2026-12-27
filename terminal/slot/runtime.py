@@ -19,7 +19,7 @@ from bridge import publish
 from official import CLI_PATH, IntegrityError
 from proxyenv import apply as apply_proxy
 from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, json_chunks
-from turn_options import PREFIX, bridge_name
+from turn_options import PREFIX, bridge_name, encode
 
 import contracts
 from terminal import Terminal
@@ -129,6 +129,7 @@ class Slot:
         self.process_profile = None
         self.process_extra = ""
         self.process_short_cache = False
+        self.legacy_cache = False
         self.config_request = None
         self.name = ""
         self.response_id = None
@@ -219,8 +220,11 @@ class Slot:
                 MAX_THINKING_TOKENS="0",
                 CLAUDE_CODE_MAX_RETRIES="0",
             )
-        if req.extra and len(req.extra.encode()) <= MAX_LAUNCH_EXTRA:
-            env["CLAUDE_CODE_EXTRA_BODY"] = req.extra
+        extra = self.turn_extra(req)
+        if extra and len(extra.encode()) <= MAX_LAUNCH_EXTRA:
+            env["CLAUDE_CODE_EXTRA_BODY"] = extra
+        if self.legacy_cache:
+            env["DISABLE_PROMPT_CACHING"] = "1"
         if req.short_cache:
             env["FORCE_PROMPT_CACHING_5M"] = "1"
         # A slot with a bound egress proxy must leave only through it. The
@@ -326,10 +330,21 @@ class Slot:
             self.configure_turn(req)
             self.feed(proc, req.prompt)
 
+    def turn_extra(self, req):
+        if not self.legacy_cache:
+            return req.extra
+        # Older CLI transcripts can contain a caller's 5m or 1h block.
+        # A new system breakpoint could conflict with either. Use a single
+        # automatic trailing 5m breakpoint, which never enters the transcript.
+        extra = json.loads(req.extra or "{}")
+        extra["cache_control"] = {"type": "ephemeral", "ttl": "5m"}
+        return encode(extra)
+
     def configure_turn(self, req, *, followup=None):
         """Switch only validated, per-turn model fields, never arbitrary CLI settings."""
+        extra = self.turn_extra(req)
         change_ttl = req.short_cache != self.process_short_cache
-        if req.extra == self.process_extra and not change_ttl and not followup:
+        if extra == self.process_extra and not change_ttl and not followup:
             return
         # Waiting on the CLI acknowledgement is essential while an MCP tool is
         # pending. Publishing the result first could reapply a previous force
@@ -342,7 +357,7 @@ class Slot:
             # MCP output. Queue it while the tool is paused. The following
             # control reply confirms the CLI consumed stdin before we unblock it.
             queued = [self.user_event(followup)] if followup else []
-            env = {"CLAUDE_CODE_EXTRA_BODY": req.extra or "{}"}
+            env = {"CLAUDE_CODE_EXTRA_BODY": extra or "{}"}
             if change_ttl:
                 env["FORCE_PROMPT_CACHING_5M"] = "1" if req.short_cache else "0"
             self.write(
@@ -359,7 +374,7 @@ class Slot:
             )
             if next(self.events)["type"] != "configured":
                 raise upstream("Claude Code did not accept the turn options")
-            self.process_extra = req.extra
+            self.process_extra = extra
             self.process_short_cache = req.short_cache
         finally:
             self.config_request = None

@@ -78,6 +78,9 @@ _BROKEN = (
 _PROCESSES = ("running", "waiting_tool", "delivering")
 _SELECT = "SELECT * FROM conversations WHERE owner=? AND id=?"
 _ERROR = "History storage unavailable. No inference has been retried."
+# Only new private workspaces get this empty marker. Older workspaces can
+# contain either TTL in a CLI transcript that Orbit must not read or edit.
+_CLI_CACHE = ".orbit-cli-cache-v1"
 
 
 def _tag(owner):
@@ -284,7 +287,10 @@ class Archive:
 
     @_storage
     def new_workspace(self, owner, sid):
-        return self._workspace(owner, sid, create=True)
+        path = self._workspace(owner, sid, create=True)
+        if self.mode == "live":
+            (path / _CLI_CACHE).touch(mode=0o600, exist_ok=False)
+        return path
 
     def verify_workspace(self, owner, sid):
         try:
@@ -342,6 +348,18 @@ class Archive:
             )
             raise
         slot.id = row["id"]
+        if self.mode == "live":
+            try:
+                marker = (slot.root / _CLI_CACHE).lstat()
+            except FileNotFoundError:
+                slot.legacy_cache = True
+            else:
+                slot.legacy_cache = not (
+                    stat.S_ISREG(marker.st_mode)
+                    and marker.st_uid == os.getuid()
+                    and marker.st_size == 0
+                    and marker.st_nlink == 1
+                )
         slot.version = row["version"]
         slot.phase = "ready"
         slot.name = row["name"]

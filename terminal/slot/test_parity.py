@@ -415,6 +415,35 @@ class InstalledCLI(unittest.TestCase):
             self.assertLessEqual(len(ttl), 4)
             self.assertEqual(set(ttl), {marker.get("ttl", "5m")})
 
+    def test_native_tool_return_changes_cache_policy_once(self):
+        self.enterContext(patch.object(self.server, "mode", "live"))
+        first = req(
+            "lookup",
+            tools=[TOOL],
+            tool_choice=CHOICE,
+            cache_control={"type": "ephemeral", "ttl": "1h"},
+        )
+        sid, message = self.call(first)
+        pid = self.server.saved[sid].terminal.process.pid
+        call = message["content"][0]
+        self.assertEqual(call["name"], "lookup")
+        result = {"type": "tool_result", "tool_use_id": call["id"], "content": "done"}
+        follow = {
+            "type": "text",
+            "text": "explain",
+            "cache_control": {"type": "ephemeral"},
+        }
+        self.call(req([result, follow], tools=[TOOL]), sid=sid)
+        sent = self.sent()
+        self.assertNotIn("cache_control", sent)
+        self.assertTrue(self.server.saved[sid].process_short_cache)
+        self.assertEqual(json.dumps(sent["messages"]).count("explain"), 1)
+        self.assertEqual(json.dumps(sent["messages"]).count('"tool_use_id"'), 1)
+        self.call(req("normal", tools=[TOOL]), sid=sid)
+        self.assertFalse(self.server.saved[sid].process_short_cache)
+        self.assertEqual(self.server.saved[sid].terminal.process.pid, pid)
+        self.assertEqual(self.wire.call_count, 3)
+
     def test_cli_invalid_request_stays_400_without_provider_text(self):
         def reject(handler):
             handler.rfile.read(int(handler.headers["Content-Length"]))
