@@ -289,33 +289,58 @@ def plain_conversation(route, model, profile):
     return route in INFERENCE_PATHS and profile == session_profile(model)
 
 
-def _alma_followup(message, results):
-    """Recognize a separate Alma user message, before merging text blocks.
+_SENT_AT = re.compile(r"\[Message sent-at: [^\[\]\r\n]{1,512}\]\Z")
+_THREAD = re.compile(
+    r"THREAD ID - Your current thread ID is: ([\w-]{1,128})\.", re.ASCII
+)
 
-    This identifies a new question, not an authorization signal. A tool
-    handoff must still match the original owner and timed-out transcript.
+
+def _alma_followup(message, results):
+    """Extract only the last complete Alma question after a failed handoff.
+
+    Check the raw block boundaries before normalize() joins text. The archive
+    still verifies the owner, profile, full history and timeout separately.
     """
-    if message.get("role") != "user":
-        return False
     parts = message.get("content")
-    if not isinstance(parts, list) or len(parts) != len(results) + 2:
-        return False
-    if any(v["type"] != "tool_result" for v in parts[:-2]):
-        return False
-    if {v["tool_use_id"] for v in parts[:-2]} != results.keys():
-        return False
-    context, question = parts[-2:]
-    if context.get("type") != "text" or question.get("type") != "text":
-        return False
-    meta = context["text"]
-    text = question["text"].strip()
-    return (
-        meta.startswith("[Context: <reminder>Authoritative Local DateTime:")
-        and "THREAD ID - Your current thread ID is:" in meta
-        and "[Message sent-at: " in meta
-        and bool(text)
-        and not text.startswith(("<system-reminder>", "[Context:"))
-    )
+    if message.get("role") != "user" or not isinstance(parts, list):
+        return None
+    i = len(results)
+    if i + 2 > len(parts) or any(b["type"] != "tool_result" for b in parts[:i]):
+        return None
+    if {b["tool_use_id"] for b in parts[:i]} != results.keys():
+        return None
+    if any(b["type"] != "text" for b in parts[i:]):
+        return None
+    thread = None
+    while i < len(parts):
+        start = i
+        context = parts[i]["text"]
+        if not context.startswith("[Context: <reminder>Authoritative Local DateTime:"):
+            return None
+        match = _THREAD.search(context)
+        if not match or (thread is not None and match[1] != thread):
+            return None
+        thread = match[1]
+        i += 1
+        # With memory enabled Alma prepends the context to its memory block
+        # instead of the timestamp. The latter then occupies its own block.
+        if "]\n\n## " in context and i < len(parts) and _SENT_AT.fullmatch(
+            parts[i]["text"]
+        ):
+            i += 1
+        elif not _SENT_AT.search(context):
+            return None
+        if i >= len(parts):
+            return None
+        question = parts[i]["text"].strip()
+        if not question or question.startswith(
+            ("<system-reminder>", "[Context:", "[Message sent-at:")
+        ):
+            return None
+        i += 1
+    # Earlier unanswered questions stay in the client history digest. Never
+    # replay their instructions as a new request to the terminal.
+    return [{"type": "text", "text": text(parts[start:])}]
 
 
 class Request:
@@ -338,7 +363,7 @@ class Request:
         self.echo_prefix = None
         self.tool_echo = None
         self.joined_last_user = False
-        self.new_after_results = False
+        self.timeout_prompt = None
         check(isinstance(b, dict), "Expected JSON object")
         original = b
         unknown = (
@@ -512,14 +537,16 @@ class Request:
                     "isError": k["is_error"],
                 }
             self.prompt = followup or None
-            self.new_after_results = (
+            if (
                 native_cache
                 and len(messages) >= 3
-                and bool(followup)
+                and followup
                 and self.results.keys()
                 == {v["id"] for v in messages[-2]["content"] if v["type"] == "tool_use"}
-                and _alma_followup(original["messages"][-1], self.results)
-            )
+            ):
+                self.timeout_prompt = _alma_followup(
+                    original["messages"][-1], self.results
+                )
         else:
             if all(v["type"] == "text" and len(v) == 2 for v in last):
                 self.prompt = text(last)

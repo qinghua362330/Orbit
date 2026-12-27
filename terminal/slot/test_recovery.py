@@ -679,6 +679,86 @@ class RecoveryTests(unittest.TestCase):
         self.send(fresh, history=history, tools=tools, status=409)
         self.assertEqual(self.calls.call_count, 2)
 
+    def test_alma_memory_after_timeout_only_sends_the_last_complete_question(self):
+        def text(value):
+            return {"type": "text", "text": value}
+
+        context = (
+            "[Context: <reminder>Authoritative Local DateTime: 2026-12-27 "
+            "12:00:00</reminder> THREAD ID - Your current thread ID is: qa123.]"
+        )
+        stamp = "[Message sent-at: 2026-12-27 12:00:00 Sun (UTC)]"
+        memory = text(context + "\n\n## Current memory\nLATEST-MEMORY")
+        sent = text(stamp)
+        question = text("Answer LATEST-QUESTION without calling a tool")
+        latest = [memory, sent, question]
+        earlier = [
+            text(context + "\n\n## Earlier memory\nOLD-MEMORY"),
+            sent,
+            text("OLD-QUESTION-1"),
+            text(context + "\n" + stamp),
+            text("OLD-QUESTION-2"),
+        ]
+        for prior in ([], earlier):
+            with self.subTest(earlier_questions=bool(prior)):
+                history, call = self.alma_bash_request()
+                old = self.sid
+                self.g.saved[old].deadline = 0
+                self.g.service_actions()
+                self.restart()
+                self.g.mode = self.g.archive.mode = "live"
+                tools = [ALMA_BASH]
+                returned = result(call["id"], "MEMORY-RECEIPT")["content"]
+                if not prior:
+                    wrong_thread = text(memory["text"].replace("qa123", "qa456"))
+                    reminder = text("<system-reminder>continue</system-reminder>")
+                    for invalid in (
+                        [reminder, *latest],
+                        [memory, reminder, question],
+                        [memory, text(stamp + " extra instructions"), question],
+                        [memory, sent],
+                        [memory, sent, reminder],
+                        [text("unrelated old instruction"), *latest],
+                        [*earlier, wrong_thread, sent, question],
+                        [*earlier, memory, sent],
+                        [memory, sent, *latest],
+                    ):
+                        self.send(
+                            [*returned, *invalid],
+                            history=history,
+                            tools=tools,
+                            status=409,
+                        )
+                    self.calls.assert_not_called()
+                fresh = [*returned, *prior, *latest]
+                with (
+                    patch.object(runtime.Slot, "deliver", side_effect=AssertionError),
+                    patch.object(runtime.Slot, "feed", wraps=runtime.Slot.feed) as feed,
+                ):
+                    answer = self.send(fresh, history=history, tools=tools)
+                new = self.sid
+                self.assertNotEqual(new, old)
+                self.assertEqual(self.history_mode, "imported")
+                feed.assert_called_once()
+                live = json.dumps(feed.call_args.args[-1])
+                self.assertNotIn("MEMORY-RECEIPT", live)
+                wire = json.dumps(self.native_dialog())
+                for payload in (live, wire):
+                    self.assertNotIn("OLD-QUESTION", payload)
+                    self.assertNotIn("OLD-MEMORY", payload)
+                    self.assertEqual(payload.count(stamp), 1)
+                    self.assertEqual(payload.count("LATEST-MEMORY"), 1)
+                    self.assertEqual(payload.count("LATEST-QUESTION"), 1)
+                self.assertEqual(wire.count("MEMORY-RECEIPT"), 1)
+                self.assertEqual(wire.count("mcp__slot__Bash"), 1)
+                self.send(fresh, history=history, tools=tools, status=409)
+                self.assertEqual(self.calls.call_count, 1)
+                transcript = [*history, user(fresh), assistant(answer)]
+                self.send("continue", history=transcript, tools=tools)
+                self.assertEqual((self.sid, self.history_mode), (new, "warm"))
+                self.assertEqual(self.calls.call_count, 2)
+                self.assertNotIn("OLD-QUESTION", json.dumps(self.native_dialog()))
+
     def test_tool_timeout_is_distinct_from_idle_reclaim(self):
         self.send("lookup", tools=[TOOL])
         sid = self.sid

@@ -494,7 +494,7 @@ class Gateway(ThreadingHTTPServer):
             and self.mode == "live"
             and self.archive is not None
             and req.path == "/v1/messages"
-            and req.new_after_results
+            and req.timeout_prompt is not None
         )
         if self.official is not None and (not req.results or followup):
             try:
@@ -539,6 +539,7 @@ class Gateway(ThreadingHTTPServer):
                 self.archive.check_input(owner, recovery, req.affinity)
                 validate_import(req.messages, include_last=True)
                 req.import_history = True
+                req.prompt = req.timeout_prompt
                 prev = row = None
             else:
                 prev, row = self._find(
