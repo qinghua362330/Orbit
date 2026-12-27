@@ -393,10 +393,13 @@ export function VmListPage({
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   // 从存储里恢复出来的供应商筛选，对应的供应商可能已经不在了（那批槽都删了）。下拉对
   // 不认识的值只会显示「全部供应商」，列表却是空的，所以直接退回「全部」。
+  const inventoryIncomplete =
+    terminalPending || (isAdmin && terminalFailed) || clusterUnavailable
   useEffect(() => {
     if (
       !vmsLoaded ||
       gemini.isError ||
+      inventoryIncomplete ||
       supplierFilter === 'all' ||
       supplierFilter === 'untagged'
     )
@@ -405,7 +408,7 @@ export function VmListPage({
       (option) => option.id === supplierFilter
     )
     if (!known) setSupplierFilter('all')
-  }, [vmsLoaded, gemini.isError, supplierFilter, slots])
+  }, [vmsLoaded, gemini.isError, inventoryIncomplete, supplierFilter, slots])
   const supplierScoped = useMemo(
     () =>
       readOnly

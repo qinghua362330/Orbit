@@ -125,9 +125,23 @@ function TileDetail({ vm, onOpen }: { vm: Vm; onOpen: OpenSlot }) {
   const today = vmTodayStats(vm)
   const occ = vmSessionOccupancy(vm)
   const native = terminalRow(vm)
+  const pulse = (
+    <div
+      className='pulse'
+      title={
+        (native?.usage?.snapshot_ms ? '停机快照 · ' : '') + '近 24 小时请求健康'
+      }
+    >
+      <HealthPulse raw={vm.health_24h} height={16} />
+      <b className={RATE_FG[health.tone]}>
+        {native && !vm.health_24h ? '未提供' : fmtHealthPct(health.pct)}
+      </b>
+    </div>
+  )
   if (native)
     return (
       <>
+        {pulse}
         <TerminalToday row={native} />
         <div className='ops'>
           {readOnly ? null : <TerminalPower slot={native.slot} />}
@@ -137,10 +151,7 @@ function TileDetail({ vm, onOpen }: { vm: Vm; onOpen: OpenSlot }) {
     )
   return (
     <>
-      <div className='pulse' title='近 24 小时请求健康'>
-        <HealthPulse raw={vm.health_24h} height={16} />
-        <b className={RATE_FG[health.tone]}>{fmtHealthPct(health.pct)}</b>
-      </div>
+      {pulse}
       <div className='facts'>
         <span title='今日请求和花费 · 北京时间'>
           今日 <b>{fmtNum(today.req)}</b> 次 · <b>{fmtUsd(today.today, 2)}</b>

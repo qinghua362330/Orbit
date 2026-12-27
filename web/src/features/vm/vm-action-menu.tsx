@@ -449,7 +449,7 @@ export function terminalMenuGroups(
     [
       {
         key: 'test',
-        label: '连通性测试',
+        label: ready ? '连通性测试' : '接口信息',
         icon: Play,
         iconClass: 'text-[color:var(--status-ok)]',
         run: () => command('api', [slot]),
@@ -538,7 +538,7 @@ export function terminalMenuGroups(
         title:
           busy ||
           (!canRun(slot, 'delete')
-            ? '仅允许移入回收站的已停止槽位可删除'
+            ? '仅可移除已停止、无连接且节点允许移除的槽位'
             : undefined),
         run: () => command('delete', [slot]),
       },

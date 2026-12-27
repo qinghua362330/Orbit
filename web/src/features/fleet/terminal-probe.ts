@@ -54,19 +54,23 @@ async function managedProbe(): Promise<ProbeItem[]> {
   return data.items ?? []
 }
 
-export async function probeFleet(client: QueryClient): Promise<{
-  items: ProbeItem[]
-  warnings: string[]
-  skipped: number
-}> {
+function adminGuard(client: QueryClient) {
   const epoch = sessionEpoch()
-  function checkAdmin() {
+  return () => {
     if (
       sessionEpoch() !== epoch ||
       client.getQueryData(meQueryOptions().queryKey)?.role !== 'admin'
     )
       throw new Error('请以管理员身份重新打开面板')
   }
+}
+
+export async function probeFleet(client: QueryClient): Promise<{
+  items: ProbeItem[]
+  warnings: string[]
+  skipped: number
+}> {
+  const checkAdmin = adminGuard(client)
   checkAdmin()
   if (!isTerminalPanel()) {
     const items = await managedProbe()
@@ -102,12 +106,49 @@ export async function probeFleet(client: QueryClient): Promise<{
         }),
   ])
   checkAdmin()
+  validateSlots(slots)
+  const [native, legacy] = await Promise.all([
+    readNativeSlots(client, slots, checkAdmin),
+    managed
+      ? managedProbe().catch(() => {
+          warnings.push('托管槽探测失败')
+          return []
+        })
+      : [],
+  ])
+  checkAdmin()
+  return {
+    items: [...native.items, ...legacy],
+    warnings,
+    skipped: native.skipped,
+  }
+}
+
+function validateSlots(slots: readonly TerminalSlot[]) {
   if (
     !Array.isArray(slots) ||
     slots.some((s) => !s || !possibleTerminalId(s.id)) ||
     new Set(slots.map((s) => s.id)).size !== slots.length
   )
     throw new Error('原生槽清单无效或有重名，请先刷新')
+}
+
+/** 仅探测选定的原生槽，不触发其他供应商或传统 VM 的健康检查。 */
+export async function probeNativeSlots(
+  client: QueryClient,
+  slots: readonly TerminalSlot[]
+) {
+  const checkAdmin = adminGuard(client)
+  checkAdmin()
+  validateSlots(slots)
+  return readNativeSlots(client, slots, checkAdmin)
+}
+
+async function readNativeSlots(
+  client: QueryClient,
+  slots: readonly TerminalSlot[],
+  checkAdmin: () => void
+) {
   const ready = slots.filter(canCheckQuota)
   const rows: ProbeItem[] = []
   let next = 0
@@ -131,19 +172,7 @@ export async function probeFleet(client: QueryClient): Promise<{
   }
 
   // 控制原生 CLI 的并发数，任一槽失败不取消余下槽或托管内核的独立探测。
-  const [legacy] = await Promise.all([
-    managed
-      ? managedProbe().catch(() => {
-          warnings.push('托管槽探测失败')
-          return []
-        })
-      : [],
-    ...Array.from({ length: Math.min(2, ready.length) }, worker),
-  ] as const)
+  await Promise.all(Array.from({ length: Math.min(2, ready.length) }, worker))
   checkAdmin()
-  return {
-    items: [...rows, ...legacy],
-    warnings,
-    skipped: slots.length - ready.length,
-  }
+  return { items: rows, skipped: slots.length - ready.length }
 }

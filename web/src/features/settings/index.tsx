@@ -57,6 +57,9 @@ import './settings.css'
 import { SlotLoading } from './slots'
 import { useSettingsSave } from './use-settings-save'
 
+const TerminalQuotaProbe = lazy(() =>
+  import('./terminal-probe').then((m) => ({ default: m.TerminalQuotaProbe }))
+)
 const TerminalTelemetry = lazy(() =>
   import('./terminal-telemetry').then((m) => ({ default: m.TerminalTelemetry }))
 )
@@ -360,6 +363,12 @@ export function SettingsPage() {
                 ) : null}
                 {page.status === 'host' ? <HostStatus /> : null}
               </div>
+              {/* 原生槽不依赖传统 VM 的健康探测配置或开关。 */}
+              {scope.id === 'anthropic' && page.panel === 'probe' ? (
+                <Suspense fallback={<SlotLoading />}>
+                  <TerminalQuotaProbe />
+                </Suspense>
+              ) : null}
               {scope.id === 'anthropic' && page.id === 'telemetry' ? (
                 <Suspense fallback={<SlotLoading />}>
                   <TerminalTelemetry />

@@ -66,7 +66,10 @@ function local() {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('终端槽位列表', () => {
-  it('简明巡检的原生槽直接展示五小时和每周剩余，支持从列表探测用量', () => {
+  it.each([
+    ['电脑', VmListPage],
+    ['手机', MobileVmPage],
+  ] as const)('%s 原生槽列表展示五小时和每周剩余', (kind, Page) => {
     local()
     const client = new QueryClient()
     client.setQueryData(['panel', 'me'], { role: 'admin', user: 'test' })
@@ -87,10 +90,11 @@ describe('终端槽位列表', () => {
     })
     const html = renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <VmListPage />
+        <Page />
       </QueryClientProvider>
     )
-    for (const value of ['探测用量 独立终端', '5H', '7D', '63%', '37%'])
+    if (kind === '电脑') expect(html).toContain('探测用量 独立终端')
+    for (const value of ['5H', '7D', '63%', '37%'])
       expect(html).toContain(value)
     client.clear()
   })
@@ -330,6 +334,16 @@ describe('终端槽位列表', () => {
       'terminal',
     ])
     expect(menu[menu.length - 1]?.disabled).toBe(true)
+  })
+  it('已停止的槽只展示接口信息，不承诺面板回收站可恢复', () => {
+    const menu = terminalMenuGroups(
+      { ...vm, mode: 'native', platform: 'kvm', state: 'stopped' },
+      vi.fn()
+    ).flat()
+    expect(menu.find((item) => item.key === 'test')?.label).toBe('接口信息')
+    expect(menu.find((item) => item.key === 'remove')?.title).toContain(
+      '已停止'
+    )
   })
   it('历史超过预览长度时，按后台总数和实际排队数展示', () => {
     const usage: TerminalSummary = {

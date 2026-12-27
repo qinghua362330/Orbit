@@ -9,7 +9,7 @@ import {
   type TerminalSlot,
 } from '@/features/vm/terminal-slots'
 import { FleetActions } from './fleet-actions'
-import { probeFleet } from './terminal-probe'
+import { probeFleet, probeNativeSlots } from './terminal-probe'
 
 vi.mock('@/lib/api', async (original) => ({
   ...(await original<typeof import('@/lib/api')>()),
@@ -58,6 +58,29 @@ afterEach(() => {
 })
 
 describe('全局额度探测', () => {
+  it('原生设置页只请求指定运行槽，不触发托管探测', async () => {
+    client.setQueryData(['panel', 'vms'], { items: [{ id: 'slot1' }] })
+    vi.mocked(api).mockResolvedValueOnce(quota())
+    const result = await probeNativeSlots(client, [
+      slot,
+      { ...slot, id: 'slot4', mode: 'demo' },
+      { ...slot, id: 'slot5', state: 'stopped' },
+    ])
+    expect(result).toMatchObject({
+      items: [{ id: slot.id, ok: true }],
+      skipped: 2,
+    })
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenCalledWith(
+      terminalRoot + '/' + slot.id + '/quota',
+      expect.objectContaining({ method: 'POST', body: '{}' })
+    )
+    await expect(probeNativeSlots(client, [slot, slot])).rejects.toThrow('重名')
+    client.setQueryData(['panel', 'me'], { role: 'user' })
+    await expect(probeNativeSlots(client, [slot])).rejects.toThrow('管理员')
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
   it('只有运行中的原生槽时，打开额度探测，继续禁用两项托管内核操作', async () => {
     const view = renderToStaticMarkup(
       <QueryClientProvider client={client}>

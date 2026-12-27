@@ -197,7 +197,7 @@ const copy: Record<Lifecycle, string> = {
   restart:
     '将先停止，再从原槽位启动。等待工具结果的会话会中断，请先核对执行结果。',
   delete:
-    '槽内数据移入回收站，已分配的 API Key 保留。此槽将从列表移除，API 无法再调用它。',
+    '槽位将从列表移除，API 无法再调用。磁盘数据和已分配的 API Key 会保留。恢复需管理员在节点上手动操作，面板回收站不显示这些槽位。',
 }
 
 function ActionDialog({
@@ -246,6 +246,8 @@ function ActionDialog({
     onSuccess: ({ ok, failures }) => {
       done?.(ok)
       if (failures.length) toast.error(failures.join('；'))
+      else if (action === 'delete')
+        toast.success(`已移除 ${ok.length} 台槽位，磁盘数据和 API Key 已保留`)
       else
         toast.success(
           '已提交' + ok.length + ' 台槽位的' + lifecycle[action] + '请求'
@@ -282,7 +284,7 @@ function ActionDialog({
       onOpenChange={guard}
       title={
         action === 'delete'
-          ? '将 ' + target + ' 移入回收站？'
+          ? '从列表移除 ' + target + '？'
           : lifecycle[action] + ' ' + target + '？'
       }
       desc={
@@ -294,7 +296,7 @@ function ActionDialog({
         </>
       }
       confirmText={
-        action === 'delete' ? '确认移入回收站' : '确认' + lifecycle[action]
+        action === 'delete' ? '确认移除' : '确认' + lifecycle[action]
       }
       destructive={action === 'delete'}
       isLoading={write.isPending}

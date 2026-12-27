@@ -97,6 +97,7 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const {
     slots,
     act,
+    watch: watchTerminals,
     dialogs: terminalDialogs,
   } = useTerminalInventory(regular, readOnly ? undefined : allTerminals)
   useEffect(() => {
@@ -106,15 +107,17 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   useEffect(() => {
     if (platform) patch({ platform })
   }, [platform, patch])
-  // 存下的供应商可能已经不在了，留着会筛出一张空表。
+  // 等所有清单完整加载再清除失效筛选，避免节点离线时丢失偏好。
+  const inventoryIncomplete =
+    terminalPending || (isAdmin && terminalFailed) || clusterUnavailable
   useEffect(() => {
-    if (!loaded || gemini.isError) return
+    if (!loaded || gemini.isError || inventoryIncomplete) return
     if (supplier === 'all' || supplier === 'untagged') return
     const known = buildSupplierFilterOptions(slots).options.some(
       (option) => option.id === supplier
     )
     if (!known) patch({ supplier: 'all' })
-  }, [loaded, gemini.isError, supplier, slots, patch])
+  }, [loaded, gemini.isError, inventoryIncomplete, supplier, slots, patch])
 
   const canCreate =
     role === 'admin' || (role === 'user' && (me.data?.vm_create_quota || 0) > 0)
@@ -176,6 +179,14 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
   )
+  // 列表和方格共用只读快照。筛掉或折叠的槽不轮询。
+  useEffect(() => {
+    watchTerminals(
+      showTerminals
+        ? orderedIds.filter((id) => terminalRow(slotById.get(id)))
+        : []
+    )
+  }, [watchTerminals, showTerminals, orderedIds, slotById])
   const batch = useVmBatch({
     enabled: canBatch,
     slotById,

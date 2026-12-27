@@ -243,7 +243,7 @@ export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
       void client.invalidateQueries({
         queryKey: apiKeysQueryOptions().queryKey,
       })
-      toast.success('已将 ' + vm.name + ' 移入回收站')
+      toast.success('已移除 ' + vm.name + '，磁盘数据和 API Key 已保留')
       onDone()
     },
     onError: (error) => {
