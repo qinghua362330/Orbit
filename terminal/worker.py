@@ -48,8 +48,8 @@ def check_control_body(path, raw):
     if not isinstance(data, dict):
         raise Invalid(400, "控制请求格式无效。")
     if path == "/v1/quota":
-        if data:
-            raise Invalid(400, "用量探测不接受自定义参数。")
+        if data.keys() != {"refresh"} or data["refresh"] is not True:
+            raise Invalid(400, "请刷新面板后手动查询额度。")
         return
     if path == "/v1/telemetry":
         if (

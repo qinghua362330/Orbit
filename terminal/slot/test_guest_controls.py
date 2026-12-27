@@ -149,7 +149,7 @@ class GuestControls(unittest.TestCase):
         self.req("telemetry", policy, 409)
         self.assertEqual(self.req("telemetry"), new | {"revision": 1})
         self.assertEqual(privacy.read_policy(self.home), new | {"revision": 1})
-        self.req("quota", {})
+        self.req("quota", {"refresh": True})
         env = self.probe.call_args.args[-1]
         self.assertEqual(env["DISABLE_TELEMETRY"], "1")
         self.assertNotIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", env)
@@ -174,7 +174,7 @@ class GuestControls(unittest.TestCase):
         self.srv.login.current = object()
         try:
             self.req("telemetry", policy, 409)
-            self.assertEqual(self.req("quota", {})["status"], "busy")
+            self.assertEqual(self.req("quota", {"refresh": True})["status"], "busy")
         finally:
             self.srv.login.current = None
         s.end_process.assert_not_called()
@@ -205,10 +205,13 @@ class GuestControls(unittest.TestCase):
                 b"null",
                 b"[]",
                 b'{"a":1,"a":2}',
+                b'{"refresh":true,"refresh":true}',
+                {"refresh": 1},
+                {"refresh": False},
+                {"refresh": "true"},
+                {"refresh": True, "slot": "other"},
                 {"prompt": "do not infer"},
             ]:
-                if path == "quota" and body == b"{}":
-                    continue
                 self.req(path, body, 400)
             self.req(path, b"x" * 4097, 413)
             for mode in ("demo", "deepseek"):
@@ -232,11 +235,11 @@ class GuestControls(unittest.TestCase):
                 "loggedIn": True,
                 "email": "private@example.invalid",
             }
-            data = self.req("quota", {})
+            data = self.req("quota", {"refresh": True})
             self.assertNotIn("private", json.dumps(data))
             self.assertEqual(data["status"], "ok")
             self.assertEqual(self.req("quota"), data)
-            self.assertEqual(self.req("quota", {}), data)
+            self.assertEqual(self.req("quota", {"refresh": True}), data)
             self.assertEqual(self.probe.call_count, 1)
             self.assertFalse(self.srv.saved)
             self.assertFalse(self.srv.running)
@@ -245,7 +248,9 @@ class GuestControls(unittest.TestCase):
             self.srv._refresh_signed_in_standby()
             self.assertEqual(self.req("quota")["status"], "empty")
             self.status.return_value = {"loggedIn": False}
-            self.assertEqual(self.req("quota", {})["status"], "signed_out")
+            self.assertEqual(
+                self.req("quota", {"refresh": True})["status"], "signed_out"
+            )
             self.probe.assert_called_once()
 
     def test_manual_terminal_switch_invalidates_read_only_views_before_next_probe(self):
@@ -253,7 +258,9 @@ class GuestControls(unittest.TestCase):
         profile.parent.mkdir(exist_ok=True)
         profile.touch()
         self.probe.side_effect = [reading(91), reading(9)]
-        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 91)
+        self.assertEqual(
+            self.req("quota", {"refresh": True})["five_hour"]["used_percentage"], 91
+        )
         replacement = profile.with_suffix(".new")
         replacement.touch()
         replacement.replace(profile)
@@ -262,7 +269,9 @@ class GuestControls(unittest.TestCase):
             self.assertIsNone(self.req("quota")["five_hour"])
         self.probe.assert_called_once()
         self.status.assert_called_once()
-        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 9)
+        self.assertEqual(
+            self.req("quota", {"refresh": True})["five_hour"]["used_percentage"], 9
+        )
         profile.unlink()
         self.assertIsNone(self.req("quota")["five_hour"])
         self.assertEqual(self.probe.call_count, 2)
@@ -276,9 +285,9 @@ class GuestControls(unittest.TestCase):
             return reading(91)
 
         self.probe.side_effect = switch
-        self.assertIsNone(self.req("quota", {})["five_hour"])
+        self.assertIsNone(self.req("quota", {"refresh": True})["five_hour"])
         self.probe.side_effect = None
-        self.assertEqual(self.req("quota", {})["status"], "ok")
+        self.assertEqual(self.req("quota", {"refresh": True})["status"], "ok")
         with patch.object(Path, "lstat", side_effect=PermissionError):
             self.assertEqual(self.req("quota")["status"], "unavailable")
         self.assertIsNone(self.req("quota")["five_hour"])
@@ -286,9 +295,13 @@ class GuestControls(unittest.TestCase):
     def test_manual_switch_during_cooldown_never_reuses_the_previous_account(self):
         self.status.return_value = {"loggedIn": True, "email": "one@example.invalid"}
         self.probe.side_effect = [reading(91), reading(9), reading(0)]
-        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 91)
+        self.assertEqual(
+            self.req("quota", {"refresh": True})["five_hour"]["used_percentage"], 91
+        )
         self.status.return_value = {"loggedIn": True, "email": "two@example.invalid"}
-        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 9)
+        self.assertEqual(
+            self.req("quota", {"refresh": True})["five_hour"]["used_percentage"], 9
+        )
         self.assertEqual(self.req("quota")["five_hour"]["used_percentage"], 9)
         self.assertEqual(self.probe.call_count, 2)
         # A switch observed by the login UI between refreshes invalidates
@@ -298,9 +311,11 @@ class GuestControls(unittest.TestCase):
             self.assertEqual(self.req("login")["email"], "three@example.invalid")
         self.assertIsNone(self.req("quota")["five_hour"])
         self.assertEqual(self.probe.call_count, 2)
-        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 0)
+        self.assertEqual(
+            self.req("quota", {"refresh": True})["five_hour"]["used_percentage"], 0
+        )
         self.status.return_value = None
-        self.assertEqual(self.req("quota", {})["status"], "unavailable")
+        self.assertEqual(self.req("quota", {"refresh": True})["status"], "unavailable")
         self.assertIsNone(self.req("quota")["five_hour"])
 
     def test_switch_cools_idle_processes_without_interrupting_tool_calls(self):
@@ -337,7 +352,7 @@ class GuestControls(unittest.TestCase):
         with patch.object(
             self.srv.login, "_proxy", side_effect=Failure(503, "synthetic-secret")
         ):
-            data = self.req("quota", {})
+            data = self.req("quota", {"refresh": True})
         self.assertEqual(data["status"], "unavailable")
         self.assertNotIn("synthetic-secret", json.dumps(data))
         self.probe.assert_not_called()

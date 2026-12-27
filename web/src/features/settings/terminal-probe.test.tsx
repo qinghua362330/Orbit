@@ -133,6 +133,10 @@ describe('设置里的原生订阅额度探测', () => {
     for (const text of [
       '原生 Claude Code 订阅额度',
       '健康探测',
+      '点击刷新才查询',
+      '独立的原版 Claude Code',
+      '禁用遥测、错误报告和反馈',
+      '日常运行的总开关不变',
       '刷新全部额度',
       '5 小时剩余',
       '7 天剩余',
@@ -175,7 +179,7 @@ describe('设置里的原生订阅额度探测', () => {
     )
     expect(api).not.toHaveBeenCalled()
   })
-  it('手动刷新单槽或全部运行中的原生槽，只提交空的额度请求并共享列表缓存', async () => {
+  it('手动刷新单槽或全部运行中的原生槽，只提交显式刷新请求并共享列表缓存', async () => {
     vi.mocked(api).mockResolvedValue(sample())
     render()
     ui.buttons.get('刷新额度 原生二')!.click()
@@ -201,7 +205,10 @@ describe('设置里的原生订阅额度探测', () => {
       terminalPath(docker.id) + '/quota',
     ])
     for (const [, options] of vi.mocked(api).mock.calls)
-      expect(options).toMatchObject({ method: 'POST', body: '{}' })
+      expect(options).toMatchObject({
+        method: 'POST',
+        body: JSON.stringify({ refresh: true }),
+      })
   })
   it('批量刷新覆盖折叠的槽位，未展开时不主动读取其他额度', async () => {
     const slots = Array.from({ length: 7 }, (_, i) => ({
@@ -226,7 +233,7 @@ describe('设置里的原生订阅额度探测', () => {
   })
   it.each([
     ['signed_out', '未登录'],
-    ['unavailable', '读取失败'],
+    ['unavailable', '暂不可用，请稍后重试'],
     ['timeout', '探测超时'],
     ['ok', '已过时'],
   ] as const)('状态 %s 不把旧读数展示为有效剩余', (status, label) => {

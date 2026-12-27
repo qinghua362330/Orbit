@@ -601,7 +601,7 @@ class WorkerTest(unittest.TestCase):
         self.finish(self.reserve("second"))
         policy = dict.fromkeys(worker.PRIVACY_FLAGS, True) | {"revision": 3}
         for slot in ("slot", "slot2"):
-            for path, data in (("/v1/quota", {}), ("/v1/telemetry", policy)):
+            for path, data in (("/v1/quota", {"refresh": True}), ("/v1/telemetry", policy)):
                 for method, payload in (("GET", None), ("POST", data)):
                     self.expect(
                         200,
@@ -623,7 +623,7 @@ class WorkerTest(unittest.TestCase):
     def test_quota_and_telemetry_reject_untrusted_or_ambiguous_control(self):
         self.finish(self.reserve())
         policy = dict.fromkeys(worker.PRIVACY_FLAGS, True) | {"revision": 0}
-        for path, data in (("/v1/quota", {}), ("/v1/telemetry", policy)):
+        for path, data in (("/v1/quota", {"refresh": True}), ("/v1/telemetry", policy)):
             route = ROOT + "/slot" + path
             for method, payload in (("GET", None), ("POST", data)):
                 self.expect(401, method, route, payload, admin=False)
@@ -634,6 +634,9 @@ class WorkerTest(unittest.TestCase):
             self.expect(413, "POST", route, b" " * 4097)
             for bad in ([], data | {"slot": "other"}, b'{"revision":0,"revision":1}'):
                 self.expect(400, "POST", route, bad)
+        for bad in ({}, {"refresh": False}, {"refresh": 1}, {"refresh": "true"},
+                    b'{"refresh":true,"refresh":true}'):
+            self.expect(400, "POST", ROOT + "/slot/v1/quota", bad)
         for bad in ({"revision": -1}, {"revision": True}, {"revision": 2**53},
                     {"disable_telemetry": 1}, {"disable_error_reporting": "true"}):
             self.expect(400, "POST", ROOT + "/slot/v1/telemetry", policy | bad)

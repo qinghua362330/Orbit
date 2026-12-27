@@ -16,6 +16,7 @@ import {
   failedQuota,
   probeKey,
   quotaLabel,
+  quotaProbeNotice,
   quotaWindows,
   terminalQuotaOptions,
 } from '@/features/vm/terminal-quota'
@@ -38,6 +39,7 @@ function QuotaList() {
   const [shown, show] = useState(6)
   const client = useQueryClient()
   const run = useMutation({
+    networkMode: 'always',
     retry: false,
     gcTime: 0,
     mutationFn: (slot?: TerminalSlot) =>
@@ -48,7 +50,11 @@ function QuotaList() {
     <div className='set-sheet mb-3'>
       <GroupCard
         title='原生 Claude Code 订阅额度'
-        note='打开页面只读缓存。手动刷新查询槽内订阅额度，不发送模型请求。下方的健康探测只检查传统 VM 模型。'
+        note={
+          '打开时只读缓存，点击刷新才查询。' +
+          quotaProbeNotice +
+          '下方的健康探测只检查传统 VM 模型。'
+        }
       >
         {pending ? (
           <p role='status' className='set-hint'>
@@ -169,6 +175,9 @@ function QuotaRow({
       <span className='set-list-end'>
         <span
           role='status'
+          title={
+            quota?.status === 'unavailable' ? '暂不可用，请稍后重试' : undefined
+          }
           className='set-status'
           data-tone={
             busy || !quota || quota.status === 'empty'
@@ -184,7 +193,7 @@ function QuotaRow({
           type='button'
           size='icon'
           variant='ghost'
-          title='刷新本槽额度'
+          title={quotaProbeNotice}
           disabled={disabled || busy}
           loading={busy}
           aria-label={'刷新额度 ' + slot.name}

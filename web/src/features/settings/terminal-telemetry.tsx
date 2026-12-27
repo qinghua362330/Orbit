@@ -71,7 +71,7 @@ function NativePolicyList() {
   return (
     <GroupCard
       title='原生 Claude Code 槽'
-      note='Docker 和 KVM 原生槽默认关闭非必要流量。每槽单独保存并回读，传统 VM 设置不影响这里。'
+      note='Docker 和 KVM 原生槽默认关闭非必要流量。每槽单独保存并回读，传统 VM 设置不影响这里。订阅额度由独立进程按需查询，禁用遥测、错误报告和反馈，不改本页设置。'
     >
       {pending ? (
         <p role='status' className='set-hint'>

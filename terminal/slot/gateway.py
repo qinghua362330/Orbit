@@ -1156,8 +1156,12 @@ class Gateway(ThreadingHTTPServer):
             raise Failure(400, "Invalid control request") from None
         if path == "/v1/telemetry":
             return self._update_privacy(data)
-        if data != {}:
-            raise Failure(400, "Quota probes do not accept parameters")
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"refresh"}
+            or data["refresh"] is not True
+        ):
+            raise Failure(400, "Explicit quota refresh required")
         return self._fetch_quota()
 
     def login_request(self, path, raw=None):

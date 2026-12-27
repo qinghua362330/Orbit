@@ -66,13 +66,11 @@ export function TerminalSlotDetails({
   vm,
   section,
   login = false,
-  skipInitialProbe,
   close,
 }: {
   vm: TerminalSlot
   section: TerminalSection
   login?: boolean
-  skipInitialProbe?: boolean
   close: () => void
 }) {
   const client = useQueryClient()
@@ -203,11 +201,7 @@ export function TerminalSlotDetails({
           >
             {vm.mode === 'native' ? (
               <div className='mb-4'>
-                <TerminalQuotaCard
-                  slot={vm}
-                  active={tab === 'usage'}
-                  skipInitialProbe={skipInitialProbe}
-                />
+                <TerminalQuotaCard slot={vm} active={tab === 'usage'} />
               </div>
             ) : null}
             <TerminalSlotUsage

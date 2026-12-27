@@ -54,6 +54,7 @@ import {
   managementUnavailable,
   type ManagementField,
 } from './terminal-management'
+import { quotaProbeNotice } from './terminal-quota'
 import type { TerminalSlot } from './terminal-slots'
 import { terminalRow } from './terminal-vm'
 
@@ -468,7 +469,7 @@ export function terminalMenuGroups(
               label: '探测用量',
               icon: Gauge,
               disabled: !ready,
-              title: ready ? '查询 Claude 订阅额度，不发送模型请求' : off,
+              title: ready ? quotaProbeNotice : off,
               run: () => command('quota', [slot]),
             },
             {

@@ -25,7 +25,8 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
-import { terminalListKey } from '@/features/vm/terminal-slots'
+import { quotaProbeNotice } from '@/features/vm/terminal-quota'
+import { isTerminalPanel, terminalListKey } from '@/features/vm/terminal-slots'
 import type { FleetDialogKind } from './fleet-dialogs'
 import { fleetMode, probeFleet } from './terminal-probe'
 
@@ -108,6 +109,7 @@ export function FleetActions({
   })
   const probe = useMutation({
     mutationFn: () => probeFleet(qc),
+    networkMode: isTerminalPanel() ? 'always' : 'online',
     retry: false,
     onSuccess: async ({ items, skipped, warnings }) => {
       const omitted = skipped ? ` · 跳过 ${skipped} 个非原生或未运行的槽` : ''
@@ -140,7 +142,13 @@ export function FleetActions({
     onError: (error: Error) => toast.error(error.message),
   })
   // 保留原菜单与快捷键顺序。终端槽没有传统内核，不调用原虚拟机的维护接口。
-  const extraActions: [string, boolean, () => void, string | undefined][] = [
+  const extraActions: [
+    string,
+    boolean,
+    () => void,
+    string | undefined,
+    string?,
+  ][] = [
     [
       '额度探测',
       probe.isPending,
@@ -148,6 +156,7 @@ export function FleetActions({
       mode === 'inactive'
         ? '仅运行中的原生 Claude Code 槽可读取 /usage 额度'
         : undefined,
+      quotaProbeNotice,
     ],
     [
       '全槽更新',
@@ -178,13 +187,13 @@ export function FleetActions({
       </Button>
       {canManage ? (
         <>
-          {extraActions.map(([label, pending, run, hint]) => (
+          {extraActions.map(([label, pending, run, hint, tip]) => (
             <Button
               key={label}
               variant='outline'
               size='sm'
               className='hidden aria-disabled:cursor-help md:inline-flex'
-              title={terminalOnly ? hint : undefined}
+              title={terminalOnly ? (hint ?? tip) : undefined}
               aria-disabled={(terminalOnly && !!hint) || undefined}
               onClick={(e) => {
                 if (terminalOnly && hint) {
@@ -213,11 +222,11 @@ export function FleetActions({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align='end'>
-              {extraActions.map(([label, pending, run, hint]) => (
+              {extraActions.map(([label, pending, run, hint, tip]) => (
                 <DropdownMenuItem
                   key={label}
                   disabled={pending}
-                  title={terminalOnly ? hint : undefined}
+                  title={terminalOnly ? (hint ?? tip) : undefined}
                   onSelect={() => {
                     if (terminalOnly && hint) {
                       toast.info(hint)

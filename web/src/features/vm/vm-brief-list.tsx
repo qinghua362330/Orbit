@@ -36,7 +36,7 @@ import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { useTerminalCommand } from './terminal-commands'
 import { managementUnavailable } from './terminal-management'
-import { canCheckQuota } from './terminal-quota'
+import { canCheckQuota, quotaProbeNotice } from './terminal-quota'
 import { terminalRow, terminalTip } from './terminal-vm'
 import { TerminalPower, TerminalToday } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
@@ -272,7 +272,7 @@ const BriefRow = memo(function BriefRow({
               variant='ghost'
               size='icon'
               className='size-8 text-muted-foreground'
-              title='探测用量'
+              title={'探测用量 · ' + quotaProbeNotice}
               aria-label={'探测用量 ' + native.slot.name}
               onClick={() => command('quota', [native.slot])}
             >

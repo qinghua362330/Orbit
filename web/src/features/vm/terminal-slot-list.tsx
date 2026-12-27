@@ -55,7 +55,6 @@ type Detail = {
   slot: TerminalSlot
   section: TerminalSection
   login: boolean
-  skipInitialProbe?: boolean
 }
 
 // All desktop and mobile views use the existing VM list, sorting, filtering,
@@ -129,7 +128,7 @@ export function useTerminalInventory(
           void probeTerminalQuota(client, slot).catch((error) => {
             if (!isCancelledError(error)) toast.error('探测未完成，请重试')
           })
-          show({ slot, section: 'usage', login: false, skipInitialProbe: true })
+          show({ slot, section: 'usage', login: false })
           return
         case 'telemetry':
         case 'api':
@@ -146,7 +145,6 @@ export function useTerminalInventory(
                   ? 'terminal'
                   : action,
             login: action === 'login',
-            skipInitialProbe: action === 'proxy',
           })
           return
         default:
@@ -167,7 +165,6 @@ export function useTerminalInventory(
             vm={shown}
             section={detail.section}
             login={detail.login}
-            skipInitialProbe={detail.skipInitialProbe}
             close={() => show(undefined)}
           />
         ) : null}

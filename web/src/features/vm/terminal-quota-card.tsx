@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import {
   isCancelledError,
   useIsFetching,
@@ -14,12 +14,13 @@ import { Switch } from '@/components/ui/switch'
 import {
   canCheckQuota,
   failedQuota,
-  needsQuotaProbe,
   probeKey,
   probeTerminalQuota,
   quotaExpired,
   quotaLabel,
   quotaLife,
+  quotaOnline,
+  quotaProbeNotice,
   terminalQuotaOptions,
   type TerminalQuota,
 } from './terminal-quota'
@@ -93,16 +94,39 @@ function QuotaReadings({
   )
 }
 
+// Mount only in the active slot's usage tab. Leaving it clears the timer
+// and the opt-in, even though other usage controls stay mounted.
+function QuotaTimer({ probe }: { probe: () => void }) {
+  const [periodic, setPeriodic] = useState(false)
+  const tick = useEffectEvent(() => {
+    if (periodic && document.visibilityState === 'visible' && quotaOnline())
+      probe()
+  })
+  useEffect(() => {
+    if (!periodic) return
+    const timer = setInterval(() => tick(), quotaLife)
+    return () => clearInterval(timer)
+  }, [periodic])
+  return (
+    <label className='flex items-center gap-2'>
+      <Switch
+        checked={periodic}
+        onCheckedChange={setPeriodic}
+        aria-label='仅在当前用量页每 5 分钟刷新'
+      />
+      仅在当前用量页每 5 分钟刷新，离开后关闭
+    </label>
+  )
+}
+
 export function TerminalQuotaCard({
   slot,
   active = true,
   compact = false,
-  skipInitialProbe = false,
 }: {
   slot: TerminalSlot
   active?: boolean
   compact?: boolean
-  skipInitialProbe?: boolean
 }) {
   const client = useQueryClient()
   const enabled = active && canCheckQuota(slot)
@@ -112,47 +136,12 @@ export function TerminalQuotaCard({
   const quota = cached.isError
     ? failedQuota(cached.error, cached.data)
     : cached.data
-  const [periodic, setPeriodic] = useState(false)
-  const visited = useRef(skipInitialProbe)
   const probe = () => {
     if (enabled && !probing)
       void probeTerminalQuota(client, slot).catch((error) => {
         if (!isCancelledError(error)) toast.error('探测未完成，请重试')
       })
   }
-  const onProbe = useEffectEvent(() => {
-    if (document.visibilityState === 'visible') probe()
-  })
-  // Only opening the selected usage tab can start an implicit probe. Overview
-  // and list rows share the cached GET but do not wake a CLI.
-  useEffect(() => {
-    if (!enabled || compact) {
-      visited.current = false
-      return
-    }
-    if (visited.current) return
-    if (probing) {
-      visited.current = true
-      return
-    }
-    if (cached.isFetching || cached.isPending) return
-    visited.current = true
-    if (!cached.isError && quota && needsQuotaProbe(quota, Date.now()))
-      onProbe()
-  }, [
-    enabled,
-    compact,
-    probing,
-    cached.isFetching,
-    cached.isPending,
-    cached.isError,
-    quota,
-  ])
-  useEffect(() => {
-    if (!enabled || compact || !periodic) return
-    const timer = setInterval(() => onProbe(), quotaLife)
-    return () => clearInterval(timer)
-  }, [enabled, compact, periodic])
   if (slot.mode !== 'native') return null
   const ready = canCheckQuota(slot)
   const old = quota && (quota.status !== 'ok' || quotaExpired(quota, now))
@@ -168,7 +157,9 @@ export function TerminalQuotaCard({
             ? '未探测，点击「探测用量」'
             : quota?.status === 'limited'
               ? '已限流，请稍后重试'
-              : quotaLabel(quota, now)
+              : quota?.status === 'unavailable'
+                ? '暂不可用，请稍后重试'
+                : quotaLabel(quota, now)
   return (
     <section
       className={
@@ -202,7 +193,7 @@ export function TerminalQuotaCard({
           variant='outline'
           size='sm'
           aria-label={'探测用量 ' + slot.name}
-          title='查询官方订阅额度，不发送模型请求'
+          title={quotaProbeNotice}
           disabled={!enabled || probing}
           loading={probing}
           onClick={probe}
@@ -215,17 +206,9 @@ export function TerminalQuotaCard({
         <QuotaReadings quota={quota} now={now} compact={compact} />
       ) : null}
       {!compact ? (
-        <div className='flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground'>
-          <span>来自槽内 Claude Code，与下方 API Token 统计分开。</span>
-          <label className='flex items-center gap-2'>
-            <Switch
-              disabled={!enabled}
-              checked={periodic}
-              onCheckedChange={setPeriodic}
-              aria-label='在用量页每 5 分钟刷新'
-            />
-            在用量页每 5 分钟刷新
-          </label>
+        <div className='space-y-2 text-xs text-muted-foreground'>
+          <p>打开时只读缓存，与下方 API Token 统计分开。{quotaProbeNotice}</p>
+          {enabled && <QuotaTimer key={slot.id} probe={probe} />}
         </div>
       ) : null}
     </section>

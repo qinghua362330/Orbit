@@ -65,13 +65,19 @@ fn management(bytes: &[u8]) -> Option<Management> {
     Some(record)
 }
 
+// Older tabs sent {} on mount. Never turn a passive view from one of
+// those tabs into a new CLI process that contacts the subscription service.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaRefresh {
+    refresh: bool,
+}
+
 pub(super) fn check_body(action: &str, bytes: &[u8]) -> Reply<()> {
     let valid = match action {
         "telemetry" => policy(bytes).is_some(),
         "management" => management(bytes).is_some(),
-        "quota" => {
-            matches!(serde_json::from_slice(bytes), Ok(Value::Object(ref v)) if v.is_empty())
-        }
+        "quota" => object::<QuotaRefresh>(bytes).is_some_and(|v| v.refresh),
         _ => false,
     };
     valid.then_some(()).ok_or_else(invalid)
@@ -269,9 +275,19 @@ mod tests {
         ] {
             assert!(check_body("telemetry", bad).is_err());
         }
-        assert!(check_body("quota", b"{}").is_ok());
-        assert!(check_body("quota", br#"{"prompt":"x"}"#).is_err());
-        assert!(check_body("quota", b"[]").is_err());
+        assert!(check_body("quota", br#"{"refresh":true}"#).is_ok());
+        for bad in [
+            b"{}".as_slice(),
+            b"[]",
+            b"[true]",
+            br#"{"refresh":false}"#,
+            br#"{"refresh":1}"#,
+            br#"{"refresh":"true"}"#,
+            br#"{"refresh":true,"refresh":true}"#,
+            br#"{"refresh":true,"prompt":"x"}"#,
+        ] {
+            assert!(check_body("quota", bad).is_err());
+        }
     }
 
     #[test]

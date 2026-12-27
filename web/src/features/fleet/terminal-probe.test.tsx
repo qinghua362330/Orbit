@@ -73,7 +73,10 @@ describe('全局额度探测', () => {
     expect(api).toHaveBeenCalledTimes(1)
     expect(api).toHaveBeenCalledWith(
       terminalRoot + '/' + slot.id + '/quota',
-      expect.objectContaining({ method: 'POST', body: '{}' })
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ refresh: true }),
+      })
     )
     await expect(probeNativeSlots(client, [slot, slot])).rejects.toThrow('重名')
     client.setQueryData(['panel', 'me'], { role: 'user' })
@@ -99,7 +102,7 @@ describe('全局额度探测', () => {
     ])
     expect(vi.mocked(api).mock.calls[1][1]).toMatchObject({
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify({ refresh: true }),
     })
     expect(client.getQueryData(quotaKey(slot))).toMatchObject({
       status: 'ok',

@@ -10,7 +10,6 @@ import {
   discardTerminalQuota,
   terminalQuotaBoundary,
   parseQuota,
-  needsQuotaProbe,
   probeTerminalQuota,
   quotaExpired,
   quotaKey,
@@ -228,23 +227,14 @@ describe('原生槽换号与手动终端', () => {
   })
 })
 describe('原生槽订阅额度', () => {
-  it('初次打开用量页只探测缺失、过时或可重试的读数，不重试限流及未登录', () => {
-    const now = Date.now()
-    const q = quota(now)
-    expect(needsQuotaProbe(q, now)).toBe(false)
-    expect(needsQuotaProbe(q, now + quotaLife)).toBe(true)
-    expect(needsQuotaProbe({ ...q, status: 'empty' }, now)).toBe(true)
-    expect(needsQuotaProbe({ ...q, status: 'timeout', stale: true }, now)).toBe(
-      true
-    )
-    for (const status of ['limited', 'signed_out', 'unsupported'] as const)
-      expect(needsQuotaProbe({ ...q, status, stale: true }, now)).toBe(false)
+  it('拒绝缺少时间戳或状态冲突的额度读数', () => {
+    const q = quota()
     expect(() => parseQuota({ ...q, checked_at_ms: null })).toThrow('无效')
     expect(() => parseQuota({ ...q, status: 'busy', stale: false })).toThrow(
       '无效'
     )
   })
-  it('列表和概览读同一个缓存，并发手动探测只发一条空 POST', async () => {
+  it('列表和概览读同一个缓存，并发手动探测只发一条显式刷新 POST', async () => {
     const previous = quota(),
       current = {
         ...previous,
@@ -270,7 +260,7 @@ describe('原生槽订阅额度', () => {
     )
     expect(apiFetch.mock.calls[1][1]).toMatchObject({
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify({ refresh: true }),
       cache: 'no-store',
       mode: 'same-origin',
       redirect: 'error',
@@ -375,7 +365,11 @@ describe('原生槽订阅额度', () => {
       'Opus 7 天',
       '15.5%',
       '后重置',
-      '在用量页每 5 分钟刷新',
+      '仅在当前用量页每 5 分钟刷新',
+      '打开时只读缓存',
+      '独立的原版 Claude Code',
+      '禁用遥测、错误报告和反馈',
+      '日常运行的总开关不变',
       '探测用量',
     ])
       expect(detail).toContain(label)

@@ -118,8 +118,9 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(self.term.idle)
         self.assertIs(self.term.official, self.official)
         self.assertEqual(self.env, copy)
-        for key, value in copy.items():
-            self.assertEqual(self.term.env[key], value)
+        for key in ("PATH", "HOME", "HTTPS_PROXY"):
+            self.assertEqual(self.term.env[key], copy[key])
+        self.assertNotIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", self.term.env)
         self.assertEqual(self.term.cwd, Path(self.term.env["TMPDIR"]))
         self.assertNotEqual(self.term.cwd, self.home)
         self.assertEqual(self.term.env["CLAUDE_CODE_MAX_RETRIES"], "0")
@@ -147,6 +148,46 @@ class ProbeTests(unittest.TestCase):
         for msg in self.term.requests:
             self.assertEqual(set(msg), {"type", "request_id", "request"})
             self.assertEqual(msg["type"], "control_request")
+
+    def test_explicit_usage_keeps_privacy_without_suppressing_plan_lookup(self):
+        # 2.1.357 answers get_usage with rate_limits=null when its blanket
+        # nonessential-traffic flag is present, even with profile scope.
+        def answer(item):
+            if item["request"]["subtype"] == "initialize":
+                return reply(item, {})
+            limits = None
+            if "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in self.term.env:
+                limits = {"five_hour": {"utilization": 7}}
+            return reply(item, {"rate_limits_available": True, "rate_limits": limits})
+
+        forced = (
+            "DISABLE_AUTOUPDATER",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_FEEDBACK_COMMAND",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+            "CLAUDE_CODE_DISABLE_FEATURE_FLAGS",
+            "CLAUDE_CODE_DISABLE_FAST_MODE",
+            "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+        )
+        for master in (True, False):
+            with self.subTest(master=master):
+                if not master:
+                    self.env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                    self.env.update(dict.fromkeys(forced, "0"))
+                original = self.env.copy()
+                result = self.run_probe(answer)
+                self.assertEqual(self.env, original)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["five_hour"]["used_percentage"], 7)
+                self.assertEqual(self.term.env["HTTPS_PROXY"], original["HTTPS_PROXY"])
+                for flag in forced:
+                    self.assertEqual(self.term.env[flag], "1", flag)
+                self.assertEqual(self.term.env["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
+                self.assertEqual(
+                    self.term.requests[-1]["request"],
+                    {"subtype": "get_usage", "skip_behaviors": True},
+                )
 
     def test_unreadable_windows_are_not_assumed_unused(self):
         for value in [None, False, True, -1, 101, "40", float("nan"), float("inf")]:

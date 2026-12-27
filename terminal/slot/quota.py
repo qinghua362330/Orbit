@@ -16,6 +16,7 @@ import time
 import uuid
 from datetime import datetime
 
+import privacy
 from official import CLI_PATH
 from terminal import Terminal
 
@@ -231,18 +232,26 @@ def _request(proc, events, request):
 
 
 def probe(official, home, env):
-    """One bounded probe, using the gateway's validated guest environment."""
+    """One explicit subscription read in a disposable, tool-free CLI."""
     if official is None:
         return _empty("unsupported")
     deadline = time.monotonic() + TIMEOUT
     try:
         with tempfile.TemporaryDirectory(prefix="orbit-quota-") as tmp:
+            # The CLI treats even an explicit get_usage as nonessential.
+            # In 2.1.357 the blanket switch returns null without checking
+            # the plan. Keep the validated proxy and enforce each privacy
+            # flag independently, only in this single-use control child.
+            policy = privacy.default_policy() | {"disable_nonessential_traffic": False}
             child = dict(
-                env,
+                privacy.apply_policy(env, policy),
                 HOME=str(home),
                 TMPDIR=tmp,
                 XDG_CACHE_HOME=os.path.join(tmp, "cache"),
-                DISABLE_AUTOUPDATER="1",
+                CLAUDE_CODE_DISABLE_FEATURE_FLAGS="1",
+                CLAUDE_CODE_DISABLE_FAST_MODE="1",
+                CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1",
+                ENABLE_CLAUDEAI_MCP_SERVERS="false",
                 ENABLE_TOOL_SEARCH="false",
                 CLAUDE_CODE_MAX_RETRIES="0",
             )

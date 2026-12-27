@@ -1,13 +1,20 @@
-import { queryOptions, type QueryClient } from '@tanstack/react-query'
+import {
+  onlineManager,
+  queryOptions,
+  type QueryClient,
+} from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
 import type { WindowReadout } from './vm-rack-model'
+
+export const quotaProbeNotice =
+  '查询时用独立的原版 Claude Code 进程请求官方订阅额度，不发送模型请求。该进程禁用遥测、错误报告和反馈，日常运行的总开关不变。'
 
 const quotaLabels = {
   ok: '已更新',
   empty: '未探测',
   signed_out: '未登录',
-  unavailable: '读取失败',
+  unavailable: '暂不可用',
   busy: '槽位忙',
   unsupported: '不支持',
   timeout: '探测超时',
@@ -26,6 +33,13 @@ export type TerminalQuota = {
   seven_day: QuotaWindow | null
   seven_day_sonnet: QuotaWindow | null
   seven_day_opus?: QuotaWindow | null
+}
+
+export function quotaOnline() {
+  return (
+    onlineManager.isOnline() &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false)
+  )
 }
 
 export function canCheckQuota(slot: TerminalSlot) {
@@ -102,19 +116,6 @@ export function quotaExpired(q: TerminalQuota, now: number) {
       (item) => !!item?.resets_at && item.resets_at * 1000 <= now
     )
   )
-}
-
-// Called only on entry to an explicitly selected usage tab. Authentication,
-// unsupported versions and rate limits always require user intervention.
-export function needsQuotaProbe(q: TerminalQuota, now: number) {
-  if (q.status === 'empty') return true
-  if (
-    q.status === 'signed_out' ||
-    q.status === 'unsupported' ||
-    q.status === 'limited'
-  )
-    return false
-  return quotaExpired(q, now)
 }
 
 export function quotaLabel(q: TerminalQuota | undefined, now: number) {
@@ -272,8 +273,12 @@ export function terminalQuotaOptions(slot: TerminalSlot, enabled: boolean) {
 // a POST. A slow cache read must never overwrite a fresh probe.
 export function probeTerminalQuota(client: QueryClient, slot: TerminalSlot) {
   if (!canCheckQuota(slot)) throw new Error('仅运行中的原生槽可探测用量')
+  if (!quotaOnline())
+    return Promise.reject(new Error('已离线，请联网后重新探测'))
   return client.fetchQuery({
     queryKey: probeKey(slot),
+    // Never queue a scheduled check for a later reconnect, after leaving the tab.
+    networkMode: 'always',
     retry: false,
     staleTime: 0,
     gcTime: 0,
@@ -288,7 +293,7 @@ export function probeTerminalQuota(client: QueryClient, slot: TerminalSlot) {
           await api<TerminalQuota>(terminalPath(slot.id) + '/quota', {
             ...options,
             method: 'POST',
-            body: '{}',
+            body: JSON.stringify({ refresh: true }),
             signal: AbortSignal.any([signal, AbortSignal.timeout(75_000)]),
           })
         )
