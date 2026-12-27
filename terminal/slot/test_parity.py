@@ -11,7 +11,7 @@ from unittest.mock import patch
 import mock_model
 import runtime
 from demo_files import pdf
-from gateway import start_gateway
+from gateway import history_keys, start_gateway
 from runtime import Failure, Slot
 from schema import Request, digest, json_chunks
 from test_media import IMAGE, PNG, PNG_URL, block
@@ -54,6 +54,85 @@ def raw_reply(text):
 
 
 class ParameterChecks(unittest.TestCase):
+    def test_native_thinking_updates_keep_the_budget_and_hide_summaries(self):
+        for thinking in (
+            {"type": "adaptive", "display": "updates"},
+            {"type": "enabled", "budget_tokens": 2048, "display": "updates"},
+        ):
+            body = req(thinking=thinking, max_tokens=4096)
+            before = json.dumps(body)
+            request = Request(body, native_cache=True)
+            self.assertTrue(request.show_thinking)
+            self.assertEqual(
+                json.loads(request.extra)["thinking"],
+                {**thinking, "display": "omitted"},
+            )
+            self.assertEqual(json.dumps(body), before)
+            self.assertEqual(json.loads(Request(body).extra)["thinking"], thinking)
+        for thinking in (
+            {"type": "disabled", "display": "updates"},
+            {"type": "adaptive", "display": "unknown"},
+            {"type": "enabled", "display": "updates", "budget_tokens": 1},
+        ):
+            with self.subTest(thinking=thinking), self.assertRaises(ValueError):
+                Request(req(thinking=thinking), native_cache=True)
+
+    def test_omitted_thinking_keeps_signatures_and_visible_history(self):
+        body = req(stream=True, thinking={"type": "adaptive", "display": "updates"})
+        request = Request(body, native_cache=True)
+        request.path = "/v1/messages"
+        slot = Slot("signed-reply")
+        self.addCleanup(slot.close)
+        slot.events = iter(
+            [
+                {"type": "message_start", "message": {}},
+                {
+                    "type": "content_block_start",
+                    "content_block": {"type": "thinking", "thinking": ""},
+                },
+                *[
+                    {
+                        "type": "content_block_delta",
+                        "delta": {"type": "signature_delta", "signature": part},
+                    }
+                    for part in ("part1", "part2")
+                ],
+                {"type": "content_block_stop"},
+                {"type": "content_block_start", "content_block": {"type": "text"}},
+                {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "ok"},
+                },
+                {"type": "content_block_stop"},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                {"type": "message_stop"},
+                {"type": "cli_end"},
+            ]
+        )
+        stream = []
+        content = slot.turn(request, stream.append)["content"]
+        self.assertEqual(
+            content[0], {"type": "thinking", "thinking": "", "signature": "part1part2"}
+        )
+        self.assertEqual(content[1], {"type": "text", "text": "ok"})
+        self.assertEqual(
+            [e["index"] for e in stream if e["type"] == "content_block_delta"],
+            [0, 0, 1],
+        )
+
+        def prefix(blocks):
+            messages = [
+                user("hi"),
+                {"role": "assistant", "content": blocks},
+                user("next"),
+            ]
+            turn = Request({**body, "messages": messages}, native_cache=True)
+            return history_keys(turn.messages[:-1])
+
+        exact, visible = prefix(content)
+        self.assertNotEqual(exact, visible)
+        self.assertEqual(prefix(content[1:]), (visible, None))
+
     def test_native_cache_removes_only_validated_protocol_hints(self):
         one = {"type": "ephemeral", "ttl": "1h"}
         short = {"type": "ephemeral", "ttl": "5m"}
@@ -417,6 +496,33 @@ class InstalledCLI(unittest.TestCase):
 
     def sent(self):
         return self.wire.call_args.args[0]
+
+    def test_native_display_updates_on_start_reuse_and_resume(self):
+        self.enterContext(patch.object(self.server, "mode", "live"))
+        sid = None
+        for i, display in enumerate(
+            ("updates", "summarized", "updates", "omitted", "updates")
+        ):
+            if i == 4:
+                self.server.saved[sid].warm_until = 0
+            body = req(
+                f"probe {i}",
+                model="claude-sonnet-5-6",
+                max_tokens=512,
+                stream=True,
+                thinking={"type": "adaptive", "display": display},
+                output_config={"effort": "medium"},
+            )
+            sid, events = self.call(body, sid=sid)
+            self.assertEqual(events[-1]["type"], "message_stop")
+            self.assertEqual(self.wire.call_count, i + 1)
+            self.assertEqual(self.server.saved[sid].reused, i not in (0, 4))
+            wire = self.sent()
+            expected = "omitted" if display == "updates" else display
+            self.assertEqual(
+                wire["thinking"], {"type": "adaptive", "display": expected}
+            )
+            self.assertEqual(wire["output_config"]["effort"], "medium")
 
     def test_native_cache_alma_reuse_and_resume_with_one_hour_cli(self):
         # Use the original CLI and a loopback model. Emulate the native

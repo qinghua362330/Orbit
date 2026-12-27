@@ -309,6 +309,12 @@ class Request:
         self.short_cache = False
         if native_cache:
             b, self.short_cache = native_cache_layout(b)
+            # An outer Claude Code may request progress updates via its own
+            # beta header. The native slot negotiates headers independently.
+            # Omit progress text instead of exposing reasoning summaries.
+            thinking = b.get("thinking")
+            if isinstance(thinking, dict) and thinking.get("display") == "updates":
+                b = {**b, "thinking": {**thinking, "display": "omitted"}}
             if declared_tools is not None:
                 catalog, short = native_cache_layout({"tools": declared_tools})
                 declared_tools = catalog["tools"]
