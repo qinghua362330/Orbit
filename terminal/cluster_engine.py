@@ -15,8 +15,10 @@ import secrets
 import socket
 import stat
 import subprocess
+import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 
 import fleet
@@ -563,6 +565,11 @@ class RelayHTTP(http.client.HTTPConnection):
 
 
 class RelayPool(guest_http.GuestPool):
+    # The SSH exec fallback has a small per-node budget for long streams.
+    # Allow at most one open relay per remote node to exceed the old window.
+    _extended = weakref.WeakValueDictionary()
+    _extended_lock = threading.Lock()
+
     def __init__(self, guest, process, since):
         cid = guest.cid
         super().__init__(
@@ -574,21 +581,43 @@ class RelayPool(guest_http.GuestPool):
 
     def _request_headers(self, headers):
         if self.guest.runtime == "kvm":
-            return {**headers, "X-Orbit-Keepalive": "120"}
+            # Keep the original offer for guests which only understand 120s.
+            # The extra header is internal to the authenticated KVM channel.
+            return {
+                **headers,
+                "X-Orbit-Keepalive": "120",
+                "X-Orbit-Relay-Idle": "600",
+            }
         return headers
 
-    def _last_idle_seconds(self, response):
+    def _last_idle_seconds(self, conn, response):
         if self.guest.runtime != "kvm":
-            return super()._last_idle_seconds(response)
+            return super()._last_idle_seconds(conn, response)
         # A cold KVM relay verifies the daemon and starts docker exec. Give
         # only this completed response the longer lease the guest confirmed.
         # Older guests still enforce a 30-second read timeout.
-        if (
-            200 <= response.status < 300
-            and response.headers.get_all("Keep-Alive", []) == ["timeout=135"]
-        ):
-            return 120
+        if 200 <= response.status < 300:
+            ack = response.headers.get_all("Keep-Alive", [])
+            if ack == ["timeout=615"]:
+                return self._extended_idle(conn)
+            if ack == ["timeout=135"]:
+                return 120
         return 20
+
+    def _extended_idle(self, conn):
+        if self.guest.node == "local":
+            return 600
+        with self._extended_lock:
+            current = self._extended.get(self.guest.node)
+            if (
+                current is not None
+                and current.sock is not None
+                and current.guest is not self.guest
+            ):
+                return 120
+            # Within a pool, only the newest parked connection gets extra time.
+            self._extended[self.guest.node] = conn
+            return 600
 
     def _connection(self):
         return RelayHTTP(self.guest)

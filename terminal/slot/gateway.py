@@ -1012,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
-        self.keep_relay = False
+        self.relay_idle = 0
 
     def handle_one_request(self):
         # A pooled tunnel can carry unrelated sessions sequentially. No
@@ -1020,12 +1020,12 @@ class Handler(BaseHTTPRequestHandler):
         self.session_id = self.request_id = self.adapter = None
         self.history_mode = None
         self.streaming = self.chunked = False
-        if self.keep_relay:
+        if self.relay_idle:
             # A negotiated KVM tunnel may idle between requests. As soon as
             # one byte arrives the usual framing and body timeout applies.
-            self.keep_relay = False
+            timeout, self.relay_idle = self.relay_idle, 0
             try:
-                self.connection.settimeout(135)
+                self.connection.settimeout(timeout)
                 if not self.rfile.peek(1):
                     self.close_connection = True
                     return
@@ -1061,12 +1061,16 @@ class Handler(BaseHTTPRequestHandler):
         h = digest(k)
         if h not in self.server.users:
             raise Failure(401, "Invalid gateway key")
-        self.keep_relay = self.headers.get_all("X-Orbit-Keepalive", []) == ["120"]
+        if self.headers.get_all("X-Orbit-Keepalive", []) == ["120"]:
+            # Only fixed, authenticated offers. Leave 15 seconds for the
+            # controller to discard an idle relay before the guest closes it.
+            extended = self.headers.get_all("X-Orbit-Relay-Idle", []) == ["600"]
+            self.relay_idle = 615 if extended else 135
         return h
 
     def end_headers(self):
-        if self.keep_relay and not self.close_connection:
-            self.send_header("Keep-Alive", "timeout=135")
+        if self.relay_idle and not self.close_connection:
+            self.send_header("Keep-Alive", f"timeout={self.relay_idle}")
         if self.session_id:
             self.send_header("X-Session-ID", self.session_id)
             self.send_header("X-Request-ID", self.request_id)

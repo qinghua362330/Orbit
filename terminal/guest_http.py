@@ -172,14 +172,21 @@ class GuestPool:
     def _request_headers(self, headers):
         return headers
 
-    def _last_idle_seconds(self, response):
+    def _last_idle_seconds(self, conn, response):
         return IDLE_SECONDS
 
-    def _park(self, conn, last_idle_seconds):
+    def _park(self, conn, response):
         with self._edit_idle() as retired:
             self._trim(retired, parking=True)
             if self._closed or len(self._idle) >= MAX_IDLE:
                 return False
+            if self._idle:
+                # A superseded lease stays short, even if the newest socket is
+                # borrowed or closed before the next expiry timer fires.
+                end, previous, _ = self._idle[-1]
+                self._idle[-1] = (end, previous, end)
+            # Reserve a longer lease only for a socket we will actually park.
+            last_idle_seconds = self._last_idle_seconds(conn, response)
             now = time.monotonic()
             self._idle.append((now + IDLE_SECONDS, conn, now + last_idle_seconds))
             self._schedule(self._idle[0][0])
@@ -237,11 +244,7 @@ class GuestPool:
                         or (not response.chunked and response.length == 0)
                     )
                 )
-            if (
-                complete
-                and _healthy(conn)
-                and self._park(conn, self._last_idle_seconds(response))
-            ):
+            if complete and _healthy(conn) and self._park(conn, response):
                 conn = None
         finally:
             if receipt:

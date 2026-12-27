@@ -308,6 +308,34 @@ class Managed(unittest.TestCase):
                 r.read()
         self.calls.assert_not_called()
 
+    def test_extended_kvm_idle_is_bounded_and_negotiated_once_per_request(self):
+        with closing(
+            HTTPConnection("127.0.0.1", self.g.server_port, timeout=5)
+        ) as client:
+            for base, offers, key, expected in (
+                ("120", ("600",), KEY, "timeout=615"),
+                ("120", (), KEY, "timeout=135"),
+                ("120", ("601",), KEY, "timeout=135"),
+                ("120", ("600", "600"), KEY, "timeout=135"),
+                (None, ("600",), KEY, None),
+                ("120", ("600",), KEY, "timeout=615"),
+                ("120", ("600",), None, None),
+            ):
+                client.putrequest("GET", "/v1/models")
+                if key:
+                    client.putheader("X-Api-Key", key)
+                if base:
+                    client.putheader("X-Orbit-Keepalive", base)
+                for value in offers:
+                    client.putheader("X-Orbit-Relay-Idle", value)
+                client.endheaders()
+                with client.getresponse() as r:
+                    self.assertEqual(r.status, 200 if key else 401)
+                    self.assertEqual(r.getheader("Keep-Alive"), expected)
+                    self.assertEqual(r.will_close, key is None)
+                    r.read()
+        self.calls.assert_not_called()
+
     def test_ambiguous_request_framing_always_closes_connection(self):
         for headers in [
             [("Content-Length", "1")],

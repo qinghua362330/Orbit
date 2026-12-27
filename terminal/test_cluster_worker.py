@@ -738,12 +738,14 @@ class RelayReuse(Case):
     """Real HTTP framing over socketpairs, with synthetic cold relay latency."""
 
     ACK = b"Keep-Alive: timeout=135\r\n"
+    LONG_ACK = b"Keep-Alive: timeout=615\r\n"
 
     def setUp(self):
         super().setUp()
         self.now = 0
         self.methods = []
         self.negotiations = []
+        self.extended = []
         self.timeouts = []
         self.reply_headers = b""
         self.status = 200
@@ -793,6 +795,7 @@ class RelayReuse(Case):
             src.read(int(headers.get("Content-Length", 0)))
         self.methods.append(method)
         self.negotiations.append(headers.get_all("X-Orbit-Keepalive", []))
+        self.extended.append(headers.get_all("X-Orbit-Relay-Idle", []))
         self.timeouts.append(conn.sock.gettimeout())
         if self.status is None:
             raise TimeoutError("synthetic timeout after dispatch")
@@ -922,6 +925,98 @@ class RelayReuse(Case):
         self.assertEqual(self.negotiations, [["120"]] * 4)
         self.assertEqual(self.methods, [b"GET", b"POST", b"GET", b"POST"])
 
+    def test_kvm_idle_extension_needs_both_peers_and_never_replays(self):
+        pool = self.pool()
+        self.reply_headers = self.LONG_ACK
+        self.request(pool)
+        self.assertEqual(self.extended, [["600"]])
+        self.assertEqual(self.negotiations, [["120"]])
+        self.advance(pool, 599)
+        self.assertEqual(self.methods, [b"POST"])
+        self.request(pool, "GET")
+        self.assertEqual(self.host.call_count, 1)
+        self.advance(pool, 599)
+        self.assertEqual(len(pool._idle), 1)
+        self.advance(pool, 1)
+        self.assertFalse(pool._idle)
+        self.request(pool)
+        self.assertEqual(self.host.call_count, 2)
+        self.advance(pool, 300)
+        self.status = None
+        with self.assertRaises(TimeoutError):
+            self.request(pool)
+        self.assertFalse(pool._idle)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"POST", b"POST"])
+        self.assertEqual(self.host.call_count, 2)
+
+    def test_kvm_extended_idle_keeps_only_one_generation_checked_socket(self):
+        pool = self.pool()
+        self.reply_headers = self.LONG_ACK
+        with pool.response("POST", "/v1/messages", b"{}", {}) as stream:
+            self.request(pool, "GET")
+            older = pool._idle[0][1]
+            self.assertEqual(stream.read(), b"{}")
+        self.advance(pool, 11)
+        self.assertIsNone(older.sock)
+        self.advance(pool, 290)
+        self.assertEqual(len(pool._idle), 1)
+        stale = pool._idle[0][1]
+        stale.proc.peer.close()
+        self.request(pool)
+        self.assertIsNone(stale.sock)
+        self.advance(pool, 290)
+        pool.guest.cid = "b" * 64
+        with self.assertRaises(http.client.NotConnected):
+            self.request(pool)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"POST"])
+        self.assertEqual(self.spawn.call_count, 3)
+        self.assertFalse(pool._idle)
+
+    def test_only_one_extended_channel_per_remote_node(self):
+        first, second, other = self.pool(), self.pool(), self.pool()
+        self.assertEqual(first.guest.node, second.guest.node)
+        other.guest.node = "node-b"
+        self.reply_headers = self.LONG_ACK
+        self.request(first)
+        self.request(second)
+        self.request(other)
+        self.advance(first, 156)
+        self.advance(second, 0)
+        self.advance(other, 0)
+        self.assertEqual(len(first._idle), 1)
+        self.assertFalse(second._idle)
+        self.assertEqual(len(other._idle), 1)
+        # A closed socket must give the extension back even if still referenced.
+        retired = first._idle[0][1]
+        first.close()
+        self.assertIsNone(retired.sock)
+        self.request(second)
+        self.advance(second, 156)
+        self.assertEqual(len(second._idle), 1)
+        self.assertEqual(self.host.call_count, 4)
+
+    def test_replacing_then_losing_the_newest_relay_cannot_revive_an_old_lease(self):
+        first, second = self.pool(), self.pool()
+        self.reply_headers = self.LONG_ACK
+        with first.response("POST", "/v1/messages", b"{}", {}) as active:
+            self.request(first, "GET")
+            older = first._idle[-1][1]
+            self.assertEqual(active.read(), b"{}")
+        self.assertEqual(len(first._idle), 2)
+        self.status = None
+        with self.assertRaises(TimeoutError):
+            self.request(first)
+        self.assertIs(first._idle[0][1], older)
+        self.status = 200
+        self.request(second)
+        self.advance(first, 11)
+        self.assertIsNone(older.sock)
+        self.assertFalse(first._idle)
+        self.advance(second, 150)
+        self.assertEqual(len(second._idle), 1)
+        self.assertEqual(self.host.call_count, 3)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"POST", b"POST"])
+
     def test_only_the_current_successful_exact_ack_can_extend_kvm_idle(self):
         pool = self.pool()
         for headers, status in (
@@ -930,6 +1025,10 @@ class RelayReuse(Case):
             (b"Keep-Alive: timeout=135, max=1\r\n", 200),
             (b"Keep-Alive: timeout=134\r\n", 200),
             (self.ACK, 400),
+            (self.LONG_ACK, 400),
+            (self.LONG_ACK + self.ACK, 200),
+            (self.LONG_ACK * 2, 200),
+            (b"Keep-Alive: timeout=614\r\n", 200),
         ):
             with self.subTest(headers=headers, status=status):
                 self.reply_headers, self.status = self.ACK, 200
@@ -946,6 +1045,7 @@ class RelayReuse(Case):
         self.reply_headers, self.status = self.ACK, 200
         self.request(docker)
         self.assertEqual(self.negotiations[-1], [])
+        self.assertEqual(self.extended[-1], [])
         self.advance(docker, 11)
         self.assertFalse(docker._idle)
 
