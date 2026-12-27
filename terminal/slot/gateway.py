@@ -296,7 +296,6 @@ class Gateway(ThreadingHTTPServer):
         # and lives in the guest HOME. Only one may be outstanding at a time.
         self.login_epoch = 0
         self.control_lock = threading.Lock()
-        self.quota = quota.Cache()
         self.login = Login(
             official=official,
             expected_proxy=expected_proxy,
@@ -304,6 +303,7 @@ class Gateway(ThreadingHTTPServer):
             on_account_change=self._refresh_signed_in_standby,
         )
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
+        self.quota = quota.Cache(self.login.home if self.mode == "live" else None)
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
         self.discovered_models = ()
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")

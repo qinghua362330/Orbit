@@ -49,17 +49,41 @@ def _empty(status):
 class Cache:
     """One in-memory snapshot per guest. Never retain an account identifier."""
 
-    def __init__(self):
+    def __init__(self, home=None):
         self._lock = threading.Lock()
         self._refresh = threading.Lock()
+        self._profile = home / ".claude" / ".credentials.json" if home else None
+        self._version = None
         self.clear()
+
+    def _reset(self, status="empty"):
+        self._generation = object()
+        self._last = _empty(status)
+        self._checked = None
+        self._next = 0
+
+    def _sync_profile(self):
+        # A CLI running in an existing PTY can change accounts without going
+        # through Login. Only compare local file metadata, never open the
+        # credential file. A concurrent replacement also invalidates probes.
+        if self._profile is None:
+            return
+        try:
+            st = self._profile.lstat()
+            version = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns)
+        except FileNotFoundError:
+            version = None
+        except OSError:
+            self._reset("unavailable")
+            return
+        if self._version != version:
+            self._version = version
+            self._reset()
 
     def clear(self, status="empty"):
         with self._lock:
-            self._generation = object()
-            self._last = _empty(status)
-            self._checked = None
-            self._next = 0
+            self._sync_profile()
+            self._reset(status)
             return self._view()
 
     def _view(self, status=None):
@@ -80,21 +104,23 @@ class Cache:
 
     def read(self, status=None):
         with self._lock:
+            self._sync_profile()
             return self._view(status)
 
     def refresh(self, fetch):
         # GET never waits for CLI startup. Do not queue duplicate probes when
         # a user opens the detail page while a fleet refresh is in progress.
         if not self._refresh.acquire(blocking=False):
-            with self._lock:
-                return self._view("busy")
+            return self.read("busy")
         try:
             with self._lock:
+                self._sync_profile()
                 if time.monotonic() < self._next:
                     return self._view()
                 generation = self._generation
             result = fetch()
             with self._lock:
+                self._sync_profile()
                 if generation is not self._generation:
                     return self._view()
                 status = result["status"]

@@ -248,6 +248,41 @@ class GuestControls(unittest.TestCase):
             self.assertEqual(self.req("quota", {})["status"], "signed_out")
             self.probe.assert_called_once()
 
+    def test_manual_terminal_switch_invalidates_read_only_views_before_next_probe(self):
+        profile = self.home / ".claude" / ".credentials.json"
+        profile.parent.mkdir(exist_ok=True)
+        profile.touch()
+        self.probe.side_effect = [reading(91), reading(9)]
+        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 91)
+        replacement = profile.with_suffix(".new")
+        replacement.touch()
+        replacement.replace(profile)
+        with patch.object(Path, "open", side_effect=AssertionError("no reads")):
+            self.assertEqual(self.req("quota")["status"], "empty")
+            self.assertIsNone(self.req("quota")["five_hour"])
+        self.probe.assert_called_once()
+        self.status.assert_called_once()
+        self.assertEqual(self.req("quota", {})["five_hour"]["used_percentage"], 9)
+        profile.unlink()
+        self.assertIsNone(self.req("quota")["five_hour"])
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_switch_or_metadata_failure_during_probe_discards_result(self):
+        profile = self.home / ".claude" / ".credentials.json"
+        profile.parent.mkdir(exist_ok=True)
+
+        def switch(*_):
+            profile.touch()
+            return reading(91)
+
+        self.probe.side_effect = switch
+        self.assertIsNone(self.req("quota", {})["five_hour"])
+        self.probe.side_effect = None
+        self.assertEqual(self.req("quota", {})["status"], "ok")
+        with patch.object(Path, "lstat", side_effect=PermissionError):
+            self.assertEqual(self.req("quota")["status"], "unavailable")
+        self.assertIsNone(self.req("quota")["five_hour"])
+
     def test_manual_switch_during_cooldown_never_reuses_the_previous_account(self):
         self.status.return_value = {"loggedIn": True, "email": "one@example.invalid"}
         self.probe.side_effect = [reading(91), reading(9), reading(0)]
