@@ -9,6 +9,7 @@ from http.client import HTTPConnection
 from unittest.mock import patch
 
 import mock_model
+import runtime
 from demo_files import pdf
 from gateway import start_gateway
 from runtime import Failure, Slot
@@ -53,6 +54,40 @@ def raw_reply(text):
 
 
 class ParameterChecks(unittest.TestCase):
+    def test_native_cache_removes_only_validated_protocol_hints(self):
+        one = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral", "ttl": "5m"}
+        schema = {"type": "object", "properties": {"cache_control": {"type": "string"}}}
+        tool = {**TOOL, "cache_control": one, "input_schema": schema}
+        body = req(
+            [
+                {"type": "text", "text": "read", "cache_control": short},
+                {**IMAGE, "cache_control": one},
+            ],
+            system=[{"type": "text", "text": "hello", "cache_control": one}],
+            tools=[tool],
+            cache_control=one,
+        )
+        before = json.dumps(body)
+        r = Request(body, native_cache=True, declared_tools=[tool])
+        self.assertTrue(r.short_cache)
+        self.assertEqual(r.system, "hello")
+        self.assertEqual(r.prompt, [{"type": "text", "text": "read"}, IMAGE])
+        self.assertEqual(r.tools["lookup"]["inputSchema"], schema)
+        extra = json.loads(r.extra)
+        self.assertNotIn("cache_control", extra)
+        self.assertNotIn("cache_control", extra["tools"][0])
+        self.assertEqual(extra["tools"][0]["input_schema"], schema)
+        self.assertEqual(json.dumps(body), before)
+        self.assertFalse(Request(req(cache_control=one), native_cache=True).short_cache)
+        for bad in [
+            req(cache_control={"type": "ephemeral", "ttl": "3h"}),
+            req(tools=[{**tool, "cache_control": "bad"}]),
+            req([{"type": "text", "text": "test", "cache_control": {}}]),
+        ]:
+            with self.assertRaisesRegex(ValueError, "cache_control"):
+                Request(bad, native_cache=True)
+
     def test_only_demo_budget_trailer_is_removed_from_tool_echo(self):
         line = "value\n<system-reminder>\n<total_tokens>417 tokens left</total_tokens>\n</system-reminder>"
         self.assertEqual(mock_model._tool_text(line), "value")
@@ -330,6 +365,80 @@ class InstalledCLI(unittest.TestCase):
 
     def sent(self):
         return self.wire.call_args.args[0]
+
+    def test_native_cache_alma_reuse_and_resume_with_one_hour_cli(self):
+        # Use the original CLI and a loopback model. Emulate the native
+        # subscription TTL without a login or any live provider traffic.
+        terminal = runtime.Terminal
+
+        def one_hour(cmd, cwd, env, **kwargs):
+            env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = "1h"
+            return terminal(cmd, cwd, env, **kwargs)
+
+        self.enterContext(patch.object(runtime, "Terminal", one_hour))
+        self.enterContext(patch.object(self.server, "mode", "live"))
+        short = {"type": "ephemeral"}
+        long = {"type": "ephemeral", "ttl": "1h"}
+        sid = None
+        for i, marker in enumerate([short, long, short, short, short, short, long]):
+            if i == 5:
+                self.server.saved[sid].warm_until = 0
+            text = {"type": "text", "text": f"probe {i}", "cache_control": marker}
+            b = req(
+                [text, {"type": "text", "text": " end"}],
+                model="claude-opus-5-6",
+                max_tokens=128000,
+                stream=True,
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "xhigh"},
+                tools=[{**TOOL, "cache_control": marker}],
+                tool_choice={"type": "auto"},
+                system=[{"type": "text", "text": "Be brief.", "cache_control": marker}],
+                cache_control=marker,
+            )
+            sid, events = self.call(b, sid=sid)
+            self.assertEqual(events[-1]["type"], "message_stop")
+            self.assertEqual(self.wire.call_count, i + 1)
+            self.assertEqual(self.server.saved[sid].reused, i not in (0, 5))
+            wire = self.sent()
+            self.assertNotIn("cache_control", wire)
+            blocks = [*wire.get("tools", []), *wire["system"]]
+            for m in wire["messages"]:
+                if isinstance(m["content"], list):
+                    blocks.extend(m["content"])
+            ttl = [
+                v["cache_control"].get("ttl", "5m")
+                for v in blocks
+                if "cache_control" in v
+            ]
+            self.assertGreater(len(ttl), 0)
+            self.assertLessEqual(len(ttl), 4)
+            self.assertEqual(set(ttl), {marker.get("ttl", "5m")})
+
+    def test_cli_invalid_request_stays_400_without_provider_text(self):
+        def reject(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            raw = json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "private test value in invalid cache_control",
+                    },
+                }
+            ).encode()
+            handler.send_response(400)
+            handler.send_header("content-type", "application/json")
+            handler.send_header("content-length", str(len(raw)))
+            handler.send_header("x-should-retry", "false")
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        with patch.object(mock_model._MockHandler, "do_POST", reject):
+            _, data = self.call(req("test", stream=True), expect=400)
+        self.assertEqual(data["error"]["type"], "invalid_request_error")
+        self.assertEqual(data["error"]["code"], "400")
+        self.assertNotIn("private test value", json.dumps(data))
 
     def test_inline_media_matches_bytes_on_each_route(self):
         data = pdf()

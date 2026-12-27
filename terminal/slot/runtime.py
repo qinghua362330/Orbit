@@ -128,6 +128,7 @@ class Slot:
         self.cooling = None
         self.process_profile = None
         self.process_extra = ""
+        self.process_short_cache = False
         self.config_request = None
         self.name = ""
         self.response_id = None
@@ -220,6 +221,8 @@ class Slot:
             )
         if req.extra and len(req.extra.encode()) <= MAX_LAUNCH_EXTRA:
             env["CLAUDE_CODE_EXTRA_BODY"] = req.extra
+        if req.short_cache:
+            env["FORCE_PROMPT_CACHING_5M"] = "1"
         # A slot with a bound egress proxy must leave only through it. The
         # binding is checked on every launch, never cached across processes.
         try:
@@ -305,6 +308,7 @@ class Slot:
             self.process_tokens = req.tokens
             self.process_profile = req.profile
             self.process_extra = env.get("CLAUDE_CODE_EXTRA_BODY", "")
+            self.process_short_cache = req.short_cache
             proc = self.terminal.process
             self.events = self.read_cli(proc)
         if self.warming:
@@ -324,7 +328,8 @@ class Slot:
 
     def configure_turn(self, req, *, followup=None):
         """Switch only validated, per-turn model fields, never arbitrary CLI settings."""
-        if req.extra == self.process_extra and not followup:
+        change_ttl = req.short_cache != self.process_short_cache
+        if req.extra == self.process_extra and not change_ttl and not followup:
             return
         # Waiting on the CLI acknowledgement is essential while an MCP tool is
         # pending. Publishing the result first could reapply a previous force
@@ -337,6 +342,9 @@ class Slot:
             # MCP output. Queue it while the tool is paused. The following
             # control reply confirms the CLI consumed stdin before we unblock it.
             queued = [self.user_event(followup)] if followup else []
+            env = {"CLAUDE_CODE_EXTRA_BODY": req.extra or "{}"}
+            if change_ttl:
+                env["FORCE_PROMPT_CACHING_5M"] = "1" if req.short_cache else "0"
             self.write(
                 self.terminal.process,
                 *queued,
@@ -345,15 +353,14 @@ class Slot:
                     "request_id": self.config_request,
                     "request": {
                         "subtype": "apply_flag_settings",
-                        "settings": {
-                            "env": {"CLAUDE_CODE_EXTRA_BODY": req.extra or "{}"}
-                        },
+                        "settings": {"env": env},
                     },
                 },
             )
             if next(self.events)["type"] != "configured":
                 raise upstream("Claude Code did not accept the turn options")
             self.process_extra = req.extra
+            self.process_short_cache = req.short_cache
         finally:
             self.config_request = None
 
@@ -447,6 +454,18 @@ class Slot:
                                 raise Failure(
                                     409,
                                     "The CLI could not resume this session. No automatic replay.",
+                                )
+                            # The CLI's free-form result and api_error_params can
+                            # contain parts of the input. Return only a fixed
+                            # classification so clients do not retry a bad request.
+                            if (
+                                type(obj.get("api_error_status")) is int
+                                and obj["api_error_status"] == 400
+                                and obj.get("api_error_type") == "invalid_request_error"
+                            ):
+                                raise Failure(
+                                    400,
+                                    "Claude Code rejected the request. Check messages, tools and model options.",
                                 )
                             raise upstream(
                                 "Claude Code failed. Check credentials, model access and limits."

@@ -4,7 +4,7 @@ use super::{ApiKeyAuthRecord, Backend, Bytes, GatewayDataPlane, Method, Value};
 use crate::proxy::current_time_ms;
 use gateway_store::{BillingDelta, UsageLogRow};
 use gateway_upstream::{api_key_kind_for_log, format_utc_rfc3339_ms, group_id_for_log};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) fn valid_receipt(value: &str) -> bool {
     value.strip_prefix("req_").is_some_and(|s| {
@@ -12,6 +12,46 @@ pub(super) fn valid_receipt(value: &str) -> bool {
             && s.bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     })
+}
+
+fn receipt_failure(status: Option<i32>, cancelled: bool) -> (i32, &'static str) {
+    if cancelled {
+        return (499, "client_cancelled");
+    }
+    // The guest sends 400 before committing headers, but a stream can fail
+    // after HTTP 200. Classify from the status alone, without logging the body.
+    match status {
+        Some(400) => (400, "invalid_request_error"),
+        Some(code @ 400..=599) => (code, "terminal_error"),
+        Some(_) => (500, "terminal_error"),
+        None => (502, "terminal_error"),
+    }
+}
+
+async fn collect_receipt<F: Future<Output = Option<Value>>>(
+    cancelled: bool,
+    mut fetch: impl FnMut() -> F,
+) -> Option<Value> {
+    // A single KVM usage lookup can take more than a second. Share one
+    // deadline across the GETs, snapshot fallback and backoff.
+    let budget = Duration::from_secs(if cancelled { 8 } else { 3 });
+    let deadline = tokio::time::Instant::now() + budget;
+    // Keep room for one last read if the row was still being committed.
+    let last_poll = deadline - Duration::from_millis(150);
+    tokio::time::timeout_at(deadline, async {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let row = fetch().await;
+            let now = tokio::time::Instant::now();
+            if row.is_some() || now >= last_poll {
+                return row;
+            }
+            tokio::time::sleep_until((now + delay).min(last_poll)).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(super) struct Receipt {
@@ -121,22 +161,18 @@ impl Receipt {
         (item["route"].as_str() == self.row.path.as_deref()).then(|| item.take())
     }
     pub(super) async fn settle(mut self, worker: &Backend, cancelled: bool) {
-        let end = Instant::now() + Duration::from_secs(if cancelled { 8 } else { 3 });
-        let mut delay = Duration::from_millis(20);
-        let mut item = None;
-        while Instant::now() < end {
-            if let Ok(Some(row)) =
-                tokio::time::timeout(Duration::from_secs(1), self.fetch(worker)).await
-            {
-                item = Some(row);
-                break;
-            }
-            tokio::time::sleep(delay).await;
-            delay = std::cmp::min(delay * 2, Duration::from_millis(500));
-        }
+        let item = collect_receipt(cancelled, || self.fetch(worker)).await;
         let row = &mut self.row;
         let Some(detail) = item else {
-            row.error_code = Some("terminal_usage_missing".into());
+            // The HTTP rejection is known even when accounting is delayed.
+            row.error_code = Some(
+                if row.status == Some(400) {
+                    "invalid_request_error"
+                } else {
+                    "terminal_usage_missing"
+                }
+                .into(),
+            );
             row.final_state = Some("unverified".into());
             tracing::warn!(request_id=%row.request_id,"terminal usage receipt unavailable");
             self.dp.log_sink.enqueue_usage(self.row);
@@ -158,19 +194,9 @@ impl Receipt {
         row.duration_ms = ms("elapsed_ms");
         let ok = matches!(detail["status"].as_str(), Some("ok" | "tool"));
         if !ok {
-            row.status = Some(if detail["status"] == "cancelled" {
-                499
-            } else {
-                row.status.unwrap_or(502).max(500)
-            });
-            row.error_code = Some(
-                if detail["status"] == "cancelled" {
-                    "client_cancelled"
-                } else {
-                    "terminal_error"
-                }
-                .into(),
-            );
+            let (status, code) = receipt_failure(row.status, detail["status"] == "cancelled");
+            row.status = Some(status);
+            row.error_code = Some(code.into());
         }
         row.final_state = Some(
             if !ok {
@@ -211,5 +237,77 @@ impl Receipt {
             }
         }
         self.dp.log_sink.enqueue_usage(self.row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_preserves_http_errors_and_marks_late_stream_failures() {
+        assert_eq!(
+            receipt_failure(Some(400), false),
+            (400, "invalid_request_error")
+        );
+        for status in [401, 429, 500, 503, 599] {
+            assert_eq!(
+                receipt_failure(Some(status), false),
+                (status, "terminal_error")
+            );
+        }
+        assert_eq!(receipt_failure(Some(200), false), (500, "terminal_error"));
+        assert_eq!(receipt_failure(None, false), (502, "terminal_error"));
+        assert_eq!(receipt_failure(Some(200), true), (499, "client_cancelled"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_usage_lookup_completes_in_a_single_attempt() {
+        let mut attempts = 0;
+        let receipt = collect_receipt(false, || {
+            attempts += 1;
+            async {
+                tokio::time::sleep(Duration::from_millis(1800)).await;
+                Some(Value::Bool(true))
+            }
+        })
+        .await;
+        assert!(receipt.is_some());
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_leaves_time_to_read_a_late_receipt() {
+        let start = tokio::time::Instant::now();
+        let receipt = collect_receipt(false, || async {
+            (start.elapsed() >= Duration::from_millis(2550)).then_some(Value::Bool(true))
+        })
+        .await;
+        assert!(receipt.is_some());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_share_one_deadline_including_backoff() {
+        for (cancelled, seconds) in [(false, 3), (true, 8)] {
+            let start = tokio::time::Instant::now();
+            let mut attempts = 0;
+            let receipt = collect_receipt(cancelled, || {
+                attempts += 1;
+                let first = attempts == 1;
+                async move {
+                    if !first {
+                        tokio::time::sleep(Duration::from_secs(9)).await;
+                    }
+                    None
+                }
+            })
+            .await;
+            assert!(receipt.is_none());
+            assert_eq!(attempts, 2);
+            assert!(
+                start.elapsed().abs_diff(Duration::from_secs(seconds)) < Duration::from_millis(10)
+            );
+        }
     }
 }

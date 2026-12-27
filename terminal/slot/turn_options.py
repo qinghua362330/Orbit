@@ -74,12 +74,8 @@ def cache_policy(v):
     return v.copy()
 
 
-def cache_layout(body):
-    """Normalize caller breakpoints in provider order without copying media.
-
-    Claude Code supplies its own system and history breakpoints when it resumes.
-    Validate those positions too, but never resubmit a transcript to move one.
-    """
+def _cache_points(body):
+    """Validate only protocol metadata, never fields inside tool arguments."""
     points = []
 
     def collect(blocks, parent=None):
@@ -99,8 +95,30 @@ def cache_layout(body):
                 collect(msg.get("content"), n)
     if body.get("cache_control") is not None:
         points.append((None, None, cache_policy(body["cache_control"]), None))
+    return points
+
+
+def native_cache_layout(body):
+    """Let Claude Code own breakpoints, including those in resumed history.
+
+    The CLI inserts its own system and message markers after parsing our input.
+    An earlier caller marker can put 5m before 1h, or accumulate on every turn.
+    Respect a short TTL without opting a user into higher-priced 1h writes.
+    """
+    points = _cache_points(body)
+    short = any(policy.get("ttl", "5m") == "5m" for _, _, policy, _ in points)
+    return _layout(body, points, native=True), short
+
+
+def cache_layout(body):
+    """Normalize caller breakpoints in provider order without copying media."""
+    return _layout(body, _cache_points(body), native=False)
+
+
+def _layout(body, points, *, native):
     if not points:
         return body
+    messages = body.get("messages")
     remaining = sum(
         typ not in ("thinking", "redacted_thinking") for _, _, _, typ in points
     )
@@ -110,7 +128,7 @@ def cache_layout(body):
     for parent, i, policy, typ in points:
         # Prefer the newest useful boundaries. Never increase a requested
         # TTL, which could change cache-write charges on a real provider.
-        if typ in ("thinking", "redacted_thinking"):
+        if native or typ in ("thinking", "redacted_thinking"):
             policy = None
         else:
             remaining -= 1
@@ -124,7 +142,10 @@ def cache_layout(body):
             else:
                 continue
         if parent is None:
-            updated["cache_control"] = policy
+            if policy is None:
+                updated.pop("cache_control", None)
+            else:
+                updated["cache_control"] = policy
             continue
         if parent not in copied:
             if type(parent) is int:

@@ -457,7 +457,12 @@ class Gateway(ThreadingHTTPServer):
         options.setdefault("max_tokens", 4096)
         options.setdefault("model", self.models[0])
         # Build exactly the launch settings of a normal call, without a model turn.
-        req = Request(options, deepseek=bool(self.deepseek_key), prepare=True)
+        req = Request(
+            options,
+            deepseek=bool(self.deepseek_key),
+            prepare=True,
+            native_cache=self.mode == "live",
+        )
         req.path = "/v1/messages"
         req.previous_id = None
         slot = self.claim(owner, req, preparing=True, standby=standby)
@@ -1090,6 +1095,7 @@ class Handler(BaseHTTPRequestHandler):
                 adapter.body if adapter else body,
                 deepseek=bool(self.server.deepseek_key),
                 declared_tools=adapter.declared_tools if adapter else None,
+                native_cache=self.server.mode == "live",
             )
             if adapter:
                 adapter.model = req.model

@@ -5,7 +5,15 @@ import json
 import re
 
 import media
-from turn_options import OPTIONS, cache_layout, cache_policy, check, configure, output
+from turn_options import (
+    OPTIONS,
+    cache_layout,
+    cache_policy,
+    check,
+    configure,
+    native_cache_layout,
+    output,
+)
 
 MODELS = ("sonnet", "opus", "haiku")
 MODEL_PATTERN = re.compile(
@@ -203,14 +211,30 @@ def plain_conversation(route, model, profile):
 
 
 class Request:
-    def __init__(self, b, *, deepseek=False, prepare=False, declared_tools=None):
+    def __init__(
+        self,
+        b,
+        *,
+        deepseek=False,
+        prepare=False,
+        declared_tools=None,
+        native_cache=False,
+    ):
         self.affinity = None
         check(isinstance(b, dict), "Expected JSON object")
         unknown = (
             set(b) - OPTIONS - {"model", "messages", "max_tokens", "system", "stream"}
         )
         check(not unknown, "Unsupported fields: " + ", ".join(sorted(unknown))[:140])
-        b = cache_layout(b)
+        self.short_cache = False
+        if native_cache:
+            b, self.short_cache = native_cache_layout(b)
+            if declared_tools is not None:
+                catalog, short = native_cache_layout({"tools": declared_tools})
+                declared_tools = catalog["tools"]
+                self.short_cache |= short
+        else:
+            b = cache_layout(b)
         self.effort, fmt = output(b)
         self.model = b.get("model")
         check(
