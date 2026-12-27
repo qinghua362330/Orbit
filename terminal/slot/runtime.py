@@ -155,6 +155,7 @@ class Slot:
         self.cli_idle = False
         self.discovered_models = ()
         self.pending = {}
+        self.pending_echo = None
         self.deadline = 0
         self.lock = threading.Lock()
         self.closed = False

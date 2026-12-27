@@ -108,6 +108,70 @@ def history_keys(messages, previous="", public=None):
     return exact, None
 
 
+def tool_echo(messages, tools, previous="", public=None):
+    """Index only optional defaults in the most recent assistant tool calls.
+
+    Some clients materialize JSON Schema defaults before echoing tool_use.
+    Compare their history without just those values, and separately remember
+    which ones were explicit. A caller may add defaults, never drop arguments.
+    The original request, tool input and v1 archive format remain untouched.
+    """
+    if not messages or messages[-1]["role"] != "assistant":
+        return None
+    explicit = set()
+    blocks = []
+    for block in messages[-1]["content"]:
+        if block["type"] == "tool_use" and block["name"] in tools:
+            schema = tools[block["name"]]["inputSchema"]
+            props = schema.get("properties")
+            required = schema.get("required", [])
+            if (
+                isinstance(props, dict)
+                and isinstance(required, list)
+                and all(isinstance(name, str) for name in required)
+            ):
+                required = set(required)
+                args = {}
+                for key, value in block["input"].items():
+                    spec = props.get(key)
+                    if (
+                        isinstance(spec, dict)
+                        and "default" in spec
+                        and key not in required
+                        and value == spec["default"]
+                        # JSON true differs from 1, even in a nested object.
+                        and digest(value) == digest(spec["default"])
+                    ):
+                        explicit.add((block["id"], key))
+                    else:
+                        args[key] = value
+                block = {**block, "input": args}
+        blocks.append(block)
+    if not explicit:
+        return None
+    message = {"role": "assistant", "content": blocks}
+    return history_keys([*messages[:-1], message], previous, public), explicit
+
+
+def matches_tool_echo(slot, owner, req):
+    """The alternate digest is usable only by the original waiting process."""
+    if not (
+        req.tool_echo
+        and slot.pending
+        and slot.phase == "waiting_tool"
+        and slot.pending.keys() == req.results.keys()
+        and slot.owner == owner
+        and slot.path == req.path
+        and slot.profile == req.profile
+        and slot.scope_digest == req.scope_digest
+        and (not req.affinity or req.affinity == slot.affinity)
+    ):
+        return False
+    (incoming, _), supplied = req.tool_echo
+    original, sent = slot.pending_echo or ((slot.prefix, slot.visible_prefix), set())
+    return incoming in original and sent < supplied
+
+
 def input_digest(req, prefix, latest):
     # Transport options can change on a retry. Never keep an extra prompt.
     return digest([req.path, req.scope_digest, prefix, latest])
@@ -236,6 +300,14 @@ class Gateway(ThreadingHTTPServer):
                         owner, input_digest(req, public or prefix, latest), req.affinity
                     )
                 identity = self.archive.seek(owner, req, prefix)
+                if not identity and req.tool_echo:
+                    matches = [
+                        s.id
+                        for s in self.saved.values()
+                        if matches_tool_echo(s, owner, req)
+                    ]
+                    if len(matches) == 1:
+                        identity = matches[0]
             else:
                 matches = [
                     s.id
@@ -316,10 +388,14 @@ class Gateway(ThreadingHTTPServer):
             raise Failure(409, "Session expired, busy or unknown")
         # The CLI receives only the newest input. A matching ID alone must
         # never import missing messages, change tools or switch protocols.
-        if (prefix and prefix not in (head, visible)) or (
-            head and (profile != req.profile or path != req.path)
-        ):
+        if head and (profile != req.profile or path != req.path):
             raise Failure(409, "History or settings do not match this session")
+        if prefix and prefix not in (head, visible):
+            if not prev or not matches_tool_echo(prev, owner, req):
+                raise Failure(409, "History or settings do not match this session")
+            # Future client histories include the applied defaults. Adopt
+            # that prefix only when the handoff commits successfully.
+            req.echo_prefix = (prefix, public)
         return prev, row
 
     def claim(
@@ -343,6 +419,15 @@ class Gateway(ThreadingHTTPServer):
         # Hash large attachments outside the lock shared with unrelated chats.
         req.import_history = False
         prefix, public = history_keys(req.messages[:-1])
+        req.echo_prefix = req.tool_echo = None
+        if (
+            req.results
+            and prefix
+            and self.mode == "live"
+            and self.archive
+            and req.path == "/v1/messages"
+        ):
+            req.tool_echo = tool_echo(req.messages[:-1], req.tools)
         latest = None
         if (
             self.mode == "live"
@@ -411,6 +496,7 @@ class Gateway(ThreadingHTTPServer):
                 if standby:
                     slot.login_epoch = self.login_epoch
             slot.started = now
+            slot.pending_echo = None
             if not slot.prefix:
                 slot.affinity = req.affinity
             slot.scope_digest = req.scope_digest
@@ -465,9 +551,11 @@ class Gateway(ThreadingHTTPServer):
                 # A refusal, a stop before the first token or a hosted-tool
                 # response can lack public text. Keep the explicit continuation ID.
                 history.append({"role": "assistant", "content": []})
-            next_prefix, next_public = history_keys(
-                history, slot.prefix, slot.visible_prefix
-            )
+            previous = req.echo_prefix or (slot.prefix, slot.visible_prefix)
+            next_prefix, next_public = history_keys(history, *previous)
+            echo = None
+            if slot.pending and self.mode == "live" and req.path == "/v1/messages":
+                echo = tool_echo(history, req.tools, *previous)
         with self.lock:
             if self.closing:
                 raise Failure(503, "Stopping")
@@ -476,6 +564,7 @@ class Gateway(ThreadingHTTPServer):
                     slot.resume_count += 1
                 slot.prefix = next_prefix
                 slot.visible_prefix = next_public
+                slot.pending_echo = echo
                 slot.response_id = req.response_id
                 slot.turns += 1
                 slot.last_use = int(time.time() * 1000)

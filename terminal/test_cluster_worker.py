@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -764,7 +765,8 @@ class RelayReuse(Case):
         )
 
     def pool(self, runtime="kvm"):
-        guest = self.saved(name=runtime, runtime_type=runtime).container
+        name = f"{runtime}-{len(self.registry.machines)}"
+        guest = self.saved(name=name, runtime_type=runtime).container
         guest.cid = CID
         pool = ce.RelayPool(guest, SimpleNamespace(poll=lambda: None), 1)
         self.addCleanup(pool.close)
@@ -820,6 +822,78 @@ class RelayReuse(Case):
             if pool._timer:
                 self.assertGreater(pool._timer_due, self.now)
         self.now = until
+
+    RECEIPT = "/v1/usage?request_id=req_" + "a" * 32 + "&limit=1"
+
+    def test_hot_receipt_can_give_its_relay_back_to_a_tool_result(self):
+        for action in ("complete", "abandon", "close"):
+            with self.subTest(action=action), ThreadPoolExecutor(1) as executor:
+                pool = self.pool()
+                wait_for = pool._available.wait_for
+                entered = threading.Event()
+
+                def waiting(condition, timeout):
+                    self.assertEqual(timeout, 0.2)
+                    entered.set()
+                    # A generous test deadline keeps the handshake deterministic.
+                    return wait_for(condition, timeout=3)
+
+                count = self.host.call_count
+                self.request(pool)
+                with (
+                    patch.object(pool._available, "wait_for", waiting),
+                    pool.response("GET", self.RECEIPT, None, {}) as reply,
+                ):
+                    future = executor.submit(self.request, pool)
+                    self.assertTrue(entered.wait(timeout=2))
+                    if action == "close":
+                        pool.close()
+                        with self.assertRaises(http.client.NotConnected):
+                            future.result(timeout=1)
+                    if action != "abandon":
+                        self.assertEqual(reply.read(), b"{}")
+                if action != "close":
+                    future.result(timeout=1)
+                self.assertEqual(
+                    self.host.call_count - count, 2 if action == "abandon" else 1
+                )
+                self.assertEqual(pool._hot_receipts, 0)
+                self.assertFalse(pool._waiting)
+
+    def test_hot_receipt_timeout_falls_back_once_without_replaying_post(self):
+        pool = self.pool()
+        self.request(pool)
+        with (
+            pool.response("GET", self.RECEIPT, None, {}) as reply,
+            patch.object(pool._available, "wait_for", return_value=False) as wait,
+        ):
+            self.request(pool)
+            wait.assert_called_once()
+            self.assertEqual(wait.call_args.kwargs["timeout"], 0.2)
+            self.assertEqual(reply.read(), b"{}")
+        self.assertEqual(self.host.call_count, 2)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"POST"])
+
+    def test_only_a_warm_kvm_receipt_can_delay_a_post(self):
+        for runtime, warm, path in (
+            ("docker", True, self.RECEIPT),
+            ("kvm", False, self.RECEIPT),
+            ("kvm", True, "/v1/usage"),
+            ("kvm", True, self.RECEIPT + "&other=1"),
+            ("kvm", True, "/v1/messages"),
+        ):
+            with self.subTest(runtime=runtime, warm=warm, path=path):
+                pool = self.pool(runtime)
+                if warm:
+                    self.request(pool)
+                method = "POST" if path == "/v1/messages" else "GET"
+                with (
+                    pool.response(method, path, None, {}) as reply,
+                    patch.object(pool._available, "wait_for") as wait,
+                ):
+                    self.request(pool)
+                    wait.assert_not_called()
+                    self.assertEqual(reply.read(), b"{}")
 
     def test_kvm_probe_stream_and_usage_negotiate_on_each_lease(self):
         machine = self.saved()

@@ -2,6 +2,7 @@
 
 import contextlib
 import http.client
+import re
 import select
 import threading
 import time
@@ -13,6 +14,7 @@ CONNECT_SECONDS = 3
 CONTROL_SECONDS = 195
 RESPONSE_SECONDS = 975
 INFERENCE = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
+RECEIPT = re.compile(r"/v1/usage\?request_id=req_[a-f0-9]{32}&limit=1")
 
 
 def _healthy(conn):
@@ -40,6 +42,10 @@ class GuestPool:
         self.since = since
         self._exited = exited
         self._lock = threading.Lock()
+        self._available = threading.Condition(self._lock)
+        self.receipt_wait = 0
+        self._hot_receipts = 0
+        self._waiting = False
         self._idle = deque()
         self._timer = None
         self._timer_due = 0
@@ -68,6 +74,7 @@ class GuestPool:
         # Retire the pool immediately; late returns will close rather than park.
         with self._edit_idle() as retired:
             self._closed = True
+            self._available.notify_all()
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -117,8 +124,26 @@ class GuestPool:
             self._timer = None
             self._schedule(self._trim(retired))
 
-    def _borrow(self):
+    def _borrow(self, *, inference=False):
         with self._edit_idle() as retired:
+            # The gateway fetches a small indexed usage receipt at EOF. A
+            # rapid tool result can race this GET for the only warm relay.
+            # Only one POST may wait, never for a stream or a cold connect.
+            if (
+                inference
+                and self._hot_receipts
+                and not self._idle
+                and not self._waiting
+                and not self._closed
+            ):
+                self._waiting = True
+                try:
+                    self._available.wait_for(
+                        lambda: self._idle or not self._hot_receipts or self._closed,
+                        timeout=self.receipt_wait,
+                    )
+                finally:
+                    self._waiting = False
             if self._closed:
                 raise http.client.NotConnected()
             self._trim(retired)
@@ -158,23 +183,30 @@ class GuestPool:
             now = time.monotonic()
             self._idle.append((now + IDLE_SECONDS, conn, now + last_idle_seconds))
             self._schedule(self._idle[0][0])
+            if self._waiting:
+                self._available.notify()
             return True
 
     @contextlib.contextmanager
     def response(
         self, method, target, body, headers, *, control_timeout=CONTROL_SECONDS
     ):
-        conn = self._borrow()
+        inference = method == "POST" and target.partition("?")[0] in INFERENCE
+        conn = self._borrow(inference=inference)
+        receipt = False
         try:
             if conn.sock is None:
                 conn.connect()
+            elif self.receipt_wait and method == "GET" and RECEIPT.fullmatch(target):
+                with self._available:
+                    self._hot_receipts += 1
+                    receipt = True
             # Recheck the original generation after connecting or retiring
             # stale peers, before sending the guest key on any lease.
             if self._closed or self._exited(self.process):
                 raise http.client.NotConnected()
             # A pooled connection can alternate between inference and admin
             # traffic. Set the bound on every lease, not just at connect time.
-            inference = method == "POST" and target.partition("?")[0] in INFERENCE
             conn.sock.settimeout(RESPONSE_SECONDS if inference else control_timeout)
             # Exactly one attempt. A stale tunnel may disappear *after* the
             # initial readiness check; even a missing reply can mean a billed POST.
@@ -212,5 +244,9 @@ class GuestPool:
             ):
                 conn = None
         finally:
+            if receipt:
+                with self._available:
+                    self._hot_receipts -= 1
+                    self._available.notify()
             if conn is not None:
                 conn.close()

@@ -300,6 +300,8 @@ class Request:
     ):
         self.affinity = None
         self.import_history = False
+        self.echo_prefix = None
+        self.tool_echo = None
         self.joined_last_user = False
         check(isinstance(b, dict), "Expected JSON object")
         unknown = (

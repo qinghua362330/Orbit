@@ -133,6 +133,60 @@ class RecoveryTests(unittest.TestCase):
                 )
         self.assertEqual(self.calls.call_count, 8)
 
+    def test_native_tool_echo_can_add_declared_defaults_then_resume(self):
+        # Alma expands optional defaults in its echoed tool_use, even when
+        # the provider streamed only the required properties.
+        self.g.mode = self.g.archive.mode = "live"
+        schema = {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "offset": {"type": "integer", "default": 1},
+                "limit": {"type": "integer", "default": 3},
+            },
+            "required": ["id"],
+        }
+        tools = [{**TOOL, "input_schema": schema}]
+        first = self.send("remember", tools=tools)
+        original_id = self.sid
+        history = [user("remember"), assistant(first)]
+        reply = self.send("lookup order 42", history=history, tools=tools)
+        self.assertEqual(self.sid, original_id)
+        (call,) = reply["content"]
+        self.assertEqual(call["input"], {"id": "42"})
+        before = [*history, user("lookup order 42")]
+        echo = assistant({"content": [{**call, "input": {"id": "42", "offset": 1}}]})
+        returned = result(call["id"], "test file")
+        follow = [*before, echo, returned]
+        count = self.calls.call_count
+        for values in (
+            {"id": "42", "offset": 2},
+            {"id": "42", "offset": True},
+            {"id": "42", "offset": "1"},
+            {"id": "43", "offset": 1},
+            {"id": "42", "unknown": 1},
+            {"offset": 1},
+        ):
+            with self.subTest(values=values):
+                invalid = assistant({"content": [{**call, "input": values}]})
+                self.send(
+                    returned["content"],
+                    history=[*before, invalid],
+                    tools=tools,
+                    status=409,
+                )
+        self.assertEqual(self.calls.call_count, count)
+        answer = self.send(returned["content"], history=follow[:-1], tools=tools)
+        self.assertEqual(self.history_mode, "tool")
+        self.assertEqual(self.sid, original_id)
+        self.assertEqual(text_of(answer), "result: test file")
+        self.send(returned["content"], history=follow[:-1], tools=tools, status=409)
+        self.assertEqual(self.calls.call_count, count + 1)
+        transcript = [*follow, assistant(answer)]
+        self.send("history?", history=transcript, tools=tools)
+        self.assertEqual(self.history_mode, "warm")
+        self.assertEqual(self.sid, original_id)
+
     def test_native_cache_owner_persists_after_gateway_restart(self):
         self.g.mode = self.g.archive.mode = "live"
         self.send("native")

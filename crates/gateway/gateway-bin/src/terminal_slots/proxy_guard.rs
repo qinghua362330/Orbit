@@ -1,33 +1,23 @@
-//! Lazy egress guard for terminal slots with a bound proxy.
-//!
-//! There is no timer and no background thread: a request that enters the
-//! gateway looks up a cached verdict (one map lookup) and only a stale or
-//! missing verdict triggers one short egress probe. A negative verdict is
-//! cached for a shorter window so a broken proxy is not hammered, while a
-//! working one is not re-probed on every turn.
-//!
-//! When a proxy is bound the request is rejected unless the egress address
-//! matches. Nothing ever falls back to the host's own address.
+//! Slot-scoped egress checks. A successful, authenticated model listing can
+//! start a bounded check ahead of the first turn. Inference joins that check
+//! or runs it inline. No timer, retry or probe across a binding change.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::time::Instant;
+
+const MAX_WARM_CHECKS: usize = 4;
 
 /// A working binding is trusted this long.
 pub const TTL: Duration = Duration::from_secs(60);
 /// A failing binding is retried only after this pause.
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 
-/// The one guard of this process. No timer owns it: a request that needs a
-/// verdict looks here first and only a stale entry reaches the network.
 pub fn shared() -> &'static ProxyGuard {
     static GUARD: OnceLock<ProxyGuard> = OnceLock::new();
     GUARD.get_or_init(ProxyGuard::default)
-}
-
-/// Drop the cached verdict of one slot after its binding changes.
-pub fn forget(slot: &str) {
-    shared().clear(slot);
 }
 
 /// One cached verdict for one slot.
@@ -100,13 +90,50 @@ pub fn decide(egress: &str, expect: &str, host: Option<&str>) -> Result<(), Stri
     }
 }
 
-/// Cache of slot verdicts plus the host's own address.
+// Only canonical terminal IDs, never keys, request bodies or proxy credentials,
+// reach the registry. An Arc is one generation. Detaching it invalidates both
+// a cached verdict and any checks that are still awaiting the network.
+type Generation = Arc<AsyncMutex<Option<Entry>>>;
+
+#[derive(Debug, Default)]
+struct Slot {
+    generation: Generation,
+    changing: usize,
+}
+
+pub(super) struct Decision {
+    generation: Generation,
+    entry: Entry,
+}
+
 #[derive(Debug)]
 pub struct ProxyGuard {
     ttl: Duration,
     negative_ttl: Duration,
-    entries: Mutex<HashMap<String, Entry>>,
+    slots: Mutex<HashMap<String, Slot>>,
+    warm_checks: Arc<Semaphore>,
     host: Mutex<Option<(String, Instant)>>,
+}
+
+/// Reject dispatch while a binding write is pending. Even a cancelled or
+/// unsuccessful write may have changed the controller before the reply.
+#[must_use]
+pub(super) struct Change<'a> {
+    guard: &'a ProxyGuard,
+    slot: &'a str,
+}
+
+impl Drop for Change<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.guard.slots.lock()
+            && let Some(state) = slots.get_mut(self.slot)
+        {
+            state.changing -= 1;
+            if state.changing == 0 {
+                slots.remove(self.slot);
+            }
+        }
+    }
 }
 
 impl Default for ProxyGuard {
@@ -120,41 +147,92 @@ impl ProxyGuard {
         Self {
             ttl,
             negative_ttl,
-            entries: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
+            warm_checks: Arc::new(Semaphore::new(MAX_WARM_CHECKS)),
             host: Mutex::new(None),
         }
     }
 
-    /// The cached verdict, but only while it is still fresh.
-    pub fn lookup(&self, slot: &str, now: Instant) -> Option<Entry> {
-        let entries = self.entries.lock().ok()?;
-        entries
-            .get(slot)
-            .filter(|entry| fresh(entry, now, self.ttl, self.negative_ttl))
-            .cloned()
-    }
-
-    pub fn record(&self, slot: &str, entry: Entry) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(slot.to_owned(), entry);
+    pub(super) fn changing<'a>(&'a self, slot: &'a str) -> Change<'a> {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.entry(slot.to_owned()).or_default().changing += 1;
         }
+        Change { guard: self, slot }
     }
 
-    /// Forget a slot: it no longer has a bound proxy.
-    pub fn clear(&self, slot: &str) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(slot);
+    fn generation(&self, id: &str) -> Option<Generation> {
+        let mut slots = self.slots.lock().ok()?;
+        let slot = slots.entry(id.to_owned()).or_default();
+        (slot.changing == 0).then(|| slot.generation.clone())
+    }
+
+    fn current(&self, id: &str, generation: &Generation) -> bool {
+        self.slots.lock().is_ok_and(|slots| {
+            slots
+                .get(id)
+                .is_some_and(|slot| slot.changing == 0 && Arc::ptr_eq(&slot.generation, generation))
+        })
+    }
+
+    fn valid(&self, entry: &Entry) -> bool {
+        fresh(entry, Instant::now(), self.ttl, self.negative_ttl)
+    }
+
+    /// Check once more before dispatch if a billing reservation yielded.
+    pub(super) fn permits(&self, id: &str, decision: &Decision) -> bool {
+        decision.entry.ok && self.valid(&decision.entry) && self.current(id, &decision.generation)
+    }
+
+    /// Acquire only this generation's mutex across I/O. Cancellation drops the
+    /// mutex, allowing a waiter to check the binding itself. No model request
+    /// is sent until this check has completed successfully.
+    pub(super) async fn check(
+        &self,
+        id: &str,
+        probe: impl Future<Output = Entry>,
+    ) -> Option<Decision> {
+        let generation = self.generation(id)?;
+        let mut cached = generation.lock().await;
+        if !self.current(id, &generation) {
+            return None;
         }
-    }
-
-    /// Store the outcome of one probe (`Ok(egress)` or `Err(reason)`).
-    pub fn conclude(&self, slot: &str, now: Instant, outcome: Result<String, String>) -> Entry {
-        let entry = match outcome {
-            Ok(egress) => Entry::allow(egress, now),
-            Err(error) => Entry::reject(error, now),
+        let entry = match cached.as_ref().filter(|entry| self.valid(entry)) {
+            Some(entry) => entry.clone(),
+            None => {
+                let entry = probe.await;
+                *cached = Some(entry.clone());
+                entry
+            }
         };
-        self.record(slot, entry.clone());
-        entry
+        drop(cached);
+        self.current(id, &generation)
+            .then_some(Decision { generation, entry })
+    }
+
+    /// Reserve the lock and the global budget *before* spawning, with no queue.
+    /// An old task can only write to its detached generation after a rebind.
+    pub(super) fn prewarm(
+        &self,
+        id: &str,
+        probe: impl Future<Output = Entry> + Send + 'static,
+    ) -> bool {
+        let Some(generation) = self.generation(id) else {
+            return false;
+        };
+        let Ok(mut cached) = generation.try_lock_owned() else {
+            return false;
+        };
+        if cached.as_ref().is_some_and(|entry| self.valid(entry)) {
+            return false;
+        }
+        let Ok(permit) = self.warm_checks.clone().try_acquire_owned() else {
+            return false;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            *cached = Some(probe.await);
+        });
+        true
     }
 
     pub fn host_addr(&self, now: Instant) -> Option<String> {
@@ -177,104 +255,209 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The request path: reuse a fresh verdict, otherwise probe exactly once.
-    fn gate(
-        guard: &ProxyGuard,
-        slot: &str,
-        now: Instant,
-        probes: &AtomicUsize,
-        measured: impl Fn() -> Result<String, String>,
-    ) -> Entry {
-        if let Some(entry) = guard.lookup(slot, now) {
-            return entry;
+    fn success() -> Entry {
+        Entry::allow("203.0.113.9".to_owned(), Instant::now())
+    }
+
+    async fn unexpected() -> Entry {
+        panic!("unexpected probe");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_working_verdict_is_reused_without_probing() {
+        let guard = ProxyGuard::default();
+        let first = guard.check("slot1", async { success() }).await.unwrap();
+        assert!(guard.permits("slot1", &first));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!guard.prewarm("slot1", unexpected()));
+        let second = guard.check("slot1", unexpected()).await.unwrap();
+        assert_eq!(first.entry, second.entry);
+        assert!(guard.permits("slot1", &second));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_verdict_triggers_exactly_one_new_probe() {
+        let guard = ProxyGuard::default();
+        let first = guard.check("slot1", async { success() }).await.unwrap();
+        tokio::time::advance(TTL).await;
+        assert!(!guard.permits("slot1", &first));
+        let probes = AtomicUsize::new(0);
+        let check = || {
+            guard.check("slot1", async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                success()
+            })
+        };
+        let (a, b, c) = tokio::join!(check(), check(), check());
+        for decision in [a, b, c] {
+            assert!(guard.permits("slot1", &decision.unwrap()));
         }
-        probes.fetch_add(1, Ordering::SeqCst);
-        guard.conclude(slot, now, measured())
-    }
-
-    #[test]
-    fn a_fresh_working_verdict_is_reused_without_probing() {
-        let guard = ProxyGuard::new(TTL, NEGATIVE_TTL);
-        let start = Instant::now();
-        let probes = AtomicUsize::new(0);
-        let probe = || Ok("203.0.113.9".to_owned());
-        let first = gate(&guard, "slot1", start, &probes, probe);
-        assert!(first.ok);
-        let second = gate(
-            &guard,
-            "slot1",
-            start + Duration::from_secs(59),
-            &probes,
-            probe,
-        );
-        assert_eq!(first, second);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn a_stale_verdict_triggers_exactly_one_new_probe() {
-        let guard = ProxyGuard::new(TTL, NEGATIVE_TTL);
-        let start = Instant::now();
-        let probes = AtomicUsize::new(0);
-        let probe = || Ok("203.0.113.9".to_owned());
-        gate(&guard, "slot1", start, &probes, probe);
-        assert!(
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_probe_is_rejected_and_negative_cached_briefly() {
+        let guard = ProxyGuard::default();
+        assert!(guard.prewarm("slot1", async {
+            Entry::reject("connection refused", Instant::now())
+        }));
+        let failed = guard.check("slot1", unexpected()).await.unwrap();
+        assert!(!guard.permits("slot1", &failed));
+        assert_eq!(failed.entry.error.as_deref(), Some("connection refused"));
+        tokio::time::advance(NEGATIVE_TTL - Duration::from_millis(1)).await;
+        assert!(!guard.prewarm("slot1", unexpected()));
+        let cached = guard.check("slot1", unexpected()).await.unwrap();
+        assert_eq!(cached.entry, failed.entry);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let allowed = guard.check("slot1", async { success() }).await.unwrap();
+        assert!(guard.permits("slot1", &allowed));
+    }
+
+    #[tokio::test]
+    async fn a_matching_probe_becomes_a_passing_verdict_for_that_slot_only() {
+        let guard = ProxyGuard::default();
+        let first = guard.check("slot1", async { success() }).await.unwrap();
+        assert_eq!(first.entry.egress_ip.as_deref(), Some("203.0.113.9"));
+        assert!(!guard.permits("slot2", &first));
+        let blocked = guard
+            .check("slot2", async {
+                let error = decide("198.51.100.7", "203.0.113.9", None).unwrap_err();
+                Entry::reject(error, Instant::now())
+            })
+            .await
+            .unwrap();
+        assert!(!guard.permits("slot2", &blocked));
+        assert!(guard.permits("slot1", &first));
+    }
+
+    #[tokio::test]
+    async fn clearing_a_slot_forgets_its_verdict() {
+        let guard = ProxyGuard::default();
+        let first = guard.check("slot1", async { success() }).await.unwrap();
+        let second = guard.check("slot2", async { success() }).await.unwrap();
+        let one = guard.changing("slot1");
+        let two = guard.changing("slot1");
+        assert!(!guard.permits("slot1", &first));
+        assert!(!guard.prewarm("slot1", unexpected()));
+        drop(one);
+        assert!(guard.check("slot1", unexpected()).await.is_none());
+        drop(two);
+        let renewed = guard.check("slot1", async { success() }).await.unwrap();
+        assert!(guard.permits("slot1", &renewed));
+        assert!(!guard.permits("slot1", &first));
+        assert!(guard.permits("slot2", &second));
+    }
+
+    #[tokio::test]
+    async fn stale_probe_and_waiter_are_both_rejected_across_a_binding_change() {
+        let guard = ProxyGuard::default();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let old = guard.check("slot1", async {
+            start.send(()).unwrap();
+            finished.await.unwrap();
+            success()
+        });
+        let waiting = guard.check("slot1", unexpected());
+        let rebind = async {
+            started.await.unwrap();
+            drop(guard.changing("slot1"));
+            let fresh = guard
+                .check("slot1", async {
+                    Entry::reject("new binding failed", Instant::now())
+                })
+                .await
+                .unwrap();
+            assert!(!guard.permits("slot1", &fresh));
+            finish.send(()).unwrap();
+        };
+        let (before, waiter, ()) = tokio::join!(biased; old, waiting, rebind);
+        assert!(before.is_none() && waiter.is_none());
+        let current = guard.check("slot1", unexpected()).await.unwrap();
+        assert!(!guard.permits("slot1", &current));
+    }
+
+    #[tokio::test]
+    async fn catalog_prewarms_only_once_and_does_not_block_other_slots() {
+        let guard = ProxyGuard::default();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        assert!(guard.prewarm("slot1", async move {
+            finished.await.unwrap();
+            success()
+        }));
+        for _ in 0..10 {
+            assert!(!guard.prewarm("slot1", unexpected()));
+        }
+        let other = guard.check("slot2", async { success() }).await.unwrap();
+        assert!(guard.permits("slot2", &other));
+        finish.send(()).unwrap();
+        let joined = guard.check("slot1", unexpected()).await.unwrap();
+        assert!(guard.permits("slot1", &joined));
+    }
+
+    #[tokio::test]
+    async fn warm_budget_is_reserved_before_spawn_and_does_not_queue() {
+        let guard = ProxyGuard::default();
+        let mut senders = Vec::new();
+        for n in 0..MAX_WARM_CHECKS {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(guard.prewarm(&format!("slot{n}"), async move {
+                rx.await.unwrap();
+                success()
+            }));
+            senders.push(tx);
+        }
+        assert!(!guard.prewarm("slot9", unexpected()));
+        // Real dispatch is independent of the background budget.
+        let real = guard.check("slot9", async { success() }).await.unwrap();
+        assert!(guard.permits("slot9", &real));
+        for (n, tx) in senders.into_iter().enumerate() {
+            tx.send(()).unwrap();
             guard
-                .lookup("slot1", start + Duration::from_secs(59))
-                .is_some()
-        );
-        assert!(guard.lookup("slot1", start + TTL).is_none());
-        gate(&guard, "slot1", start + TTL, &probes, probe);
-        assert_eq!(probes.load(Ordering::SeqCst), 2);
+                .check(&format!("slot{n}"), unexpected())
+                .await
+                .unwrap();
+        }
+        assert_eq!(guard.warm_checks.available_permits(), MAX_WARM_CHECKS);
     }
 
-    #[test]
-    fn a_failed_probe_is_rejected_and_negative_cached_briefly() {
-        let guard = ProxyGuard::new(TTL, NEGATIVE_TTL);
-        let start = Instant::now();
-        let probes = AtomicUsize::new(0);
-        let probe = || Err("connection refused".to_owned());
-        let failed = gate(&guard, "slot1", start, &probes, probe);
-        assert!(!failed.ok);
-        assert_eq!(failed.error.as_deref(), Some("connection refused"));
-        // Still negative inside the short window, without another probe.
-        let inside = start + NEGATIVE_TTL - Duration::from_millis(1);
-        let cached = gate(&guard, "slot1", inside, &probes, probe);
-        assert!(!cached.ok);
-        assert_eq!(probes.load(Ordering::SeqCst), 1);
-        // After the pause the next request probes again.
-        assert!(guard.lookup("slot1", start + NEGATIVE_TTL).is_none());
-        gate(&guard, "slot1", start + NEGATIVE_TTL, &probes, probe);
-        assert_eq!(probes.load(Ordering::SeqCst), 2);
+    #[tokio::test]
+    async fn a_late_catalog_probe_cannot_overwrite_a_new_binding() {
+        let guard = ProxyGuard::default();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let old = guard.generation("slot1").unwrap();
+        assert!(guard.prewarm("slot1", async move {
+            finished.await.unwrap();
+            success()
+        }));
+        drop(guard.changing("slot1"));
+        let reject = guard
+            .check("slot1", async {
+                Entry::reject("wrong exit", Instant::now())
+            })
+            .await
+            .unwrap();
+        finish.send(()).unwrap();
+        // Wait for the background write on the retired generation.
+        drop(old.lock().await);
+        let check = guard.check("slot1", unexpected()).await.unwrap();
+        assert_eq!(check.entry, reject.entry);
+        assert!(!guard.permits("slot1", &check));
     }
 
-    #[test]
-    fn a_matching_probe_becomes_a_passing_verdict_for_that_slot_only() {
-        let guard = ProxyGuard::new(TTL, NEGATIVE_TTL);
-        let start = Instant::now();
-        let probes = AtomicUsize::new(0);
-        let entry = gate(&guard, "slot1", start, &probes, || {
-            decide("203.0.113.9", "203.0.113.9", None).map(|_| "203.0.113.9".to_owned())
-        });
-        assert!(entry.ok);
-        assert_eq!(entry.egress_ip.as_deref(), Some("203.0.113.9"));
-        assert!(guard.lookup("slot2", start).is_none());
-        let rejected = gate(&guard, "slot2", start, &probes, || {
-            decide("198.51.100.7", "203.0.113.9", None).map(|_| "198.51.100.7".to_owned())
-        });
-        assert!(!rejected.ok);
-        assert!(rejected.error.unwrap().contains("不一致"));
-    }
-
-    #[test]
-    fn clearing_a_slot_forgets_its_verdict() {
-        let guard = ProxyGuard::new(TTL, NEGATIVE_TTL);
-        let now = Instant::now();
-        guard.record("slot1", Entry::allow("203.0.113.9".to_owned(), now));
-        guard.record("slot2", Entry::allow("203.0.113.9".to_owned(), now));
-        guard.clear("slot1");
-        assert!(guard.lookup("slot1", now).is_none());
-        assert!(guard.lookup("slot2", now).is_some());
+    #[tokio::test]
+    async fn a_cancelled_foreground_probe_does_not_poison_the_next_call() {
+        let guard = ProxyGuard::default();
+        {
+            let check = guard.check("slot1", std::future::pending::<Entry>());
+            tokio::pin!(check);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(check.as_mut().poll(&mut cx).is_pending());
+            assert!(!guard.prewarm("slot1", unexpected()));
+        }
+        let retried = guard.check("slot1", async { success() }).await.unwrap();
+        assert!(guard.permits("slot1", &retried));
     }
 
     #[test]

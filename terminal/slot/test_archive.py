@@ -543,6 +543,99 @@ os._exit(0)
         self.assertEqual(self.finish("earliest", sid=records[0].id).turns, 2)
         self.assertEqual(len(self.g.saved), 1)
 
+    def pending_defaults(self, label):
+        self.g.mode = "live"
+        schema = {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "default": "first"},
+                "offset": {"type": "integer", "default": 1},
+                "limit": {"type": "integer", "default": 10},
+                "options": {"type": "object", "default": {"safe": True}},
+            },
+            "required": ["id"],
+        }
+        opts = dict(tools=[{**TOOL, "input_schema": schema}], metadata={"user_id": "u"})
+        req = request("batch", **opts)
+        req.affinity = digest(label)
+        slot = self.g.claim(OWNER, req)
+        args = [{"id": "first", "offset": 1, "limit": 2}, {"id": "second"}]
+        calls = [
+            {
+                "type": "tool_use",
+                "name": TOOL["name"],
+                "id": f"toolu_{label}_{i}",
+                "input": values,
+            }
+            for i, values in enumerate(args)
+        ]
+        thought = {"type": "thinking", "thinking": "", "signature": "original"}
+        slot.pending = dict.fromkeys(b["id"] for b in calls)
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        self.g.keep(slot, req, {"content": [thought, *calls]})
+        echo = copy.deepcopy(calls)
+        echo[0]["input"]["options"] = {"safe": True}
+        echo[1]["input"].update(offset=1, limit=10)
+        results = [result(b["id"], "ok")["content"][0] for b in reversed(calls)]
+        history = [user("batch"), assistant({"content": [thought, *echo]})]
+        return slot, request(results, history=history, **opts)
+
+    def test_tool_echo_is_bound_to_the_waiting_process_and_exact_call_set(self):
+        slot, reply = self.pending_defaults("a")
+        other, late = self.pending_defaults("b")
+        original = slot.prefix
+        self.blocked(reply, owner=OTHER)
+        self.blocked(reply, other.id)
+        for attr, value in (
+            ("affinity", other.affinity),
+            ("scope_digest", digest("different scope")),
+            ("profile", digest("different tools")),
+            ("path", "/v1/chat/completions"),
+            ("tokens", 1024),
+            ("results", dict(list(reply.results.items())[:1])),
+            ("results", dict.fromkeys(other.pending)),
+        ):
+            with self.subTest(attr=attr), patch.object(reply, attr, value):
+                self.blocked(reply)
+                self.blocked(reply, slot.id)
+        self.assertEqual((slot.phase, other.phase), ("waiting_tool", "waiting_tool"))
+        self.assertIs(self.g.claim(OWNER, reply), slot)
+        self.assertEqual((slot.phase, other.phase), ("delivering", "waiting_tool"))
+        self.assertEqual(slot.prefix, original)
+        slot.pending.clear()
+        self.g.keep(slot, reply, REPLY)
+        self.blocked(reply)
+        self.blocked(reply, slot.id)
+        other.terminal.process.poll.return_value = 1
+        self.blocked(late)
+        self.assertNotIn(other.id, self.g.saved)
+        self.blocked(late, other.id)
+
+    def test_tool_echo_only_adds_optional_defaults_per_call(self):
+        slot, reply = self.pending_defaults("a")
+        thought, first, second = reply.messages[-2]["content"]
+        # The other call adds offset=1. It cannot replace the explicit
+        # offset=1 on the first call, even when the global key set grows.
+        for field in ("offset", "limit", "id"):
+            with self.subTest(removed=field), patch.dict(first["input"]):
+                del first["input"][field]
+                self.blocked(reply)
+        for obj, change in (
+            (first["input"], {"limit": 10}),
+            (first["input"], {"options": {"safe": 1}}),
+            (second, {"id": "toolu_other"}),
+            (second, {"name": "another_tool"}),
+            (thought, {"signature": "replaced"}),
+        ):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.blocked(reply)
+        # A client may omit the entire thinking block, as in ordinary turns.
+        reply.messages[-2]["content"].pop(0)
+        self.assertIs(self.g.claim(OWNER, reply, slot.id), slot)
+        self.assertEqual(slot.phase, "delivering")
+
     def test_partially_delivered_tool_results_are_not_resumed(self):
         req = request("two calls", tools=[TOOL])
         slot = self.g.claim(OWNER, req)

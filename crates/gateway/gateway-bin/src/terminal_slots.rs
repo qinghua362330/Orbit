@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 use vm2_panel::{
     acl::PanelRole,
     auth::{AuthContext, AuthKind},
@@ -670,6 +671,8 @@ async fn provision(state: PanelState, auth: AuthContext, body: Bytes) -> Reply<R
         }
         first = ordinal + 1;
     };
+    // No prior verdict may be inherited by a new incarnation of a slot.
+    let _change = proxy_guard::shared().changing(&id);
     let commit = format!("/{id}/commit");
     let mut args = json!({"upstream_key":request.upstream_key,"reservation_id":reservation});
     let result = match worker.post(&commit, &args).await {
@@ -879,7 +882,7 @@ async fn resolve_proxy(state: &PanelState, id: &str) -> Reply<ProxyBinding> {
     })
 }
 
-/// How long one lazy egress probe may take.
+/// How long one egress probe may take.
 const EGRESS_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long the loopback binding lookup may take.
 const BINDING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -920,11 +923,20 @@ async fn measure_egress(proxy: Option<&str>) -> Result<String, String> {
     if !res.status().is_success() {
         return Err(format!("出口检查返回 {}。", res.status().as_u16()));
     }
-    let body = res
-        .text()
-        .await
-        .map_err(|_| "出口检查响应无效。".to_owned())?;
-    let ip = body.trim();
+    // The probe returns just one IP address. Bound allocations even on a
+    // misconfigured streaming endpoint, including during catalog prewarming.
+    let mut stream = res.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "出口检查响应无效。".to_owned())?;
+        if chunk.len() > 256 - body.len() {
+            return Err("出口检查响应过长。".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let ip = std::str::from_utf8(&body)
+        .map_err(|_| "出口检查响应无效。".to_owned())?
+        .trim();
     ip.parse::<IpAddr>()
         .map_err(|_| "出口检查未返回 IP 地址。".to_owned())?;
     Ok(ip.to_owned())
@@ -938,71 +950,70 @@ fn proxy_unavailable(message: &str) -> Response {
     )
 }
 
-fn verdict(entry: &proxy_guard::Entry) -> Result<(), Response> {
-    if entry.ok {
-        return Ok(());
-    }
-    Err(proxy_unavailable(entry.error.as_deref().unwrap_or(
-        "出口代理不可用，已拒绝请求（不会改用宿主 IP 发送）",
-    )))
+const UNKNOWN_BINDING: &str = "无法确认终端槽的出口代理状态，已拒绝请求。";
+const BAD_BINDING: &str = "终端槽的出口代理配置无效，已拒绝请求。";
+
+/// Read only the slot owner's binding. A failed or malformed lookup is never
+/// interpreted as an unbound slot and cannot prime a successful verdict.
+async fn slot_binding(
+    worker: &Backend,
+    id: &str,
+) -> Result<Option<(String, String)>, &'static str> {
+    let res = worker
+        .send(Method::GET, &format!("/{id}/proxy"), "", None, Bytes::new())
+        .await
+        .map_err(|_| UNKNOWN_BINDING)?;
+    binding_response(res).await
 }
 
-/// The slot's current binding, read from the worker that owns it.
-async fn slot_binding(worker: &Backend, id: &str) -> Result<Option<(String, String)>, Response> {
-    let suffix = format!("/{id}/proxy");
-    let call = worker.send(Method::GET, &suffix, "", None, Bytes::new());
-    let res = match tokio::time::timeout(BINDING_TIMEOUT, call).await {
-        Ok(Ok(res)) => res,
-        _ => {
-            return Err(proxy_unavailable(
-                "无法确认终端槽的出口代理状态，已拒绝请求（不会改用宿主 IP 发送）",
-            ));
-        }
-    };
+async fn binding_response(
+    res: reqwest::Response,
+) -> Result<Option<(String, String)>, &'static str> {
     if res.status() == StatusCode::NOT_FOUND {
-        // A worker without a binding route can never hold a binding either.
+        // Legacy controllers without a binding route cannot hold a binding.
         return Ok(None);
     }
-    let value = res.json::<Value>().await.map_err(|_| {
-        proxy_unavailable("无法确认终端槽的出口代理状态，已拒绝请求（不会改用宿主 IP 发送）")
-    })?;
-    let Some(proxy_id) = value.get("proxy_id").and_then(Value::as_str) else {
-        return Ok(None);
+    if !res.status().is_success() {
+        return Err(UNKNOWN_BINDING);
+    }
+    let value = res.json::<Value>().await.map_err(|_| UNKNOWN_BINDING)?;
+    let expect = match value.get("proxy_expect") {
+        None => "",
+        Some(Value::String(ip)) => ip.as_str(),
+        _ => return Err(BAD_BINDING),
     };
-    let url = value
-        .get("proxy_url")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if vm2_slot::naming::is_local_egress_id(proxy_id) && url.is_empty() {
-        // A local egress binding: the slot is meant to use this machine's
-        // own address, so there is nothing to probe and nothing to block.
+    if value.get("proxy_id") == Some(&Value::Null)
+        && value["proxy_url"].is_null()
+        && expect.is_empty()
+    {
         return Ok(None);
     }
-    if !valid_proxy_id(proxy_id) || url.is_empty() || url.len() > 2040 {
-        return Err(proxy_unavailable(
-            "终端槽的出口代理配置无效，已拒绝请求（不会改用宿主 IP 发送）",
-        ));
+    let proxy_id = value["proxy_id"]
+        .as_str()
+        .filter(|id| valid_proxy_id(id))
+        .ok_or(BAD_BINDING)?;
+    let url = value["proxy_url"].as_str().ok_or(BAD_BINDING)?;
+    if vm2_slot::naming::is_local_egress_id(proxy_id) && url.is_empty() {
+        return Ok(None);
     }
-    Ok(Some((
-        url.to_owned(),
-        value
-            .get("proxy_expect")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    )))
+    if url.is_empty() || url.len() > 2040 {
+        return Err(BAD_BINDING);
+    }
+    Ok(Some((url.to_owned(), expect.to_owned())))
 }
 
-/// The lazy guard. One cache lookup per request; a probe only when stale.
-async fn proxy_gate(id: &str, worker: &Backend) -> Result<(), Response> {
+/// Probes contain no client input or API keys. Only a confirmed non-local
+/// binding can start an external request. The binding timeout covers its body.
+async fn probe_binding(worker: &Backend, id: &str) -> proxy_guard::Entry {
+    use proxy_guard::Entry;
     let guard = proxy_guard::shared();
     let now = Instant::now();
-    if let Some(entry) = guard.lookup(id, now) {
-        return verdict(&entry);
-    }
-    let Some((url, expect)) = slot_binding(worker, id).await? else {
-        guard.record(id, proxy_guard::Entry::unbound(now));
-        return Ok(());
+    let (url, expect) = match tokio::time::timeout(BINDING_TIMEOUT, slot_binding(worker, id)).await
+    {
+        Ok(Ok(Some(binding))) => binding,
+        Ok(Ok(None)) => return Entry::unbound(now),
+        Ok(Err(error)) => return Entry::reject(error, now),
+        Err(_) => return Entry::reject(UNKNOWN_BINDING, now),
     };
     let outcome = match measure_egress(Some(&url)).await {
         Ok(egress) => {
@@ -1026,7 +1037,35 @@ async fn proxy_gate(id: &str, worker: &Backend) -> Result<(), Response> {
         }
         Err(error) => Err(error),
     };
-    verdict(&guard.conclude(id, now, outcome))
+    match outcome {
+        Ok(egress) => Entry::allow(egress, now),
+        Err(error) => Entry::reject(error, now),
+    }
+}
+
+async fn proxy_gate(id: &str, worker: &Backend) -> Reply<proxy_guard::Decision> {
+    let guard = proxy_guard::shared();
+    let decision = guard
+        .check(id, probe_binding(worker, id))
+        .await
+        .ok_or_else(|| proxy_unavailable(UNKNOWN_BINDING))?;
+    if !guard.permits(id, &decision) {
+        // A verdict can include the measured and expected IPs. Never put
+        // network identifiers in an inference reply.
+        return Err(proxy_unavailable("出口代理检查未通过，已拒绝请求。"));
+    }
+    Ok(decision)
+}
+
+fn warm_catalog_binding(path: &str, status: StatusCode) -> bool {
+    path == "/v1/models" && status.is_success()
+}
+
+fn prewarm_binding(worker: &'static Backend, id: &str, path: &str, status: StatusCode) {
+    if warm_catalog_binding(path, status) {
+        let slot = id.to_owned();
+        proxy_guard::shared().prewarm(id, async move { probe_binding(worker, &slot).await });
+    }
 }
 
 pub(crate) async fn panel(
@@ -1182,6 +1221,13 @@ pub(crate) async fn panel(
         query_string(parts.uri.query().unwrap_or(""), false)?;
         return workers::combined_list().await;
     }
+    // Keep the old check unusable from the start of a mutation, including
+    // while waiting on an acknowledgement that might never arrive.
+    let _change = suffix
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .filter(|(_, action)| matches!(*action, "proxy" | "delete"))
+        .map(|(slot, _)| proxy_guard::shared().changing(slot));
     let request = target.backend()?.send(
         parts.method,
         suffix,
@@ -1206,16 +1252,6 @@ pub(crate) async fn panel(
     let mut value = checked_json(res).await?;
     if let Some(key_id) = catalog_key {
         value = catalog::for_panel(&state, &key_id, &value).await?;
-    }
-    if suffix.ends_with("/proxy") {
-        // A changed binding must be re-probed, not served from the old cache.
-        if let Some(slot) = suffix
-            .strip_prefix('/')
-            .and_then(|rest| rest.split_once('/'))
-            .map(|(slot, _)| slot)
-        {
-            proxy_guard::forget(slot);
-        }
     }
     if suffix.is_empty() {
         value = value.get_mut("data").ok_or_else(unavailable)?.take()
@@ -1504,7 +1540,9 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
             let Ok(raw) = res.json::<Value>().await else {
                 return unavailable();
             };
-            catalog::response(dp, raw, &key, detail).await
+            let response = catalog::response(dp, raw, &key, detail).await;
+            prewarm_binding(worker, id, path, response.status());
+            response
         }
         Ok(res) if res.status().is_success() && includes_queue(parts.uri.path()) => {
             let status = res.status();
@@ -1522,6 +1560,23 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
         Ok(res) => raw(res),
         Err(e) => e,
     }
+}
+
+/// Only local, monotonic durations. Worker time ends at the HTTP headers,
+/// which can precede the first model text. No client/guest headers are reused.
+fn server_timing(
+    policy: Duration,
+    egress: Duration,
+    reserve: Duration,
+    worker: Duration,
+) -> String {
+    format!(
+        "orbit-policy;dur={}, orbit-egress;dur={}, orbit-reserve;dur={}, orbit-worker;dur={}",
+        policy.as_millis(),
+        egress.as_millis(),
+        reserve.as_millis(),
+        worker.as_millis(),
+    )
 }
 
 pub(crate) async fn inference(
@@ -1564,14 +1619,16 @@ pub(crate) async fn inference(
         Ok(worker) => worker,
         Err(error) => return error,
     };
+    let policy_start = Instant::now();
     if let Err(reason) = catalog::authorize(dp, &worker, key, id, requested).await {
         return reason;
     }
-    // A slot with a bound proxy is refused here unless its egress still
-    // matches. The cached verdict makes this one map lookup per request.
-    if let Err(response) = proxy_gate(id, &worker).await {
-        return response;
-    }
+    let egress_start = Instant::now();
+    let decision = match proxy_gate(id, worker).await {
+        Ok(decision) => decision,
+        Err(response) => return response,
+    };
+    let reserve_start = Instant::now();
     let reservation = uuid::Uuid::new_v4().to_string();
     let dp = match dp
         .for_billable_dispatch(key, &reservation, proto, deadline)
@@ -1587,6 +1644,11 @@ pub(crate) async fn inference(
     let key = key.clone();
     let (reply, waiting) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
+        if !proxy_guard::shared().permits(&id, &decision) {
+            let _ = reply.send(proxy_unavailable(UNKNOWN_BINDING));
+            return;
+        }
+        let worker_start = Instant::now();
         let call = worker
             .send(
                 Method::POST,
@@ -1603,6 +1665,12 @@ pub(crate) async fn inference(
                 return;
             }
         };
+        let timing = server_timing(
+            egress_start.duration_since(policy_start),
+            reserve_start.duration_since(egress_start),
+            worker_start.duration_since(reserve_start),
+            worker_start.elapsed(),
+        );
         terminal.bind_response(res.headers());
         // Even an error or missing receipt must hold the session and both
         // permits while the worker is still writing the response.
@@ -1614,6 +1682,7 @@ pub(crate) async fn inference(
             rx.recv().await.map(|value| (value, rx))
         });
         let response = inference_headers(&res)
+            .header("server-timing", timing)
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| unavailable());
         // Dropping an undelivered response closes rx, exactly as if a
@@ -2092,13 +2161,110 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_shared_guard_starts_empty_and_forgets_one_slot_at_a_time() {
+        let guard = proxy_guard::shared();
+        let decision = guard
+            .check("slotX", async {
+                proxy_guard::Entry::unbound(Instant::now())
+            })
+            .await
+            .unwrap();
+        assert!(guard.permits("slotX", &decision));
+        drop(guard.changing("slotX"));
+        assert!(!guard.permits("slotX", &decision));
+    }
+
     #[test]
-    fn the_shared_guard_starts_empty_and_forgets_one_slot_at_a_time() {
-        let now = Instant::now();
-        proxy_guard::shared().record("slotX", proxy_guard::Entry::unbound(now));
-        assert!(proxy_guard::shared().lookup("slotX", now).is_some());
-        proxy_guard::forget("slotX");
-        assert!(proxy_guard::shared().lookup("slotX", now).is_none());
+    fn only_successful_full_catalog_requests_can_prewarm() {
+        assert!(warm_catalog_binding("/v1/models", StatusCode::OK));
+        for path in [
+            "/models",
+            "/v1/models/opus",
+            "/v1/usage",
+            "/v1/sessions",
+            "/v1/runtime",
+        ] {
+            assert!(!warm_catalog_binding(path, StatusCode::OK));
+        }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(!warm_catalog_binding("/v1/models", status));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_proxy_bindings_are_probed_and_lookup_failures_stay_closed() {
+        fn reply(status: u16, value: Value) -> reqwest::Response {
+            http::Response::builder()
+                .status(status)
+                .body(value.to_string())
+                .unwrap()
+                .into()
+        }
+        let unbound = json!({"proxy_id":null,"proxy_url":null,"proxy_expect":""});
+        assert_eq!(
+            binding_response(reply(200, unbound.clone())).await,
+            Ok(None)
+        );
+        assert_eq!(binding_response(reply(404, json!({}))).await, Ok(None));
+        assert_eq!(
+            binding_response(reply(503, unbound)).await,
+            Err(UNKNOWN_BINDING)
+        );
+        let local = json!({"proxy_id":"px-local","proxy_url":"","proxy_expect":""});
+        assert_eq!(binding_response(reply(200, local)).await, Ok(None));
+        let proxy = "socks5h://example.invalid:1080";
+        let bound = json!({"proxy_id":"px-1","proxy_url":proxy,"proxy_expect":"203.0.113.9"});
+        assert_eq!(
+            binding_response(reply(200, bound)).await,
+            Ok(Some((proxy.to_owned(), "203.0.113.9".to_owned())))
+        );
+        for value in [
+            json!({}),
+            json!({"proxy_id":"px-1"}),
+            json!({"proxy_id":"px-1","proxy_url":""}),
+            json!({"proxy_id":null,"proxy_url":proxy}),
+            json!({"proxy_id":"px-1","proxy_url":proxy,"proxy_expect":true}),
+            json!({"proxy_id":"bad/id","proxy_url":proxy}),
+        ] {
+            assert_eq!(binding_response(reply(200, value)).await, Err(BAD_BINDING));
+        }
+    }
+
+    #[test]
+    fn inference_timings_only_expose_local_millisecond_durations() {
+        let response: reqwest::Response = http::Response::builder()
+            .status(200)
+            .header("server-timing", "untrusted;desc=private")
+            .body("")
+            .unwrap()
+            .into();
+        assert!(
+            !downstream(&response)
+                .body(())
+                .unwrap()
+                .headers()
+                .contains_key("server-timing")
+        );
+        let timing = server_timing(
+            Duration::from_micros(901),
+            Duration::from_millis(2),
+            Duration::from_millis(15),
+            Duration::from_millis(1456),
+        );
+        let out = inference_headers(&response)
+            .header("server-timing", timing)
+            .body(())
+            .unwrap();
+        assert_eq!(out.headers().get_all("server-timing").iter().count(), 1);
+        assert_eq!(
+            out.headers()["server-timing"],
+            "orbit-policy;dur=0, orbit-egress;dur=2, orbit-reserve;dur=15, orbit-worker;dur=1456"
+        );
     }
 
     #[test]
