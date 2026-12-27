@@ -339,7 +339,7 @@ class Machine:
         )
 
     def _connected(self):
-        """Transport-specific check before publishing this generation."""
+        """Check this generation and optionally return its verified HTTP pool."""
 
     def _boot_line(self, line):
         """A transport may enforce additional checks before the config handshake."""
@@ -411,14 +411,19 @@ class Machine:
                     del payload
                     configured = True
                 elif line == b"@slot:ready" and configured:
-                    self._connected()
+                    warm_pool = self._connected()
                     with self.lock:
+                        # Publish the checked channel together with its generation.
+                        # A concurrent stop cannot make a stale pool available.
+                        self._guest_pool = warm_pool
                         if self.stopping.is_set():
                             return
                         self.state = "ready"
                         self.cli_sha256 = verified
                         self.detail = "已就绪"
                         self.since = int(time.time() * 1000)
+                        if warm_pool is not None:
+                            warm_pool.since = self.since
                         ready = True
                     break
                 elif not verified and re.fullmatch(rb"[0-9.]+ \(Claude Code\)", line):

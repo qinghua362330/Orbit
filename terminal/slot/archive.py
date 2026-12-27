@@ -1,4 +1,4 @@
-"""Per-guest durable session index. Only the official CLI writes transcripts.
+"""Per-guest session index. Only the official CLI writes durable transcripts.
 
 The gateway lock serializes all access to this connection. A guest-wide file
 lock excludes a second gateway for the same mode. Never persist command lines,
@@ -56,15 +56,16 @@ COMMIT;
 _INSERT = """
 INSERT INTO conversations
 (id, owner, version, phase, created, last_use, name, model, tokens, route, profile, affinity,
-prefix, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
+prefix, visible_prefix, scope_digest, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
 VALUES (:id,:owner,:version+1,:phase,:created,:last_use,:name,:model,:tokens,
-:route,:profile,:affinity,:prefix,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
+:route,:profile,:affinity,:prefix,:visible_prefix,:scope_digest,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
 ON CONFLICT(id) DO NOTHING
 """
 _UPDATE = """
 UPDATE conversations SET
     version=version+1, phase=:phase, last_use=:last_use,
-    tokens=:tokens, prefix=:prefix, response_id=:response_id, turns=:turns, can_chat=:can_chat,
+    tokens=:tokens, prefix=:prefix, visible_prefix=:visible_prefix, scope_digest=:scope_digest,
+    response_id=:response_id, turns=:turns, can_chat=:can_chat,
     resumes=:resumes, receipt=:receipt, first_ms=:first_ms, elapsed_ms=:elapsed_ms
 WHERE id=:id AND owner=:owner AND version=:version AND phase=:before
     AND profile=:profile AND route=:route AND model=:model
@@ -135,6 +136,14 @@ def _verified(row):
         and re.fullmatch("[a-f0-9]{64}", row["profile"])
         and (row["affinity"] is None or re.fullmatch("[a-f0-9]{64}", row["affinity"]))
         and (row["prefix"] == "" or re.fullmatch("[a-f0-9]{64}", row["prefix"]))
+        and (
+            row["visible_prefix"] is None
+            or re.fullmatch("[a-f0-9]{64}", row["visible_prefix"])
+        )
+        and (
+            row["scope_digest"] is None
+            or re.fullmatch("[a-f0-9]{64}", row["scope_digest"])
+        )
         and (
             not row["response_id"]
             or re.fullmatch("resp_[a-f0-9]{32}", row["response_id"])
@@ -243,12 +252,32 @@ class Archive:
                 raise ValueError("Unsupported session history format")
             if version == 0:
                 db.executescript(_SCHEMA)
-            elif "affinity" not in {
-                r[1] for r in db.execute("PRAGMA table_info(conversations)")
-            }:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(conversations)")}
+            if "affinity" not in columns:
                 # Nullable, additive v1 extension. Old clients still have
                 # unlabelled records and can continue using their UUIDs.
                 db.execute("ALTER TABLE conversations ADD COLUMN affinity TEXT")
+            if "visible_prefix" not in columns:
+                db.execute("ALTER TABLE conversations ADD COLUMN visible_prefix TEXT")
+            if "scope_digest" not in columns:
+                db.execute("ALTER TABLE conversations ADD COLUMN scope_digest TEXT")
+            # Additive v1 extensions. If an older gateway advances a transcript,
+            # its old public digest must no longer select that conversation.
+            db.executescript("""
+                CREATE INDEX IF NOT EXISTS by_visible_history ON
+                    conversations(visible_prefix,owner,profile,route)
+                    WHERE visible_prefix IS NOT NULL;
+                CREATE TRIGGER IF NOT EXISTS clear_old_visibility AFTER UPDATE OF prefix ON conversations
+                    WHEN NEW.prefix != OLD.prefix AND NEW.visible_prefix = OLD.visible_prefix
+                    BEGIN UPDATE conversations SET visible_prefix=NULL WHERE id=NEW.id; END;
+                CREATE TABLE IF NOT EXISTS history_inputs (
+                    owner BLOB NOT NULL, fingerprint TEXT NOT NULL, session TEXT NOT NULL,
+                    PRIMARY KEY(owner,fingerprint,session)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS inputs_by_session ON history_inputs(session);
+                CREATE TRIGGER IF NOT EXISTS remove_history_inputs AFTER DELETE ON conversations
+                    BEGIN DELETE FROM history_inputs WHERE session=OLD.id; END;
+            """)
             # After a crash we can prove only fully committed, idle turns.
             # A previous tool may have run externally even if it has no reply.
             db.execute("""UPDATE conversations SET version=version+1,
@@ -306,15 +335,24 @@ class Archive:
     @_storage
     def seek(self, owner, req, prefix):
         """Never select an arbitrary transcript when two histories match."""
-        predicate, value = (
-            ("response_id", req.previous_id) if req.previous_id else ("prefix", prefix)
+        predicate = (
+            "response_id=:value"
+            if req.previous_id
+            else "(prefix=:value OR visible_prefix=:value)"
         )
         rows = (
             self._db()
             .execute(
-                f"""SELECT id FROM conversations WHERE owner=? AND {predicate}=? AND profile=? AND route=?
-                AND (? IS NULL OR affinity=?) LIMIT 2""",
-                (_tag(owner), value, req.profile, req.path, req.affinity, req.affinity),
+                f"""SELECT id FROM conversations WHERE owner=:owner AND {predicate}
+                AND profile=:profile AND route=:route
+                AND (:affinity IS NULL OR affinity=:affinity) LIMIT 2""",
+                {
+                    "owner": _tag(owner),
+                    "value": req.previous_id or prefix,
+                    "profile": req.profile,
+                    "route": req.path,
+                    "affinity": req.affinity,
+                },
             )
             .fetchall()
         )
@@ -323,6 +361,49 @@ class Archive:
                 409, "Multiple sessions match this history. Supply X-Session-ID."
             )
         return rows[0][0] if rows else None
+
+    @_storage
+    def check_input(self, owner, fingerprint, affinity):
+        """A retry can change configuration or omit its external session label."""
+        if (
+            self._db()
+            .execute(
+                """SELECT 1 FROM history_inputs h JOIN conversations c ON c.id=h.session
+                WHERE h.owner=? AND h.fingerprint=? AND c.owner=h.owner
+                AND (? IS NULL OR c.affinity IS NULL OR c.affinity=?) LIMIT 1""",
+                (_tag(owner), fingerprint, affinity, affinity),
+            )
+            .fetchone()
+        ):
+            raise Failure(
+                409,
+                "This turn was already submitted. Check its reply before continuing.",
+            )
+
+    @_storage
+    def check_import(self, owner, req, prefix, visible):
+        """Do not turn an interrupted or pending input into a new conversation."""
+        row = (
+            self._db()
+            .execute(
+                """SELECT phase FROM conversations WHERE owner=? AND route=?
+            AND (prefix IN (?,?) OR visible_prefix=?) AND phase!='ready'
+            AND scope_digest IS ? AND (? IS NULL OR affinity IS NULL OR affinity=?) LIMIT 1""",
+                (
+                    _tag(owner),
+                    req.path,
+                    prefix,
+                    visible,
+                    visible,
+                    req.scope_digest,
+                    req.affinity,
+                    req.affinity,
+                ),
+            )
+            .fetchone()
+        )
+        if row:
+            raise _blocked(row[0])
 
     @_storage
     def lookup(self, owner, sid):
@@ -364,6 +445,8 @@ class Archive:
         slot.phase = "ready"
         slot.name = row["name"]
         slot.prefix = row["prefix"]
+        slot.visible_prefix = row["visible_prefix"]
+        slot.scope_digest = row["scope_digest"]
         slot.profile = row["profile"]
         slot.affinity = row["affinity"]
         slot.path = row["route"]
@@ -405,6 +488,8 @@ class Archive:
             "profile": slot.profile,
             "affinity": slot.affinity,
             "prefix": slot.prefix,
+            "visible_prefix": slot.visible_prefix,
+            "scope_digest": slot.scope_digest,
             "response_id": slot.response_id,
             "turns": slot.turns,
             "can_chat": int(slot.can_chat),
@@ -415,8 +500,23 @@ class Archive:
         }
         # A stale worker must never insert a row after an explicit release.
         statement = _UPDATE if slot.version else _INSERT
-        if self._db().execute(statement, fields).rowcount != 1:
-            raise Failure(409, "Session changed. Reload before continuing.")
+        db = self._db()
+        reserve = phase == "running" and slot.input_digest is not None
+        if reserve:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute(statement, fields).rowcount != 1:
+                raise Failure(409, "Session changed. Reload before continuing.")
+            if reserve:
+                db.execute(
+                    "INSERT OR IGNORE INTO history_inputs VALUES (?,?,?)",
+                    (fields["owner"], slot.input_digest, slot.id),
+                )
+                db.execute("COMMIT")
+        except BaseException:
+            if reserve and db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
         slot.phase = phase
         slot.version += 1
 

@@ -733,6 +733,291 @@ class Attestation(Case):
         self.read.assert_called_once()
 
 
+class RelayReuse(Case):
+    """Real HTTP framing over socketpairs, with synthetic cold relay latency."""
+
+    ACK = b"Keep-Alive: timeout=135\r\n"
+
+    def setUp(self):
+        super().setUp()
+        self.now = 0
+        self.methods = []
+        self.negotiations = []
+        self.timeouts = []
+        self.reply_headers = b""
+        self.status = 200
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        self.enterContext(patch.object(ce.guest_http, "time", clock))
+        self.timer = self.enterContext(patch.object(ce.guest_http.threading, "Timer"))
+        self.timer.side_effect = lambda delay, fn, args: Mock(fire=lambda: fn(*args))
+        self.enterContext(
+            patch.object(ce, "bridge", return_value=Path("/fake/docker.sock"))
+        )
+        self.host = self.enterContext(
+            patch.object(ce.Engine, "identifier", side_effect=self.identify)
+        )
+        self.spawn.side_effect = self.relay
+        self.enterContext(
+            patch.object(
+                ce.RelayHTTP, "getresponse", autospec=True, side_effect=self.reply
+            )
+        )
+
+    def pool(self, runtime="kvm"):
+        guest = self.saved(name=runtime, runtime_type=runtime).container
+        guest.cid = CID
+        pool = ce.RelayPool(guest, SimpleNamespace(poll=lambda: None), 1)
+        self.addCleanup(pool.close)
+        return pool
+
+    def identify(self):
+        self.now += 0.7
+        return ENGINE
+
+    def relay(self, args, *, stdin, stdout, **kwargs):
+        self.assertEqual(args[-5:], ["exec", "-i", CID, ce.BINARY, "relay"])
+        self.assertIs(stdin, stdout)
+        self.now += 1
+        peer = stdin.dup()
+        peer.settimeout(2)
+        self.addCleanup(peer.close)
+        return SimpleNamespace(peer=peer, wait=lambda timeout: peer.close())
+
+    def reply(self, conn):
+        peer = conn.proc.peer
+        with peer.makefile("rb") as src:
+            method, path, _ = src.readline().split()
+            headers = http.client.parse_headers(src)
+            src.read(int(headers.get("Content-Length", 0)))
+        self.methods.append(method)
+        self.negotiations.append(headers.get_all("X-Orbit-Keepalive", []))
+        self.timeouts.append(conn.sock.gettimeout())
+        if self.status is None:
+            raise TimeoutError("synthetic timeout after dispatch")
+        head = f"HTTP/1.1 {self.status} QA\r\n".encode() + self.reply_headers
+        if method == b"POST":
+            peer.sendall(
+                head + b"Transfer-Encoding: chunked\r\n\r\n"
+                b"2\r\n{}\r\n0\r\n\r\n"
+            )
+        else:
+            body = b'{"data":[{"id":"sonnet"}]}' if path == b"/v1/models" else b"{}"
+            peer.sendall(head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        return http.client.HTTPConnection.getresponse(conn)
+
+    def request(self, pool, method="POST", **options):
+        path = "/v1/messages" if method == "POST" else "/v1/usage"
+        body = b"{}" if method == "POST" else None
+        with pool.response(method, path, body, {}, **options) as r:
+            self.assertEqual(r.read1(65536), b"{}")
+            self.assertEqual(r.read1(65536), b"")
+
+    def advance(self, pool, seconds):
+        until = self.now + seconds
+        while pool._timer and pool._timer_due <= until:
+            self.now = max(self.now, pool._timer_due)
+            pool._timer.fire()
+            if pool._timer:
+                self.assertGreater(pool._timer_due, self.now)
+        self.now = until
+
+    def test_kvm_probe_stream_and_usage_negotiate_on_each_lease(self):
+        machine = self.saved()
+        machine.process = SimpleNamespace(poll=lambda: None)
+        machine.container.cid = CID
+        self.reply_headers = self.ACK
+        pool = machine._connected()
+        self.addCleanup(pool.close)
+        self.assertTrue(machine.connected_once)
+        self.advance(pool, 35)
+        self.request(pool, control_timeout=35)
+        self.advance(pool, 90)
+        self.request(pool, "GET")
+        self.assertEqual(self.host.call_count, 1)
+        self.assertEqual(
+            self.timeouts,
+            [35, ce.guest_http.RESPONSE_SECONDS, ce.guest_http.CONTROL_SECONDS],
+        )
+        self.advance(pool, 119)
+        self.assertEqual(len(pool._idle), 1)
+        self.advance(pool, 2)
+        self.assertFalse(pool._idle)
+        self.request(pool)
+        self.assertEqual(self.host.call_count, 2)
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(self.negotiations, [["120"]] * 4)
+        self.assertEqual(self.methods, [b"GET", b"POST", b"GET", b"POST"])
+
+    def test_only_the_current_successful_exact_ack_can_extend_kvm_idle(self):
+        pool = self.pool()
+        for headers, status in (
+            (b"", 200),
+            (self.ACK * 2, 200),
+            (b"Keep-Alive: timeout=135, max=1\r\n", 200),
+            (b"Keep-Alive: timeout=134\r\n", 200),
+            (self.ACK, 400),
+        ):
+            with self.subTest(headers=headers, status=status):
+                self.reply_headers, self.status = self.ACK, 200
+                self.request(pool)
+                self.advance(pool, 35)
+                earlier = pool._idle[0][1]
+                self.reply_headers, self.status = headers, status
+                self.request(pool, "GET")
+                self.advance(pool, 19)
+                self.assertIs(pool._idle[0][1], earlier)
+                self.advance(pool, 2)
+                self.assertFalse(pool._idle)
+        docker = self.pool("docker")
+        self.reply_headers, self.status = self.ACK, 200
+        self.request(docker)
+        self.assertEqual(self.negotiations[-1], [])
+        self.advance(docker, 11)
+        self.assertFalse(docker._idle)
+
+    def test_earlier_expiry_wins_even_if_cancelled_timer_already_started(self):
+        pool = self.pool()
+        self.reply_headers = self.ACK
+        with pool.response("POST", "/v1/messages", b"{}", {}) as stream:
+            self.request(pool, "GET")
+            self.advance(pool, 35)
+            late = pool._timer
+            self.request(pool, "GET")
+            older = pool._idle[0][1]
+            self.assertEqual(stream.read(), b"{}")
+        late.cancel.assert_called_once()
+        replacement = pool._timer
+        late.fire()
+        self.assertIs(pool._timer, replacement)
+        self.assertEqual(len(pool._idle), 2)
+        self.advance(pool, 11)
+        self.assertIsNone(older.sock)
+        self.assertEqual(len(pool._idle), 1)
+        self.advance(pool, 90)
+        timer = pool._timer
+        pool.close()
+        timer.fire()
+        self.assertIsNone(pool._timer)
+        self.assertFalse(pool._idle)
+        with self.assertRaises(http.client.NotConnected):
+            self.request(pool)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"GET"])
+
+    def test_long_idle_connection_with_peer_eof_is_never_sent_another_post(self):
+        pool = self.pool()
+        self.reply_headers = self.ACK
+        self.request(pool)
+        self.advance(pool, 90)
+        idle = pool._idle[0][1]
+        idle.proc.peer.close()
+        self.request(pool)
+        self.assertIsNone(idle.sock)
+        self.assertEqual(self.host.call_count, 2)
+        self.assertEqual(self.methods, [b"POST", b"POST"])
+
+    def test_long_idle_post_timeout_is_not_replayed(self):
+        pool = self.pool()
+        self.reply_headers = self.ACK
+        self.request(pool, "GET")
+        self.advance(pool, 90)
+        self.status = None
+        with self.assertRaises(TimeoutError):
+            self.request(pool)
+        self.assertFalse(pool._idle)
+        self.assertEqual(self.methods, [b"GET", b"POST"])
+        self.assertEqual(self.host.call_count, 1)
+
+    def test_only_kvm_avoids_another_cold_relay_after_fifteen_seconds(self):
+        for runtime, cold in (("docker", True), ("kvm", False)):
+            with self.subTest(runtime=runtime):
+                pool = self.pool(runtime)
+                self.host.reset_mock()
+                self.spawn.reset_mock()
+                self.methods.clear()
+                self.negotiations.clear()
+                self.request(pool)
+                self.request(pool, "GET")
+                self.now += 10
+                pool._timer.fire()
+                self.now += 5
+                start = self.now
+                self.request(pool)
+                self.assertAlmostEqual(self.now - start, 1.7 if cold else 0)
+                self.assertEqual(self.host.call_count, 2 if cold else 1)
+                self.assertEqual(self.spawn.call_count, self.host.call_count)
+                self.assertEqual(self.methods, [b"POST", b"GET", b"POST"])
+                self.assertEqual(self.negotiations, [[] if cold else ["120"]] * 3)
+                self.now += 20
+                pool._timer.fire()
+                self.assertFalse(pool._idle)
+
+    def test_only_newest_healthy_channel_lingers_until_twenty_seconds(self):
+        pool = self.pool()
+        with pool.response("POST", "/v1/messages", b"{}", {}) as response:
+            self.request(pool)
+            first = pool._idle[-1][1]
+            response.read()
+        second = pool._idle[-1][1]
+        self.now += 10
+        pool._timer.fire()
+        self.assertIsNone(first.sock)
+        self.assertIsNotNone(second.sock)
+        self.assertEqual(len(pool._idle), 1)
+        self.assertAlmostEqual(self.timer.call_args.args[0], 10)
+        second.proc.peer.sendall(b"unexpected")
+        self.request(pool)
+        self.assertIsNone(second.sock)
+        self.assertEqual(self.host.call_count, 3)
+        self.assertEqual(self.methods, [b"POST"] * 3)
+
+    def test_retained_channel_cannot_cross_container_generation(self):
+        pool = self.pool()
+        self.reply_headers = self.ACK
+        self.request(pool)
+        self.advance(pool, 90)
+        pool.guest.cid = "b" * 64
+        with self.assertRaises(http.client.NotConnected):
+            self.request(pool)
+        self.assertEqual(self.methods, [b"POST"])
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertFalse(pool._idle)
+
+    def test_slow_reap_cannot_send_on_a_lease_that_expired_during_wait(self):
+        pool = self.pool()
+        self.request(pool)
+        original = pool._idle[0][1]
+        self.now += 19
+
+        def slow_close():
+            self.now += 2
+            raise OSError("synthetic disconnect")
+
+        pool._idle.appendleft((0, SimpleNamespace(close=slow_close), 0))
+        self.request(pool)
+        self.assertIsNone(original.sock)
+        self.assertEqual(self.host.call_count, 2)
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertEqual(self.methods, [b"POST", b"POST"])
+
+    def test_returning_stream_replaces_the_lingering_channel(self):
+        pool = self.pool()
+        with pool.response("POST", "/v1/messages", b"{}", {}) as stream:
+            self.request(pool, "GET")
+            earlier = pool._idle[0][1]
+            self.now += 10
+            pool._timer.fire()
+            self.now += 5
+            self.assertIsNotNone(earlier.sock)
+            self.assertEqual(stream.read(), b"{}")
+        self.assertIsNone(earlier.sock)
+        self.assertEqual(len(pool._idle), 1)
+        self.now += 5
+        pool._timer.fire()  # Original timer must not expire the replacement.
+        self.request(pool)
+        self.assertEqual(self.host.call_count, 2)
+        self.assertEqual(self.methods, [b"POST", b"GET", b"POST"])
+
+
 class SocketHandler(worker.Handler):
     # socketpair has no TCP_NODELAY. Leave all request checks unmodified.
     disable_nagle_algorithm = False
@@ -869,6 +1154,56 @@ class Lifecycle(Case):
             "/" + identity + "/commit", {**commit, "retry": True}, expected=202
         )
         return self.await_state(identity, "ready")
+
+    def test_kvm_startup_probe_and_first_request_share_the_verified_relay(self):
+        requests = []
+
+        def warm_relay(args, *, stdin, stdout, **kwargs):
+            self.assertIs(stdin, stdout)
+            peer = stdin.dup()
+            self.addCleanup(peer.close)
+            peer.settimeout(2)
+            return SimpleNamespace(peer=peer, wait=lambda timeout: peer.close())
+
+        def answer(conn):
+            peer = conn.proc.peer
+            with peer.makefile("rb") as f:
+                line = f.readline()
+                headers = http.client.parse_headers(f)
+                f.read(int(headers.get("content-length", 0)))
+            requests.append(
+                (
+                    line.split()[:2],
+                    conn.sock.gettimeout(),
+                    headers.get("X-Orbit-Keepalive"),
+                )
+            )
+            body = b'{"data":[{"id":"sonnet"}]}'
+            peer.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nKeep-Alive: timeout=135\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+            return http.client.HTTPConnection.getresponse(conn)
+
+        self.spawn.side_effect = warm_relay
+        with patch.object(
+            ce.RelayHTTP, "getresponse", autospec=True, side_effect=answer
+        ):
+            machine = self.create()
+            pool = machine._guest_pool
+            self.assertTrue(pool.matches(8787, machine.process, machine.since))
+            self.request("/slot5000/v1/messages", {"model": "sonnet"})
+            self.assertIs(machine._guest_pool, pool)
+            self.assertEqual(self.spawn.call_count, 1)
+            self.assertEqual(
+                requests,
+                [
+                    ([b"GET", b"/v1/models"], 35, "120"),
+                    ([b"POST", b"/v1/messages"], ce.guest_http.RESPONSE_SECONDS, "120"),
+                ],
+            )
+            self.spawn.side_effect = self.relay
 
     def test_administrator_boundary_commit_and_relay_use_only_local_key(self):
         self.request(data=REQUEST, token=None, expected=401)

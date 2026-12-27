@@ -10,10 +10,12 @@ from unittest.mock import patch
 
 import mock_model
 import runtime
+from demo_files import pdf
 from gateway import Handler, start_gateway
 from runtime import Failure
 from schema import digest
 from test_gateway import TOOL, A, assistant, result, text_of, user
+from test_media import IMAGE, block
 
 
 class RecoveryTests(unittest.TestCase):
@@ -65,6 +67,9 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(response.status, status, raw[:240])
                 self.sid = response.getheader("x-session-id")
                 self.receipt = response.getheader("x-request-id")
+                self.history_mode = response.getheader("x-orbit-history")
+                if status == 409:
+                    self.assertEqual(response.getheader("x-should-retry"), "false")
                 return (
                     raw
                     if response.getheader("Content-Type", "").startswith(
@@ -137,6 +142,216 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("native", text_of(self.send("history?", sid=sid)))
         self.assertFalse(self.g.saved[sid].legacy_cache)
         self.assertNotIn("cache_control", self.calls.call_args.args[0])
+
+    def native_dialog(self):
+        # The unmodified CLI also inserts scoped system markers between turns.
+        wire = self.calls.call_args.args[0]["messages"]
+        self.assertTrue(
+            all(
+                set(m) <= {"role", "content", "output_config"}
+                for m in wire
+                if m["role"] == "system"
+            )
+        )
+        return [m for m in wire if m["role"] != "system"]
+
+    def test_native_full_history_uses_real_roles_once_then_warm_and_cold_resume(self):
+        self.g.mode = self.g.archive.mode = "live"
+        history = [
+            user("apple-绿"),
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "never-import-this",
+                        "signature": "test",
+                    },
+                    {"type": "text", "text": "prior-answer"},
+                ],
+            },
+        ]
+        # A named unused process cannot replace the imported context.
+        blank = self.g.prepare_session(
+            digest(A), {"auto_claim": True, "max_tokens": 512}
+        )["id"]
+        reply = self.send("history?", history=history)
+        sid = self.sid
+        self.assertNotEqual(sid, blank)
+        self.assertEqual(self.history_mode, "imported")
+        self.assertEqual(text_of(reply).splitlines(), ["apple-绿", "history?"])
+        wire = self.native_dialog()
+        self.assertEqual([m["role"] for m in wire], ["user", "assistant", "user"])
+        self.assertEqual(mock_model._text(wire[1]["content"]), "prior-answer")
+        self.assertNotIn("never-import-this", json.dumps(wire))
+        slot = self.g.saved[sid]
+        self.assertFalse(list(slot.folder.glob("*.jsonl")))
+        self.assertEqual((slot.turns, slot.resume_count), (1, 0))
+        self.assertEqual(self.calls.call_count, 1)
+        self.send("history?", history=history, status=409)
+        history[1]["content"].pop(0)
+        history.extend([user("history?"), assistant(reply)])
+        reply = self.send("warm", history=history)
+        self.assertEqual(self.history_mode, "warm")
+        self.assertEqual(self.sid, sid)
+        self.assertTrue(self.g.saved[sid].reused)
+        history.extend([user("warm"), assistant(reply)])
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        reply = self.send("cold history?", history=history)
+        self.assertEqual(self.history_mode, "resumed")
+        self.assertEqual(self.sid, sid)
+        self.assertEqual(
+            text_of(reply).splitlines(),
+            ["apple-绿", "history?", "warm", "cold history?"],
+        )
+        self.assertEqual(self.calls.call_count, 3)
+        self.assertEqual(self.call("overview")["totals"]["requests"], 3)
+
+    def test_native_changed_system_forks_only_without_an_explicit_selector(self):
+        self.g.mode = self.g.archive.mode = "live"
+        first = self.send("remember this", system="old instruction")
+        original = self.sid
+        history = [user("remember this"), assistant(first)]
+        self.send(
+            "new", history=history, system="new instruction", sid=original, status=409
+        )
+        reply = self.send("new history?", history=history, system="new instruction")
+        self.assertNotEqual(self.sid, original)
+        self.assertEqual(text_of(reply).splitlines(), ["remember this", "new history?"])
+        wire = self.calls.call_args.args[0]
+        self.assertIn("new instruction", mock_model._text(wire["system"]))
+        self.assertNotIn("old instruction", json.dumps(wire))
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        self.send("new history?", history=history, system="clock changed", status=409)
+        reply = self.send("original history?", sid=original, system="old instruction")
+        self.assertEqual(
+            text_of(reply).splitlines(), ["remember this", "original history?"]
+        )
+        self.assertEqual(self.calls.call_count, 3)
+
+    def test_native_import_keeps_inline_media_and_does_not_duplicate_an_attachment(
+        self,
+    ):
+        self.g.mode = self.g.archive.mode = "live"
+        document = block("application/pdf", pdf())
+        history = [
+            user([IMAGE, document, {"type": "text", "text": "attachments"}]),
+            {"role": "assistant", "content": "received"},
+        ]
+        self.send("history?", history=history)
+        self.assertEqual(self.history_mode, "imported")
+        first = self.native_dialog()[0]
+        media = [
+            v["source"] for v in first["content"] if v["type"] in ("image", "document")
+        ]
+        self.assertEqual(media, [IMAGE["source"], document["source"]])
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_native_split_parallel_results_are_delivered_exactly_once(self):
+        self.g.mode = self.g.archive.mode = "live"
+        reply = self.send("lookup batch", tools=[TOOL])
+        slot = self.sid
+        calls = [v for v in reply["content"] if v["type"] == "tool_use"]
+        self.assertEqual(len(calls), 2)
+        messages = [user("lookup batch"), assistant(reply)]
+        body = {
+            "model": "sonnet",
+            "max_tokens": 512,
+            "tools": [TOOL],
+            "messages": messages,
+        }
+        messages.append(result(calls[1]["id"], "one result"))
+        self.call("messages", body, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        messages.append(result(calls[0]["id"], "other result"))
+        answer = self.call("messages", body)
+        self.assertEqual((self.sid, self.history_mode), (slot, "tool"))
+        for text in ("one result", "other result"):
+            self.assertEqual(text_of(answer).count(text), 1)
+        self.call("messages", body, status=409)
+        self.assertEqual(self.calls.call_count, 2)
+        messages.extend([assistant(answer), user("finished")])
+        self.call("messages", body)
+        self.assertEqual(self.sid, slot)
+        self.assertEqual(self.calls.call_count, 3)
+
+    def test_native_completed_tool_pairs_import_as_data_never_bridge_events(self):
+        self.g.mode = self.g.archive.mode = "live"
+
+        def call(i):
+            return {
+                "type": "tool_use",
+                "name": TOOL["name"],
+                "id": i,
+                "input": {"id": "42"},
+            }
+
+        history = [
+            user("lookup"),
+            assistant({"content": [call("toolu_a"), call("toolu_b")]}),
+            result("toolu_a", "receipt-a"),
+            result("toolu_b", "receipt-b"),
+            {"role": "assistant", "content": "all done"},
+        ]
+        self.send("next", tools=[TOOL], history=history)
+        self.assertEqual(self.calls.call_count, 1)
+        self.assertFalse(self.g.saved[self.sid].pending)
+        wire = self.native_dialog()
+        self.assertEqual(
+            [m["role"] for m in wire],
+            ["user", "assistant", "user", "assistant", "user"],
+        )
+        calls = [v for v in wire[1]["content"] if v["type"] == "tool_use"]
+        returns = [v for v in wire[2]["content"] if v["type"] == "tool_result"]
+        self.assertEqual([v["name"] for v in calls], ["mcp__slot__order_status"] * 2)
+        self.assertEqual([v["tool_use_id"] for v in returns], ["toolu_a", "toolu_b"])
+        for text in ("receipt-a", "receipt-b"):
+            self.assertEqual(json.dumps(wire).count(text), 1)
+        for bad in (
+            history[:2],
+            history[1:],
+            [*history[:3], history[-1]],
+            [*history[:3], history[2], history[-1]],
+            [user("bad"), assistant({"content": [call("../file")]})],
+            [user("bad"), assistant({"content": [{"type": "server_tool_use"}]})],
+        ):
+            self.send("next", history=bad, status=400)
+        self.send(
+            result("toolu_a", "receipt-a")["content"], history=history[:2], status=409
+        )
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_native_resumed_client_with_a_new_effort_marker(self):
+        self.g.mode = self.g.archive.mode = "live"
+        old = {
+            "role": "system",
+            "content": "remember system",
+            "output_config": {"effort": "xhigh"},
+        }
+        new = {"role": "system", "content": [], "output_config": {"effort": "high"}}
+        body = {
+            "model": "sonnet",
+            "messages": [user("remember user"), old],
+            "output_config": old["output_config"],
+        }
+        a = self.call("messages", body)
+        sid = self.sid
+        body["messages"].extend([assistant(a), user("history?"), new])
+        body["output_config"] = new["output_config"]
+        answer = self.call("messages", body)
+        self.assertNotEqual(sid, self.sid)
+        self.assertEqual(text_of(answer).splitlines(), ["remember user", "history?"])
+        self.assertIn(
+            "remember system", mock_model._text(self.calls.call_args.args[0]["system"])
+        )
+        fork = self.sid
+        body["messages"].extend([assistant(answer), user("and again")])
+        self.call("messages", body)
+        self.assertEqual(self.sid, fork)
+        self.assertTrue(self.g.saved[fork].reused)
+        self.assertEqual(self.calls.call_count, 3)
 
     def test_large_system_blocks_reach_cli_on_first_turn_and_cold_resume(self):
         first = "system-only start\n" + "测试🌍" * 14_000

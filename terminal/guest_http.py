@@ -42,51 +42,98 @@ class GuestPool:
         self._lock = threading.Lock()
         self._idle = deque()
         self._timer = None
+        self._timer_due = 0
+        self._timer_id = 0
         self._closed = False
 
     def matches(self, port, process, since):
         return self.port == port and self.process is process and self.since == since
 
+    @contextlib.contextmanager
+    def _edit_idle(self):
+        # Detach at most MAX_IDLE connections under the lock. Reap them in
+        # the same thread, without blocking another borrower on a child wait.
+        retired = []
+        try:
+            with self._lock:
+                yield retired
+        finally:
+            for conn in retired:
+                # A stale peer cannot invalidate a different, newly parked lease.
+                with contextlib.suppress(OSError):
+                    conn.close()
+
     def close(self):
         # Borrowers own their sockets exclusively until the response finishes.
         # Retire the pool immediately; late returns will close rather than park.
-        with self._lock:
+        with self._edit_idle() as retired:
             self._closed = True
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
             while self._idle:
-                self._idle.popleft()[1].close()
+                retired.append(self._idle.popleft()[1])
 
-    def _trim(self):
+    def _trim(self, retired, *, parking=False):
         now = time.monotonic()
-        while self._idle and self._idle[0][0] <= now:
-            self._idle.popleft()[1].close()
+        while self._idle:
+            end, conn, last_end = self._idle[0]
+            if end > now:
+                return end
+            # Only the newest idle connection gets extra time. A new return
+            # supersedes it immediately, without extending the other leases.
+            if (
+                not parking
+                and len(self._idle) == 1
+                and last_end > now
+                and _healthy(conn)
+            ):
+                return last_end
+            self._idle.popleft()
+            retired.append(conn)
+        return None
 
-    def _schedule(self):
-        # At most one timer per pool, even for rapid sequential requests.
-        if self._idle and self._timer is None:
-            delay = max(0, self._idle[0][0] - time.monotonic())
-            self._timer = threading.Timer(delay, self._expire)
-            self._timer.daemon = True
-            self._timer.start()
+    def _schedule(self, deadline):
+        if deadline is None:
+            return
+        # Retain an earlier wakeup, but never leave an ordinary lease behind
+        # a long timer scheduled for a previously idle KVM channel.
+        if self._timer is not None:
+            if self._timer_due <= deadline:
+                return
+            self._timer.cancel()
+        self._timer_due = deadline
+        self._timer_id += 1
+        delay = max(0, deadline - time.monotonic())
+        self._timer = threading.Timer(delay, self._expire, (self._timer_id,))
+        self._timer.daemon = True
+        self._timer.start()
 
-    def _expire(self):
-        with self._lock:
+    def _expire(self, timer_id):
+        with self._edit_idle() as retired:
+            # cancel() cannot stop a callback already waiting for this lock.
+            if self._timer is None or self._timer_id != timer_id:
+                return
             self._timer = None
-            self._trim()
-            self._schedule()
+            self._schedule(self._trim(retired))
 
     def _borrow(self):
-        with self._lock:
+        with self._edit_idle() as retired:
             if self._closed:
                 raise http.client.NotConnected()
-            self._trim()
+            self._trim(retired)
             while self._idle:
-                _, conn = self._idle.pop()
+                _, conn, last_end = self._idle.pop()
                 if _healthy(conn):
-                    return conn
-                conn.close()
+                    break
+                retired.append(conn)
+            else:
+                conn = None
+        if conn is not None:
+            # A child wait can outlast the remaining idle budget or reveal EOF.
+            if not retired or (time.monotonic() < last_end and _healthy(conn)):
+                return conn
+            conn.close()
         # Connect outside the pool lock. Explicitly disallow implicit reconnects.
         conn = self._connection()
         conn.auto_open = False
@@ -97,32 +144,41 @@ class GuestPool:
             "127.0.0.1", self.port, timeout=CONNECT_SECONDS
         )
 
-    def _park(self, conn):
-        with self._lock:
-            self._trim()
+    def _request_headers(self, headers):
+        return headers
+
+    def _last_idle_seconds(self, response):
+        return IDLE_SECONDS
+
+    def _park(self, conn, last_idle_seconds):
+        with self._edit_idle() as retired:
+            self._trim(retired, parking=True)
             if self._closed or len(self._idle) >= MAX_IDLE:
                 return False
-            self._idle.append((time.monotonic() + IDLE_SECONDS, conn))
-            self._schedule()
+            now = time.monotonic()
+            self._idle.append((now + IDLE_SECONDS, conn, now + last_idle_seconds))
+            self._schedule(self._idle[0][0])
             return True
 
     @contextlib.contextmanager
-    def response(self, method, target, body, headers):
+    def response(
+        self, method, target, body, headers, *, control_timeout=CONTROL_SECONDS
+    ):
         conn = self._borrow()
         try:
             if conn.sock is None:
                 conn.connect()
-                # If SSH exited during connect, the port may have been reused.
-                # Never send the guest key before rechecking the original child.
-                if self._closed or self._exited(self.process):
-                    raise http.client.NotConnected()
+            # Recheck the original generation after connecting or retiring
+            # stale peers, before sending the guest key on any lease.
+            if self._closed or self._exited(self.process):
+                raise http.client.NotConnected()
             # A pooled connection can alternate between inference and admin
             # traffic. Set the bound on every lease, not just at connect time.
             inference = method == "POST" and target.partition("?")[0] in INFERENCE
-            conn.sock.settimeout(RESPONSE_SECONDS if inference else CONTROL_SECONDS)
+            conn.sock.settimeout(RESPONSE_SECONDS if inference else control_timeout)
             # Exactly one attempt. A stale tunnel may disappear *after* the
             # initial readiness check; even a missing reply can mean a billed POST.
-            conn.request(method, target, body, headers)
+            conn.request(method, target, body, self._request_headers(headers))
             with conn.getresponse() as response:
                 lengths = response.headers.get_all("Content-Length", [])
                 encodings = response.headers.get_all("Transfer-Encoding", [])
@@ -149,7 +205,11 @@ class GuestPool:
                         or (not response.chunked and response.length == 0)
                     )
                 )
-            if complete and self._park(conn):
+            if (
+                complete
+                and _healthy(conn)
+                and self._park(conn, self._last_idle_seconds(response))
+            ):
                 conn = None
         finally:
             if conn is not None:

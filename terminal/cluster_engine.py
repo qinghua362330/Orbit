@@ -550,20 +550,43 @@ class RelayHTTP(http.client.HTTPConnection):
             raise
 
     def close(self):
-        super().close()
-        proc, self.proc = self.proc, None
-        if proc is not None:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                try:
-                    proc.wait(timeout=0.35)
-                except subprocess.TimeoutExpired:
-                    fleet.terminate_group(proc)
+        try:
+            super().close()
+        finally:
+            proc, self.proc = self.proc, None
+            if proc is not None:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    try:
+                        proc.wait(timeout=0.35)
+                    except subprocess.TimeoutExpired:
+                        fleet.terminate_group(proc)
 
 
 class RelayPool(guest_http.GuestPool):
     def __init__(self, guest, process, since):
-        super().__init__(8787, process, since, fleet.exited)
+        cid = guest.cid
+        super().__init__(
+            8787, process, since, lambda p: guest.cid != cid or fleet.exited(p)
+        )
         self.guest = guest
+
+    def _request_headers(self, headers):
+        if self.guest.runtime == "kvm":
+            return {**headers, "X-Orbit-Keepalive": "120"}
+        return headers
+
+    def _last_idle_seconds(self, response):
+        if self.guest.runtime != "kvm":
+            return super()._last_idle_seconds(response)
+        # A cold KVM relay verifies the daemon and starts docker exec. Give
+        # only this completed response the longer lease the guest confirmed.
+        # Older guests still enforce a 30-second read timeout.
+        if (
+            200 <= response.status < 300
+            and response.headers.get_all("Keep-Alive", []) == ["timeout=135"]
+        ):
+            return 120
+        return 20
 
     def _connection(self):
         return RelayHTTP(self.guest)

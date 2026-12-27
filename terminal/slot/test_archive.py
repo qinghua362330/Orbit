@@ -145,6 +145,189 @@ class ArchiveTests(unittest.TestCase):
         self.assertIsNone(restored.affinity)
         self.assertEqual(restored.turns, 2)
 
+    def test_opaque_blocks_may_be_omitted_but_not_replaced_or_used_as_a_selector(self):
+        req = request("same question")
+        a = {"type": "text", "text": "one"}
+        b = {"type": "text", "text": "two"}
+        hidden = {"type": "thinking", "thinking": "private", "signature": "signed"}
+        redacted = {"type": "redacted_thinking", "data": "hidden"}
+        reply = {"content": [hidden, a, redacted, b]}
+        slot = self.g.claim(OWNER, req)
+        self.g.keep(slot, req, reply)
+        visible = [user("same question"), assistant({"content": [a, b]})]
+        follow = request("next", history=visible)
+        self.blocked(follow, owner=OTHER)
+        self.blocked(request("next", history=visible, system="different"), slot.id)
+        self.blocked(
+            request(
+                "next",
+                history=[visible[0], {"role": "assistant", "content": "one two"}],
+            ),
+            slot.id,
+        )
+        changed = {**hidden, "signature": "not-original"}
+        self.blocked(
+            request(
+                "next",
+                history=[visible[0], assistant({"content": [changed, a, redacted, b]})],
+            ),
+            slot.id,
+        )
+        self.restart()
+        next_slot = self.g.claim(OWNER, follow)
+        self.assertEqual(next_slot.id, slot.id)
+        self.g.keep(next_slot, follow, REPLY)
+        self.restart()
+        again = request("another", history=[*visible, user("next"), assistant(REPLY)])
+        self.assertEqual(self.g.claim(OWNER, again).id, slot.id)
+
+    def test_ambiguous_visible_prefix_never_selects_the_newest_session(self):
+        req = request("q")
+        ids = []
+        for signature in ("first", "second"):
+            slot = self.g.claim(OWNER, req)
+            ids.append(slot.id)
+            self.g.keep(
+                slot,
+                req,
+                {
+                    "content": [
+                        {"type": "thinking", "thinking": "x", "signature": signature},
+                        *REPLY["content"],
+                    ]
+                },
+            )
+        self.restart()
+        follow = request("next", history=[user("q"), assistant(REPLY)])
+        self.assertIn("Multiple", self.blocked(follow))
+        self.assertEqual(self.g.claim(OWNER, follow, ids[0]).id, ids[0])
+
+    def test_visible_digest_is_additive_and_old_gateway_clears_outdated_alias(self):
+        original = self.finish("before upgrade")
+        db = self.g.archive.conn
+        db.execute("DROP TRIGGER clear_old_visibility")
+        db.execute("DROP INDEX by_visible_history")
+        db.execute("ALTER TABLE conversations DROP COLUMN visible_prefix")
+        self.restart()
+        req = request("after")
+        slot = self.g.claim(OWNER, req, original.id)
+        self.g.keep(
+            slot,
+            req,
+            {
+                "content": [
+                    {"type": "thinking", "thinking": "hidden"},
+                    *REPLY["content"],
+                ]
+            },
+        )
+        self.assertTrue(slot.visible_prefix)
+        db = self.g.archive.conn
+        db.execute("UPDATE conversations SET prefix=? WHERE id=?", ("f" * 64, slot.id))
+        self.assertIsNone(
+            db.execute(
+                "SELECT visible_prefix FROM conversations WHERE id=?", (slot.id,)
+            ).fetchone()[0]
+        )
+
+    def test_stateless_turn_receipt_is_atomic_scoped_and_cleared_on_release(self):
+        self.g.mode = "live"
+        history = [user("private prior user"), assistant(REPLY)]
+        req = request("private latest user", history=history)
+        slot = self.g.claim(OWNER, req)
+        self.assertTrue(req.import_history)
+        self.blocked(request("private latest user", history=history))
+        self.blocked(request("private latest user", history=history, system="changed"))
+        self.g.keep(slot, req, REPLY)
+        self.restart()
+        self.g.mode = "live"
+        self.blocked(request("private latest user", history=history))
+        self.blocked(request("private latest user", history=history, model="opus"))
+        other = self.g.claim(OTHER, request("private latest user", history=history))
+        self.assertNotEqual(slot.id, other.id)
+        self.assertEqual(other.turns, 0)
+        self.g.keep(other, request("private latest user", history=history), REPLY)
+        for f in self.db.parent.glob("index.sqlite3*"):
+            for secret in (
+                b"private prior user",
+                b"private latest user",
+                REPLY["content"][0]["text"].encode(),
+            ):
+                self.assertNotIn(secret, f.read_bytes())
+        self.g.release(OWNER, slot.id)
+        receipts = self.g.archive.conn.execute(
+            "SELECT session FROM history_inputs"
+        ).fetchall()
+        self.assertEqual([r[0] for r in receipts], [other.id])
+        self.blocked(request("after release"), slot.id)
+
+    def test_interrupted_import_and_failed_receipt_write_never_run_twice(self):
+        self.g.mode = "live"
+        history = [user("old"), assistant(REPLY)]
+        key = request("next", history=history)
+        db = self.g.archive.conn
+        db.execute("""CREATE TRIGGER fail_write BEFORE INSERT ON history_inputs
+            BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END""")
+        self.blocked(key, code=503)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM conversations").fetchone()[0], 0
+        )
+        db.execute("DROP TRIGGER fail_write")
+        slot = self.g.claim(OWNER, key)
+        self.restart()
+        self.g.mode = "live"
+        self.blocked(key, slot.id)
+        self.blocked(request("next", history=history, system="new"))
+        self.blocked(request("different turn", history=history, system="new"))
+
+    def test_retry_cannot_bypass_reservation_via_a_different_profile_or_label(self):
+        self.g.mode = "live"
+        original = self.finish("seed", system="first")
+        history = [user("seed"), assistant(REPLY)]
+        req = request("same question", history=history, system="second")
+        req.affinity = digest("client")
+        new = self.g.claim(OWNER, req)
+        self.assertNotEqual(original.id, new.id)
+        self.blocked(request("same question", history=history, system="first"))
+        # Identical words in another user's independent scope are unrelated.
+        other = request("same question", history=history, metadata={"user_id": "other"})
+        separate = self.g.claim(OWNER, other)
+        self.assertNotEqual(new.id, separate.id)
+        self.g.keep(separate, other, REPLY)
+        self.g.keep(new, req, REPLY)
+        self.restart()
+        self.g.mode = "live"
+        self.blocked(request("same question", history=history, system="first"))
+        self.blocked(request("same question", history=history, system="third"))
+        self.assertEqual(
+            self.g.claim(
+                OWNER, request("different", history=history, system="first")
+            ).id,
+            original.id,
+        )
+
+    def test_explicit_turn_then_implicit_label_retry_is_not_a_new_turn(self):
+        self.g.mode = "live"
+        first = request("prior")
+        first.affinity = digest("external-label")
+        slot = self.g.claim(OWNER, first)
+        self.g.keep(slot, first, REPLY)
+        self.finish("second", sid=slot.id)
+        retry = request("second", history=[user("prior"), assistant(REPLY)])
+        retry.affinity = first.affinity
+        self.blocked(retry)
+        self.restart()
+        self.g.mode = "live"
+        self.blocked(retry)
+
+    def test_explicit_id_does_not_merge_a_missing_assistant_with_new_input(self):
+        slot = self.finish("already answered")
+        self.blocked(
+            request("new question", history=[user("already answered")]), slot.id
+        )
+        self.assertEqual(slot.turns, 1)
+
     def test_digest_only_index_private_mount_and_stable_workspace(self):
         user_text = "prompt-should-not-be-indexed"
         previous = self.finish(

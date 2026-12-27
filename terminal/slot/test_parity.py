@@ -175,6 +175,58 @@ class ParameterChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate user turn"):
             Request(req([a, block("application/pdf", pdf())]))
 
+    def test_split_tool_results_and_nested_cache_are_normalized_before_matching(self):
+        image = {**IMAGE, "cache_control": {"type": "ephemeral"}}
+        first = {"type": "tool_result", "tool_use_id": "toolu_a", "content": [image]}
+        second = {"type": "tool_result", "tool_use_id": "toolu_b", "content": "ok"}
+        messages = [
+            {"role": "user", "content": "question"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": key,
+                        "name": "lookup",
+                        "input": {"cache_control": "argument"},
+                    }
+                    for key in ("toolu_a", "toolu_b")
+                ],
+            },
+            {"role": "user", "content": [first]},
+            {"role": "user", "content": [second]},
+            {"role": "user", "content": "continue"},
+        ]
+        split = Request({**req(), "messages": messages}, native_cache=True)
+        merged = Request(
+            {
+                **req(),
+                "messages": [
+                    *messages[:2],
+                    {
+                        "role": "user",
+                        "content": [
+                            {**first, "content": [IMAGE]},
+                            second,
+                            {"type": "text", "text": "continue"},
+                        ],
+                    },
+                ],
+            },
+            native_cache=True,
+        )
+        self.assertTrue(split.short_cache)
+        self.assertEqual(split.messages, merged.messages)
+        self.assertEqual(set(split.results), {"toolu_a", "toolu_b"})
+        self.assertEqual(
+            split.messages[1]["content"][0]["input"]["cache_control"], "argument"
+        )
+        self.assertEqual(split.prompt, [{"type": "text", "text": "continue"}])
+        self.assertIn("cache_control", image)
+        image["cache_control"] = {"type": "wrong"}
+        with self.assertRaisesRegex(ValueError, "Invalid cache_control"):
+            Request({**req(), "messages": messages}, native_cache=True)
+
     def test_large_control_frames_are_bounded_before_launch(self):
         tool = {**TOOL, "description": "a" * (2 * 1024 * 1024), "strict": True}
         with self.assertRaisesRegex(ValueError, "2 MiB"):

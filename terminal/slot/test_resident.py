@@ -276,6 +276,38 @@ class Managed(unittest.TestCase):
             self.assertIsNone(client.sock)
         self.assertEqual(self.calls.call_count, 2)
 
+    def test_only_authenticated_relay_may_request_extended_idle_per_turn(self):
+        with closing(
+            HTTPConnection("127.0.0.1", self.g.server_port, timeout=5)
+        ) as client:
+            sock = None
+            for value, expected in (
+                ("120", "timeout=135"),
+                ("30", None),
+                (None, None),
+                ("120", "timeout=135"),
+            ):
+                headers = {"X-Api-Key": KEY}
+                if value:
+                    headers["X-Orbit-Keepalive"] = value
+                client.request("GET", "/v1/models", headers=headers)
+                with client.getresponse() as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.getheader("Keep-Alive"), expected)
+                    self.assertIsNone(r.getheader("X-Orbit-History"))
+                    r.read()
+                self.assertIsNotNone(client.sock)
+                if sock:
+                    self.assertIs(client.sock, sock)
+                sock = client.sock
+            client.request("GET", "/v1/models", headers={"X-Orbit-Keepalive": "120"})
+            with client.getresponse() as r:
+                self.assertEqual(r.status, 401)
+                self.assertIsNone(r.getheader("Keep-Alive"))
+                self.assertTrue(r.will_close)
+                r.read()
+        self.calls.assert_not_called()
+
     def test_ambiguous_request_framing_always_closes_connection(self):
         for headers in [
             [("Content-Length", "1")],

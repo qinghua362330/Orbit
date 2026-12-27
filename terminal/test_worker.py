@@ -669,6 +669,7 @@ class PersistentGuest(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("X-Session-ID", SESSION)
+            self.send_header("X-Orbit-History", "imported")
             self.end_headers()
             for piece in (self.first, self.last):
                 self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
@@ -724,7 +725,11 @@ class GuestPoolTest(unittest.TestCase):
                 "POST",
                 path,
                 body,
-                {"X-Slot-Admin": self.server.token, "X-Api-Key": "outside"},
+                {
+                    "X-Slot-Admin": self.server.token,
+                    "X-Api-Key": "outside",
+                    "X-Orbit-Keepalive": "120",
+                },
             )
             with conn.getresponse() as response:
                 yield response
@@ -752,6 +757,7 @@ class GuestPoolTest(unittest.TestCase):
             owner = self.m if peer == a else other
             self.assertTrue(headers["X-Api-Key"] == owner.spec["key"])
             self.assertNotIn("X-Slot-Admin", headers)
+            self.assertNotIn("X-Orbit-Keepalive", headers)
         self.m.process = SimpleNamespace(poll=lambda: None)
         c = self.post()
         self.assertNotEqual(c, a)
@@ -776,6 +782,7 @@ class GuestPoolTest(unittest.TestCase):
         with self.response("stream") as response:
             self.assertEqual(self.guest.calls[-1][0], original)
             self.assertEqual(response.getheader("X-Session-ID"), SESSION)
+            self.assertEqual(response.getheader("X-Orbit-History"), "imported")
             self.assertIsNone(response.getheader("Transfer-Encoding"))
             # The guest cannot send its final chunk until this test releases it.
             first = PersistentGuest.first
@@ -877,6 +884,33 @@ class GuestPoolTest(unittest.TestCase):
             for _, done in self.guest.peers.values():
                 self.assertTrue(done.wait(2))
             self.assertEqual(len(pool._idle), 0)
+
+    def test_slow_idle_reap_does_not_block_a_healthy_stream(self):
+        peer = self.post()
+        pool = self.m._guest_pool
+        entered, release = threading.Event(), threading.Event()
+        retired = []
+
+        def slow_close():
+            retired.append(True)
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        # Simulate the timer finding an expired relay alongside a fresh one.
+        with pool._lock:
+            timer = pool._timer
+            timer.cancel()
+            pool._idle.appendleft((0, SimpleNamespace(close=slow_close), 0))
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            expiry = threads.submit(timer.function, *timer.args)
+            try:
+                self.assertTrue(entered.wait(2))
+                request = threads.submit(self.post)
+                self.assertEqual(request.result(timeout=2), peer)
+            finally:
+                release.set()
+            expiry.result(timeout=2)
+        self.assertEqual(retired, [True])
 
     def test_api_is_buffered_but_early_terminal_bytes_reach_the_raw_socket(self):
         body = b'{"input":"' + b"x" * 65536 + b'"}'

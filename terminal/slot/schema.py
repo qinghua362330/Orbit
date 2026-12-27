@@ -57,15 +57,93 @@ ASSISTANT_DATA = frozenset(
         "compaction",
     }
 )
+THOUGHT_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 
 
-def _tool_content(value):
+def append_message(messages, message):
+    """Group adjacent parts of one turn, including split parallel tool replies."""
+    if not messages or messages[-1]["role"] != message["role"]:
+        messages.append(message)
+        return
+    before, after = messages[-1]["content"], message["content"]
+    # Normalize text boundaries the same way as a single content array.
+    if (
+        before[-1]["type"] == after[0]["type"] == "text"
+        and "cache_control" not in before[-1]
+        and "cache_control" not in after[0]
+    ):
+        before[-1]["text"] += after[0]["text"]
+        before.extend(after[1:])
+    else:
+        before.extend(after)
+
+
+def validate_import(messages):
+    """Only complete user/assistant pairs may seed a new Messages session."""
+    check(
+        3 <= len(messages) <= 4097 and len(messages) % 2 == 1,
+        "Send complete user/assistant pairs followed by a new user turn",
+    )
+    pending = set()
+    seen = set()
+    for index, message in enumerate(messages[:-1]):
+        role = "assistant" if index % 2 else "user"
+        check(message["role"] == role, "History must start with a user turn")
+        visible = False
+        for block in message["content"]:
+            kind = block["type"]
+            if kind in THOUGHT_BLOCKS:
+                continue
+            if kind == "tool_use":
+                key = block["id"]
+                check(
+                    re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+                    and key not in seen
+                    and re.fullmatch(
+                        r"(?:[A-Za-z0-9_-]{1,64}|mcp__[A-Za-z0-9_-]{1,123})",
+                        block["name"],
+                    ),
+                    "Invalid or duplicate tool in history",
+                )
+                seen.add(key)
+                pending.add(key)
+            elif kind == "tool_result":
+                key = block["tool_use_id"]
+                check(key in pending, "Unmatched or repeated tool result in history")
+                pending.remove(key)
+            else:
+                check(
+                    kind in ("text", "image", "document"),
+                    "Hosted history requires its original session",
+                )
+                if role == "user":
+                    check(not pending, "Supply all tool results before user content")
+            visible = True
+        check(visible, "Missing visible assistant content in history")
+        if role == "user":
+            check(not pending, "Missing tool results in history")
+    check(not pending, "A pending tool requires its original session")
+
+
+def _tool_content(value, native_ttls):
     if isinstance(value, str):
         return value
     check(
         isinstance(value, list) and all(isinstance(v, dict) for v in value),
         "Invalid tool result content",
     )
+    if native_ttls is not None:
+        # A nested result image can carry its own breakpoint. It must not
+        # survive a fork, change history identity or modify tool arguments.
+        cleaned = []
+        for block in value:
+            if "cache_control" in block:
+                policy = block["cache_control"]
+                if policy is not None:
+                    native_ttls.add(cache_policy(policy).get("ttl", "5m"))
+                block = {k: v for k, v in block.items() if k != "cache_control"}
+            cleaned.append(block)
+        value = cleaned
     if not value or all(v.get("type") == "text" for v in value):
         return text(value)
     result = []
@@ -77,7 +155,7 @@ def _tool_content(value):
     return result
 
 
-def normalize(m):
+def normalize(m, *, native_ttls=None):
     check(
         isinstance(m, dict) and m.get("role") in ("assistant", "user"),
         "Invalid message role",
@@ -132,7 +210,7 @@ def normalize(m):
                 {
                     "type": t,
                     "tool_use_id": b["tool_use_id"],
-                    "content": _tool_content(b.get("content", "")),
+                    "content": _tool_content(b.get("content", ""), native_ttls),
                     "is_error": b.get("is_error", False),
                 }
             )
@@ -221,6 +299,8 @@ class Request:
         native_cache=False,
     ):
         self.affinity = None
+        self.import_history = False
+        self.joined_last_user = False
         check(isinstance(b, dict), "Expected JSON object")
         unknown = (
             set(b) - OPTIONS - {"model", "messages", "max_tokens", "system", "stream"}
@@ -268,31 +348,73 @@ class Request:
                 isinstance(b.get("messages"), list) and b["messages"],
                 "Expected nonempty messages",
             )
-            for m in b["messages"]:
+            # A resumed Claude Code client keeps old effort markers in the
+            # transcript and appends an empty marker for the current effort.
+            # A conflicting setting on the active turn still fails validation.
+            native_ttls = set() if native_cache else None
+            markers = []
+            last_assistant = -1
+            for index, m in enumerate(b["messages"]):
                 if (
                     isinstance(m, dict)
                     and m.get("role") == "system"
-                    and "output_config" in m
+                    and (
+                        "output_config" in m
+                        or (
+                            native_cache
+                            and markers
+                            and last_assistant >= 0
+                            and set(m) == {"role", "content"}
+                        )
+                    )
                 ):
-                    scoped = m["output_config"]
+                    scoped = m.get("output_config", {})
                     check(
                         isinstance(scoped, dict) and set(scoped) <= {"effort"},
                         "Unsupported system marker",
                     )
                     effort = scoped.get("effort")
                     check(
-                        effort in (None, "low", "medium", "high", "xhigh", "max")
-                        and (not self.effort or not effort or effort == self.effort),
-                        "Changing effort requires a new session",
+                        effort in (None, "low", "medium", "high", "xhigh", "max"),
+                        "Invalid system effort",
                     )
-                    self.effort = self.effort or effort
+                    if effort:
+                        markers.append((index, effort, last_assistant))
                     extra = text(m.get("content"))
                     if extra:
                         system_parts.append(extra)
                 else:
-                    messages.append(normalize(m))
+                    message = normalize(m, native_ttls=native_ttls)
+                    if message["role"] == "assistant":
+                        last_assistant = index
+                    self.joined_last_user = bool(
+                        messages
+                        and message["role"] == messages[-1]["role"] == "user"
+                        and messages[-1]["content"][0]["type"] != "tool_result"
+                    )
+                    append_message(messages, message)
+            if native_ttls:
+                self.short_cache |= "5m" in native_ttls
+            if markers:
+                latest, effort, before_update = markers[-1]
+                self.effort = self.effort or effort
+                update = (
+                    native_cache
+                    and before_update >= 0
+                    and b["messages"][latest].get("content") == []
+                )
+                check(
+                    all(
+                        value == self.effort or (update and index < before_update)
+                        for index, value, _ in markers
+                    ),
+                    "Changing effort requires a new session",
+                )
         self.system = _system_prompt(system_parts)
         configure(self, b, fmt, deepseek, declared_tools)
+        self.scope_digest = (
+            digest(["slot-scope-v1", self.scope]) if self.scope else None
+        )
         stable_prompt = profile_prompt(self.system, b.get("system"))
         self.profile = session_profile(
             self.model, stable_prompt, self.tools, self.effort

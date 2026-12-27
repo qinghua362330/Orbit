@@ -146,6 +146,24 @@ class ClusterMachine(fleet.Machine):
 
     def _connected(self):
         ce.ensure(self.container.cid)
+        if self.kvm:
+            # Keep the already verified startup channel for the first request.
+            # Never probe with a model turn or retry a failed POST.
+            pool = self._new_pool()
+            try:
+                with pool.response(
+                    "GET",
+                    "/v1/models",
+                    None,
+                    {"x-api-key": self.spec["key"]},
+                    control_timeout=35,
+                ) as r:
+                    ce.ensure(r.status == 200 and json.loads(r.read(16384)).get("data"))
+            except BaseException:
+                pool.close()
+                raise
+            self.connected_once = True
+            return pool
         with contextlib.closing(ce.RelayHTTP(self.container)) as c:
             c.connect()
             c.request("GET", "/v1/models", headers={"x-api-key": self.spec["key"]})

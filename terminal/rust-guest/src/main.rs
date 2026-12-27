@@ -65,12 +65,49 @@ fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+fn seed_path(path: &str, session: &str) -> bool {
+    fn uuid(id: &str) -> bool {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            })
+    }
+    let path = std::path::Path::new(path);
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(source) = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .and_then(|f| f.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    // runtime.py generates TMPDIR/<launch UUID hex>/<source UUID>.jsonl,
+    // and opens it exclusively with private permissions before starting us.
+    dir.parent() == Some(std::env::temp_dir().as_path())
+        && dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        && uuid(session)
+        && uuid(source)
+        && !source.eq_ignore_ascii_case(session)
+}
+
 // runtime.py constructs these options. No command name, prompt, shell, or
 // free-form argument is accepted by this executable.
 fn valid_options(args: &[String]) -> bool {
     let mut it = args.iter().map(String::as_str);
     let mut input = false;
     let mut output = false;
+    let mut fork = false;
+    let mut resume = None;
+    let mut session = None;
     while let Some(arg) = it.next() {
         match arg {
             "--restricted"
@@ -82,6 +119,7 @@ fn valid_options(args: &[String]) -> bool {
             "--input-format" if it.next() == Some("stream-json") => input = true,
             "--output-format" if it.next() == Some("stream-json") => output = true,
             "--tools" if it.next() == Some("") => {}
+            "--fork-session" if !fork => fork = true,
             "--settings"
                 if it.next() == Some(r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#) => {}
             "--model"
@@ -92,17 +130,30 @@ fn valid_options(args: &[String]) -> bool {
             | "--system-prompt-file"
             | "--mcp-config"
             | "--allowedTools" => {
-                if !it
-                    .next()
-                    .is_some_and(|s| !s.is_empty() && !s.starts_with('-'))
-                {
+                let Some(value) = it.next().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
                     return false;
+                };
+                match arg {
+                    "--resume" if resume.is_none() => resume = Some(value),
+                    "--session-id" if session.is_none() => session = Some(value),
+                    "--resume" | "--session-id" => return false,
+                    _ => {}
                 }
             }
             _ => return false,
         }
     }
-    input
+    // A caller-supplied transcript can only seed a new, separately named
+    // conversation. Ordinary resumes continue to take a session ID alone.
+    let valid_target = match resume {
+        Some(path) if std::path::Path::new(path).is_absolute() => {
+            fork && session.is_some_and(|target| seed_path(path, target))
+        }
+        Some(id) => !fork && session.is_none() && !id.contains('/'),
+        None => !fork,
+    };
+    valid_target
+        && input
         && output
         && ["--restricted", "-p", "--tools", "--strict-mcp-config"]
             .iter()
@@ -356,4 +407,78 @@ fn main() {
         }
     }
     process::exit(status.code().unwrap_or(125));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_options;
+
+    fn valid(extra: &[&str]) -> bool {
+        let flags = [
+            "--restricted",
+            "-p",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ];
+        valid_options(
+            &flags
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn fork_only_into_a_new_session_from_a_local_transcript() {
+        assert!(valid(&["--resume", "session"]));
+        assert!(valid(&["--session-id", "session"]));
+        let source = "8f1d56d4-ffcc-4f42-932c-1767ec785bad";
+        let target = "1eaea2b9-d548-4359-8391-3dfa52c2e7a6";
+        let path = std::env::temp_dir()
+            .join("b3ca1234567890abcdef1234567890ab")
+            .join(format!("{source}.jsonl"));
+        let seed = path.to_str().unwrap();
+        assert!(valid(&[
+            "--resume",
+            seed,
+            "--fork-session",
+            "--session-id",
+            target
+        ]));
+        assert!(!valid(&[
+            "--resume",
+            seed,
+            "--fork-session",
+            "--session-id",
+            source
+        ]));
+        assert!(!valid(&[
+            "--resume",
+            "/tmp/history.jsonl",
+            "--fork-session",
+            "--session-id",
+            target
+        ]));
+        assert!(!valid(&["--resume", "/tmp/history.jsonl"]));
+        assert!(!valid(&[
+            "--resume",
+            "/tmp/history.jsonl",
+            "--fork-session"
+        ]));
+        assert!(!valid(&[
+            "--resume",
+            "old",
+            "--fork-session",
+            "--session-id",
+            "new"
+        ]));
+        assert!(!valid(&["--resume", "old", "--resume", "other"]));
+        assert!(!valid(&["--fork-session"]));
+    }
 }

@@ -425,6 +425,18 @@ class Handler(BaseHTTPRequestHandler):
             sessions = response.headers.get_all("X-Session-ID", [])
             if not login and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
                 self.send_header("X-Session-ID", sessions[0])
+            if path in INFERENCE_PATHS:
+                modes = response.headers.get_all("X-Orbit-History", [])
+                if len(modes) == 1 and modes[0] in (
+                    "new",
+                    "warm",
+                    "resumed",
+                    "imported",
+                    "tool",
+                ):
+                    self.send_header("X-Orbit-History", modes[0])
+                if response.status == 409:
+                    self.send_header("X-Should-Retry", "false")
             for k in (
                 "Content-Type",
                 "Content-Length",

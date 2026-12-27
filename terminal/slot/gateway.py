@@ -31,11 +31,13 @@ from runtime import Failure, Slot
 from schema import (
     DEEPSEEK_MODEL,
     MODELS,
+    THOUGHT_BLOCKS,
     Request,
     check,
     digest,
     normalize,
     plain_conversation,
+    validate_import,
 )
 from turn_options import OPTIONS
 
@@ -74,16 +76,18 @@ def selectors(headers, owner):
     return None, digest(["slot-affinity-v1", owner, next(iter(values.values()))])
 
 
-def history_key(messages, previous=""):
+def history_key(messages, previous="", *, visible=False):
     # Rolling digest supports both full transcripts and latest response IDs,
     # without a second in-memory copy of the entire session.
     for m in messages:
         # Moving an ephemeral breakpoint cannot change conversation identity.
         # Exclude only block metadata, never a tool argument named cache_control.
         blocks = m["content"]
-        if any("cache_control" in block for block in blocks):
+        if visible or any("cache_control" in block for block in blocks):
             clean = []
             for block in blocks:
+                if visible and block["type"] in THOUGHT_BLOCKS:
+                    continue
                 v = {k: x for k, x in block.items() if k != "cache_control"}
                 if v["type"] == "text" and clean and clean[-1]["type"] == "text":
                     clean[-1]["text"] += v["text"]
@@ -92,6 +96,21 @@ def history_key(messages, previous=""):
             m = {"role": m["role"], "content": clean}
         previous = digest([previous, m])
     return previous
+
+
+def history_keys(messages, previous="", public=None):
+    """Keep the v1 digest and, only when needed, a visible-only alternative."""
+    exact = history_key(messages, previous)
+    if public or any(
+        b["type"] in THOUGHT_BLOCKS for m in messages for b in m["content"]
+    ):
+        return exact, history_key(messages, public or previous, visible=True)
+    return exact, None
+
+
+def input_digest(req, prefix, latest):
+    # Transport options can change on a retry. Never keep an extra prompt.
+    return digest([req.path, req.scope_digest, prefix, latest])
 
 
 class Gateway(ThreadingHTTPServer):
@@ -199,8 +218,12 @@ class Gateway(ThreadingHTTPServer):
 
         self._retire(min(eligible, key=priority))
 
-    def _find(self, owner, req, identity, now):
-        prefix = history_key(req.messages[:-1])
+    def _find(self, owner, req, identity, now, prefix, public, latest):
+        if identity and req.joined_last_user:
+            raise Failure(
+                409,
+                "With X-Session-ID supply one new turn or the complete matching history.",
+            )
         if req.previous_id:
             check(not identity, "Use one session selector")
             check(
@@ -208,6 +231,10 @@ class Gateway(ThreadingHTTPServer):
             )
         if not identity and (req.previous_id or prefix):
             if self.archive:
+                if latest and prefix:
+                    self.archive.check_input(
+                        owner, input_digest(req, public or prefix, latest), req.affinity
+                    )
                 identity = self.archive.seek(owner, req, prefix)
             else:
                 matches = [
@@ -221,7 +248,7 @@ class Gateway(ThreadingHTTPServer):
                     and (
                         s.response_id == req.previous_id
                         if req.previous_id
-                        else s.prefix == prefix
+                        else prefix in (s.prefix, s.visible_prefix)
                     )
                 ]
                 if len(matches) > 1:
@@ -231,6 +258,27 @@ class Gateway(ThreadingHTTPServer):
                     )
                 identity = matches[0] if matches else None
             if not identity:
+                if (
+                    self.mode == "live"
+                    and self.archive
+                    and req.path == "/v1/messages"
+                    and not req.previous_id
+                    and not req.results
+                ):
+                    self.archive.check_import(owner, req, prefix, public or prefix)
+                    validate_import(req.messages)
+                    req.import_history = True
+                    return None, None
+                if req.results:
+                    raise Failure(
+                        409,
+                        "No matching pending tool. Use the original session and tool IDs.",
+                    )
+                if req.previous_id:
+                    raise Failure(
+                        409,
+                        "Unknown or consumed previous_response_id. Check the latest response.",
+                    )
                 raise Failure(
                     409,
                     "Unknown, expired or already used history. Send the latest complete history with matching tools and model.",
@@ -258,15 +306,17 @@ class Gateway(ThreadingHTTPServer):
             prev = None
         if prev:
             head, profile, path = prev.prefix, prev.profile, prev.path
+            visible = prev.visible_prefix
             row = None
         elif self.archive:
             row = self.archive.lookup(owner, identity)
             head, profile, path = row["prefix"], row["profile"], row["route"]
+            visible = row["visible_prefix"]
         else:
             raise Failure(409, "Session expired, busy or unknown")
         # The CLI receives only the newest input. A matching ID alone must
         # never import missing messages, change tools or switch protocols.
-        if (prefix and prefix != head) or (
+        if (prefix and prefix not in (head, visible)) or (
             head and (profile != req.profile or path != req.path)
         ):
             raise Failure(409, "History or settings do not match this session")
@@ -290,12 +340,31 @@ class Gateway(ThreadingHTTPServer):
                 self.official.check()
             except IntegrityError:
                 raise Failure(503, "Claude Code integrity check failed") from None
+        # Hash large attachments outside the lock shared with unrelated chats.
+        req.import_history = False
+        prefix, public = history_keys(req.messages[:-1])
+        latest = None
+        if (
+            self.mode == "live"
+            and self.archive
+            and req.path == "/v1/messages"
+            and not preparing
+            and not req.results
+            and (identity or prefix)
+        ):
+            latest = history_key(req.messages[-1:])
         with self.lock:
             if self.closing:
                 raise Failure(503, "Stopping")
             now = time.monotonic()
-            prev, row = self._find(owner, req, identity, now)
-            if not prev and row is None and not preparing and not req.results:
+            prev, row = self._find(owner, req, identity, now, prefix, public, latest)
+            if (
+                not prev
+                and row is None
+                and not preparing
+                and not req.results
+                and not req.import_history
+            ):
                 # Match only blank, opted-in workers. A named blank wins over
                 # a standby regardless of the order of their handshakes.
                 prev = min(
@@ -344,6 +413,14 @@ class Gateway(ThreadingHTTPServer):
             slot.started = now
             if not slot.prefix:
                 slot.affinity = req.affinity
+            slot.scope_digest = req.scope_digest
+            if req.import_history:
+                slot.prefix, slot.visible_prefix = prefix, public
+            slot.input_digest = (
+                input_digest(req, slot.visible_prefix or slot.prefix, latest)
+                if latest and slot.prefix
+                else None
+            )
             slot.tokens = req.tokens
             slot.model = req.model
             slot.profile = req.profile
@@ -388,14 +465,17 @@ class Gateway(ThreadingHTTPServer):
                 # A refusal, a stop before the first token or a hosted-tool
                 # response can lack public text. Keep the explicit continuation ID.
                 history.append({"role": "assistant", "content": []})
-            next_prefix = history_key(history, slot.prefix)
+            next_prefix, next_public = history_keys(
+                history, slot.prefix, slot.visible_prefix
+            )
         with self.lock:
             if self.closing:
                 raise Failure(503, "Stopping")
             if msg:
-                if slot.prefix and not slot.reused:
+                if slot.prefix and not slot.reused and not req.import_history:
                     slot.resume_count += 1
                 slot.prefix = next_prefix
+                slot.visible_prefix = next_public
                 slot.response_id = req.response_id
                 slot.turns += 1
                 slot.last_use = int(time.time() * 1000)
@@ -843,12 +923,28 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+        self.keep_relay = False
 
     def handle_one_request(self):
         # A pooled tunnel can carry unrelated sessions sequentially. No
         # authorization, receipt, adapter or stream state belongs to the socket.
         self.session_id = self.request_id = self.adapter = None
+        self.history_mode = None
         self.streaming = self.chunked = False
+        if self.keep_relay:
+            # A negotiated KVM tunnel may idle between requests. As soon as
+            # one byte arrives the usual framing and body timeout applies.
+            self.keep_relay = False
+            try:
+                self.connection.settimeout(135)
+                if not self.rfile.peek(1):
+                    self.close_connection = True
+                    return
+            except OSError:
+                self.close_connection = True
+                return
+            finally:
+                self.connection.settimeout(30)
         super().handle_one_request()
 
     def parse_request(self):
@@ -876,12 +972,17 @@ class Handler(BaseHTTPRequestHandler):
         h = digest(k)
         if h not in self.server.users:
             raise Failure(401, "Invalid gateway key")
+        self.keep_relay = self.headers.get_all("X-Orbit-Keepalive", []) == ["120"]
         return h
 
     def end_headers(self):
+        if self.keep_relay and not self.close_connection:
+            self.send_header("Keep-Alive", "timeout=135")
         if self.session_id:
             self.send_header("X-Session-ID", self.session_id)
             self.send_header("X-Request-ID", self.request_id)
+            if self.history_mode:
+                self.send_header("X-Orbit-History", self.history_mode)
         super().end_headers()
 
     def send_data(self, p, status=200):
@@ -891,6 +992,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        if status == 409:
+            self.send_header("X-Should-Retry", "false")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
@@ -1142,6 +1245,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.timeout_tools,
                     self.server.deepseek_key,
                 )
+            if req.results:
+                self.history_mode = "tool"
+            elif req.import_history:
+                self.history_mode = "imported"
+            elif slot.reused:
+                self.history_mode = "warm"
+            elif slot.resuming:
+                self.history_mode = "resumed"
+            else:
+                self.history_mode = "new"
             msg = slot.turn(req, emit)
             self.server.record(slot, request_id, "tool" if slot.pending else "ok")
             recorded = True

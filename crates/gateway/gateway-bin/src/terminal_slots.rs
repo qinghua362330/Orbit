@@ -400,6 +400,26 @@ fn raw(res: reqwest::Response) -> Response {
         .unwrap_or_else(|_| unavailable())
 }
 
+fn inference_headers(res: &reqwest::Response) -> http::response::Builder {
+    let mut builder = downstream(res);
+    // SDKs normally retry HTTP 409. An unchanged session conflict must not
+    // submit a second inference or repeat an external tool result.
+    if res.status() == StatusCode::CONFLICT {
+        builder = builder.header("x-should-retry", "false");
+    }
+    let mut modes = res.headers().get_all("x-orbit-history").iter();
+    if let Some(value) = modes.next()
+        && modes.next().is_none()
+        && matches!(
+            value.to_str(),
+            Ok("new" | "warm" | "resumed" | "imported" | "tool")
+        )
+    {
+        builder = builder.header("x-orbit-history", value);
+    }
+    builder
+}
+
 fn create_field(key: &str, linux: bool) -> bool {
     matches!(key, "name" | "mode" | "upstream_key" | "proxy_id")
         || (linux && matches!(key, "runtime_type" | "node_id" | "machine"))
@@ -1593,7 +1613,7 @@ pub(crate) async fn inference(
         let stream = stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|value| (value, rx))
         });
-        let response = downstream(&res)
+        let response = inference_headers(&res)
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| unavailable());
         // Dropping an undelivered response closes rx, exactly as if a
@@ -1628,6 +1648,31 @@ mod tests {
     use super::*;
     fn method(name: &str) -> Method {
         Method::from_bytes(name.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn terminal_inference_conflicts_are_not_automatically_retried() {
+        for (code, history, allowed) in [
+            (409, "untrusted-value", false),
+            (200, "imported", true),
+            (200, "warm", true),
+            (503, "unsupported", false),
+        ] {
+            let response: reqwest::Response = http::Response::builder()
+                .status(code)
+                .header("x-orbit-history", history)
+                .header("x-should-retry", "true")
+                .body("")
+                .unwrap()
+                .into();
+            let out = inference_headers(&response).body(()).unwrap();
+            assert_eq!(out.status().as_u16(), code);
+            assert_eq!(
+                out.headers().get("x-should-retry"),
+                (code == 409).then_some(&HeaderValue::from_static("false"))
+            );
+            assert_eq!(out.headers().contains_key("x-orbit-history"), allowed);
+        }
     }
 
     #[test]

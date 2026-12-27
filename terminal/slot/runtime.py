@@ -13,12 +13,13 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from bridge import publish
 from official import CLI_PATH, IntegrityError
 from proxyenv import apply as apply_proxy
-from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, json_chunks
+from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, THOUGHT_BLOCKS, json_chunks
 from turn_options import PREFIX, bridge_name, encode
 
 import contracts
@@ -100,6 +101,42 @@ def remaining(deadline):
     return n
 
 
+def seed_transcript(folder, messages):
+    """Create a short-lived, role-preserving input for CLI --fork-session.
+
+    Never reuse a client path, transcript envelope, session ID or CLI setting.
+    Validated, completed tool calls are historical data, never bridge events.
+    """
+    source = str(uuid.uuid4())
+    path = folder / (source + ".jsonl")
+    parent = None
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        for message in messages:
+            content = []
+            for block in message["content"]:
+                kind = block["type"]
+                if kind in THOUGHT_BLOCKS:
+                    continue
+                if kind == "tool_use":
+                    block = {**block, "name": PREFIX + bridge_name(block["name"])}
+                content.append(block)
+            row = {
+                "type": message["role"],
+                "parentUuid": parent,
+                "uuid": str(uuid.uuid4()),
+                "sessionId": source,
+                "message": {"role": message["role"], "content": content},
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "isSidechain": False,
+            }
+            for chunk in json_chunks(row):
+                stream.write(chunk)
+            stream.write(b"\n")
+            parent = row["uuid"]
+    return path
+
+
 class Slot:
     def __init__(self, owner, *, archive=None, row=None, official=None):
         self.owner = owner
@@ -122,6 +159,10 @@ class Slot:
         self.lock = threading.Lock()
         self.closed = False
         self.prefix = ""
+        self.visible_prefix = None
+        self.input_digest = None
+        self.scope_digest = None
+        self.seed = None
         self.affinity = None
         self.warm_until = 0
         self.process_tokens = None
@@ -176,7 +217,7 @@ class Slot:
                 self.feed(self.terminal.process, req.prompt)
                 return
             self.end_process()
-        self.resuming = bool(self.prefix)
+        self.resuming = bool(self.prefix) and not req.import_history
         if self.resuming and self.archive:
             try:
                 self.archive.verify_workspace(self.owner, self.id)
@@ -257,9 +298,12 @@ class Slot:
             "--include-partial-messages",
             "--max-turns",
             "32",
-            "--resume" if self.prefix else "--session-id",
+            "--resume" if self.resuming else "--session-id",
             self.id,
         ]
+        if req.import_history:
+            self.seed = seed_transcript(self.folder, req.messages[:-1])
+            cmd += ["--resume", str(self.seed), "--fork-session"]
         if req.effort:
             cmd += ["--effort", req.effort]
         if req.system:
@@ -579,6 +623,9 @@ class Slot:
             if kind == "cli_end":
                 raise upstream("CLI did not return a model stream")
             if kind == "message_start":
+                if self.seed is not None:
+                    self.seed.unlink(missing_ok=True)
+                    self.seed = None
                 if msg:
                     raise upstream("Unexpected second message")
                 usage = e["message"].get("usage", {})
