@@ -78,7 +78,7 @@ def append_message(messages, message):
         before.extend(after)
 
 
-def validate_import(messages):
+def validate_import(messages, *, include_last=False):
     """Only complete user/assistant pairs may seed a new Messages session."""
     check(
         3 <= len(messages) <= 4097 and len(messages) % 2 == 1,
@@ -86,7 +86,8 @@ def validate_import(messages):
     )
     pending = set()
     seen = set()
-    for index, message in enumerate(messages[:-1]):
+    history = messages if include_last else messages[:-1]
+    for index, message in enumerate(history):
         role = "assistant" if index % 2 else "user"
         check(message["role"] == role, "History must start with a user turn")
         visible = False
@@ -288,7 +289,41 @@ def plain_conversation(route, model, profile):
     return route in INFERENCE_PATHS and profile == session_profile(model)
 
 
+def _alma_followup(message, results):
+    """Recognize a separate Alma user message, before merging text blocks.
+
+    This identifies a new question, not an authorization signal. A tool
+    handoff must still match the original owner and timed-out transcript.
+    """
+    if message.get("role") != "user":
+        return False
+    parts = message.get("content")
+    if not isinstance(parts, list) or len(parts) != len(results) + 2:
+        return False
+    if any(v["type"] != "tool_result" for v in parts[:-2]):
+        return False
+    if {v["tool_use_id"] for v in parts[:-2]} != results.keys():
+        return False
+    context, question = parts[-2:]
+    if context.get("type") != "text" or question.get("type") != "text":
+        return False
+    meta = context["text"]
+    text = question["text"].strip()
+    return (
+        meta.startswith("[Context: <reminder>Authoritative Local DateTime:")
+        and "THREAD ID - Your current thread ID is:" in meta
+        and "[Message sent-at: " in meta
+        and bool(text)
+        and not text.startswith(("<system-reminder>", "[Context:"))
+    )
+
+
 class Request:
+    @property
+    def live_results(self):
+        """Historical results must never enter the running tool bridge."""
+        return {} if self.import_history else self.results
+
     def __init__(
         self,
         b,
@@ -303,7 +338,9 @@ class Request:
         self.echo_prefix = None
         self.tool_echo = None
         self.joined_last_user = False
+        self.new_after_results = False
         check(isinstance(b, dict), "Expected JSON object")
+        original = b
         unknown = (
             set(b) - OPTIONS - {"model", "messages", "max_tokens", "system", "stream"}
         )
@@ -475,6 +512,14 @@ class Request:
                     "isError": k["is_error"],
                 }
             self.prompt = followup or None
+            self.new_after_results = (
+                native_cache
+                and len(messages) >= 3
+                and bool(followup)
+                and self.results.keys()
+                == {v["id"] for v in messages[-2]["content"] if v["type"] == "tool_use"}
+                and _alma_followup(original["messages"][-1], self.results)
+            )
         else:
             if all(v["type"] == "text" and len(v) == 2 for v in last):
                 self.prompt = text(last)

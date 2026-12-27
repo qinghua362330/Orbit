@@ -14,7 +14,7 @@ from demo_files import pdf
 from gateway import Handler, start_gateway
 from runtime import Failure
 from schema import digest
-from test_gateway import TOOL, A, assistant, result, text_of, user
+from test_gateway import ALMA_BASH, TOOL, A, assistant, result, text_of, user
 from test_media import IMAGE, block
 
 
@@ -186,6 +186,47 @@ class RecoveryTests(unittest.TestCase):
         self.send("history?", history=transcript, tools=tools)
         self.assertEqual(self.history_mode, "warm")
         self.assertEqual(self.sid, original_id)
+
+    def alma_bash_request(self):
+        self.g.mode = self.g.archive.mode = "live"
+        tools = [ALMA_BASH]
+        args = {"command": "echo page", "description": "Show one page"}
+        block = {
+            "type": "tool_use",
+            "name": "mcp__slot__Bash",
+            "id": "toolu_page",
+            "input": {},
+        }
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+        # Only the model is stubbed. The CLI bridges the call to the client.
+        self.calls.return_value = (block, [delta], "tool_use")
+        reply = self.send("read pages", tools=tools)
+        self.calls.reset_mock(return_value=True)
+        (call,) = reply["content"]
+        self.assertEqual(call["name"], "Bash")
+        self.assertEqual(call["input"], args)
+        call["input"]["run_in_background"] = False
+        return [user("read pages"), assistant(reply)], call
+
+    def test_alma_foreground_bash_result_commits_once_and_survives_restart(self):
+        history, call = self.alma_bash_request()
+        sid = self.sid
+        tools = [ALMA_BASH]
+        returned = result(call["id"], "END OF MESSAGE PAGES")
+        with patch.dict(call["input"], command="echo changed"):
+            self.send(returned["content"], history=history, tools=tools, status=409)
+        self.calls.assert_not_called()
+        answer = self.send(returned["content"], history=history, tools=tools)
+        self.assertEqual((self.sid, self.history_mode), (sid, "tool"))
+        self.assertEqual(text_of(answer), "result: END OF MESSAGE PAGES")
+        self.send(returned["content"], history=history, tools=tools, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        self.send(
+            "continue", history=[*history, returned, assistant(answer)], tools=tools
+        )
+        self.assertEqual(self.sid, sid)
 
     def test_native_cache_owner_persists_after_gateway_restart(self):
         self.g.mode = self.g.archive.mode = "live"
@@ -563,6 +604,80 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.sid, sid)
         self.assertIn("lookup", text_of(resumed))
         self.assertEqual(self.calls.call_count, 3)
+
+    def test_alma_new_turn_after_tool_timeout_seeds_results_without_redelivery(self):
+        history, call = self.alma_bash_request()
+        tools = [ALMA_BASH]
+        old = self.sid
+        self.g.saved[old].deadline = 0
+        self.g.service_actions()
+        self.assertEqual(self.call("sessions")["data"][0]["reason"], "tool_timeout")
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        returned = result(call["id"], "PAGE-RECEIPT")["content"]
+        context = {
+            "type": "text",
+            "text": (
+                "[Context: <reminder>Authoritative Local DateTime: sample</reminder>"
+                " THREAD ID - Your current thread ID is: test.]"
+                "\n[Message sent-at: sample]"
+            ),
+        }
+        question = {
+            "type": "text",
+            "text": "Continue without executing it again",
+            "cache_control": {"type": "ephemeral"},
+        }
+        fresh = [*returned, context, question]
+        reminder = {
+            "type": "text",
+            "text": "<system-reminder>continue</system-reminder>",
+        }
+        for invalid in (
+            returned,
+            [*returned, reminder],
+            [*returned, question],
+            [*returned, context, reminder],
+        ):
+            self.send(invalid, history=history, tools=tools, status=409)
+        # Merging adjacent user messages must not disguise extra input
+        # as part of the new question.
+        self.send(
+            [{"type": "text", "text": "extra"}, context, question],
+            history=[*history, user(returned)],
+            tools=tools,
+            status=409,
+        )
+        self.send(fresh, history=history, tools=tools, sid=old, status=409)
+        for changed in (dict(model="opus"), dict(system="other"), dict(max_tokens=24)):
+            self.send(fresh, history=history, tools=tools, status=409, **changed)
+        with patch.dict(call["input"], command="echo changed"):
+            self.send(fresh, history=history, tools=tools, status=409)
+        with patch.dict(returned[0], tool_use_id="toolu_other"):
+            self.send(fresh, history=history, tools=tools, status=409)
+        self.calls.assert_not_called()
+        with patch.object(runtime.Slot, "deliver", side_effect=AssertionError):
+            answer = self.send(fresh, history=history, tools=tools)
+        new = self.sid
+        self.assertNotEqual(old, new)
+        self.assertEqual(self.history_mode, "imported")
+        self.assertEqual(self.calls.call_count, 1)
+        wire = json.dumps(self.native_dialog())
+        for item in ("PAGE-RECEIPT", question["text"], "mcp__slot__Bash"):
+            self.assertEqual(wire.count(item), 1, item)
+        self.send(fresh, history=history, tools=tools, status=409)
+        with patch.dict(question, text="retry with changes"):
+            self.send(fresh, history=history, tools=tools, status=409)
+        self.send(returned, history=history, tools=tools, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        transcript = [*history, user(fresh), assistant(answer)]
+        self.send("continue", history=transcript, tools=tools)
+        self.assertEqual((self.sid, self.history_mode), (new, "warm"))
+        self.g.release(digest(A), new)
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        self.send(fresh, history=history, tools=tools, status=409)
+        self.assertEqual(self.calls.call_count, 2)
 
     def test_tool_timeout_is_distinct_from_idle_reclaim(self):
         self.send("lookup", tools=[TOOL])

@@ -303,7 +303,13 @@ class Slot:
             self.id,
         ]
         if req.import_history:
-            self.seed = seed_transcript(self.folder, req.messages[:-1])
+            history = req.messages[:-1]
+            if req.results:
+                # A timed-out call and its results belong to the seed. Only
+                # the separate, new user text goes to the CLI's live input.
+                blocks = req.messages[-1]["content"][: len(req.results)]
+                history.append({"role": "user", "content": blocks})
+            self.seed = seed_transcript(self.folder, history)
             cmd += ["--resume", str(self.seed), "--fork-session"]
         if req.effort:
             cmd += ["--effort", req.effort]
@@ -593,9 +599,9 @@ class Slot:
         self.pending.clear()
 
     def turn(self, req, emit):
-        if req.results:
+        if req.live_results:
             self.configure_turn(req, followup=req.prompt)
-            self.deliver(req.results)
+            self.deliver(req.live_results)
         ends = time.monotonic() + TURN_MAX_SECONDS
         calls = {}
         deferred = []

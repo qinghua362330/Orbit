@@ -108,8 +108,81 @@ def history_keys(messages, previous="", public=None):
     return exact, None
 
 
+# Alma 0.4.3048 fills these optional flags without publishing their defaults.
+# Keep this local to echoed arguments. The model and CLI see the original schema.
+_ALMA_FLAGS = {
+    ("Bash", "run_in_background"): (
+        False,
+        {"command", "description"},
+        {
+            "command": {"type": "string", "minLength": 1},
+            "description": {"type": "string", "minLength": 1},
+            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000},
+        },
+    ),
+    ("Glob", "includeStats"): (
+        True,
+        {"pattern"},
+        {
+            "pattern": {"type": "string", "minLength": 1},
+            "path": {"type": "string", "default": "."},
+            "limit": {
+                "type": "integer",
+                "default": 200,
+                "exclusiveMinimum": 0,
+                "maximum": 2000,
+            },
+        },
+    ),
+    ("Write", "create_directories"): (
+        True,
+        {"file_path", "content"},
+        {"file_path": {"type": "string"}, "content": {"type": "string"}},
+    ),
+    ("Edit", "replace_all"): (
+        False,
+        {"file_path", "old_string"},
+        {
+            "file_path": {"type": "string"},
+            "old_string": {"type": "string", "minLength": 1},
+            "new_string": {"type": "string", "default": ""},
+        },
+    ),
+}
+
+
+def _echo_default(block, schema, key, value):
+    props = schema["properties"]
+    spec = props.get(key)
+    if not isinstance(spec, dict):
+        return False
+    if "default" in spec:
+        # JSON true differs from 1, even in a nested object.
+        return value == spec["default"] and digest(value) == digest(spec["default"])
+    flag = _ALMA_FLAGS.get((block["name"], key))
+    if not flag or value is not flag[0] or spec != {"type": "boolean"}:
+        return False
+    _, required, fields = flag
+    return (
+        schema.get("type") == "object"
+        and schema.get("additionalProperties") is False
+        and set(schema.get("required", [])) == required
+        and props.keys() == fields.keys() | {key}
+        and all(
+            isinstance(props[k], dict)
+            and {a: b for a, b in props[k].items() if a != "description"} == field
+            for k, field in fields.items()
+        )
+        and all(
+            isinstance(block["input"].get(k), str)
+            and len(block["input"][k]) >= fields[k].get("minLength", 0)
+            for k in required
+        )
+    )
+
+
 def tool_echo(messages, tools, previous="", public=None):
-    """Index only optional defaults in the most recent assistant tool calls.
+    """Build alternate digests only for the current tool handoff.
 
     Some clients materialize JSON Schema defaults before echoing tool_use.
     Compare their history without just those values, and separately remember
@@ -133,24 +206,24 @@ def tool_echo(messages, tools, previous="", public=None):
                 required = set(required)
                 args = {}
                 for key, value in block["input"].items():
-                    spec = props.get(key)
-                    if (
-                        isinstance(spec, dict)
-                        and "default" in spec
-                        and key not in required
-                        and value == spec["default"]
-                        # JSON true differs from 1, even in a nested object.
-                        and digest(value) == digest(spec["default"])
-                    ):
+                    if key not in required and _echo_default(block, schema, key, value):
                         explicit.add((block["id"], key))
                     else:
                         args[key] = value
                 block = {**block, "input": args}
         blocks.append(block)
-    if not explicit:
+    # Some clients omit old thinking blocks on the next turn, then echo
+    # the current tool response with its new signature intact. Neither
+    # the all-signed nor the all-visible digest describes that history.
+    mixed = public and any(b["type"] in THOUGHT_BLOCKS for b in blocks)
+    if not explicit and not mixed:
         return None
     message = {"role": "assistant", "content": blocks}
-    return history_keys([*messages[:-1], message], previous, public), explicit
+    history = [*messages[:-1], message]
+    keys = history_keys(history, previous, public)
+    if mixed:
+        keys += (history_key(history, public),)
+    return keys, explicit
 
 
 def matches_tool_echo(slot, owner, req):
@@ -167,9 +240,13 @@ def matches_tool_echo(slot, owner, req):
         and (not req.affinity or req.affinity == slot.affinity)
     ):
         return False
-    (incoming, _), supplied = req.tool_echo
+    keys, supplied = req.tool_echo
     original, sent = slot.pending_echo or ((slot.prefix, slot.visible_prefix), set())
-    return incoming in original and sent < supplied
+    # Compare only the exact incoming digest. Stripping incoming thinking
+    # would also accept an altered signature. Never drop an explicit value.
+    if sent == supplied:
+        return keys[0] in original[2:]  # Only the mixed signature can differ.
+    return keys[0] in original and sent < supplied
 
 
 def input_digest(req, prefix, latest):
@@ -411,7 +488,15 @@ class Gateway(ThreadingHTTPServer):
         # A replaced installation must not turn an intact conversation into
         # an interrupted one. Check before reserving a turn or writing intent.
         # A pending result still belongs to the already verified live process.
-        if self.official is not None and not req.results:
+        followup = (
+            not identity
+            and not req.previous_id
+            and self.mode == "live"
+            and self.archive is not None
+            and req.path == "/v1/messages"
+            and req.new_after_results
+        )
+        if self.official is not None and (not req.results or followup):
             try:
                 self.official.check()
             except IntegrityError:
@@ -428,6 +513,9 @@ class Gateway(ThreadingHTTPServer):
             and req.path == "/v1/messages"
         ):
             req.tool_echo = tool_echo(req.messages[:-1], req.tools)
+            if not req.tool_echo and public:
+                # A signed reply can match the mixed digest without adding defaults.
+                req.tool_echo = ((prefix,), set())
         latest = None
         if (
             self.mode == "live"
@@ -442,7 +530,20 @@ class Gateway(ThreadingHTTPServer):
             if self.closing:
                 raise Failure(503, "Stopping")
             now = time.monotonic()
-            prev, row = self._find(owner, req, identity, now, prefix, public, latest)
+            expired = followup and self.archive.timed_out_tool(owner, req, prefix)
+            recovery = None
+            if expired:
+                # Reserve one continuation per expired handoff. An automatic
+                # retry must never deliver results or start a second import.
+                recovery = digest(["alma-timeout-v1", expired])
+                self.archive.check_input(owner, recovery, req.affinity)
+                validate_import(req.messages, include_last=True)
+                req.import_history = True
+                prev = row = None
+            else:
+                prev, row = self._find(
+                    owner, req, identity, now, prefix, public, latest
+                )
             if (
                 not prev
                 and row is None
@@ -466,11 +567,12 @@ class Gateway(ThreadingHTTPServer):
                     default=None,
                     key=lambda v: v.standby,
                 )
-            if req.results.keys() != (prev.pending.keys() if prev else set()):
+            delivery = req.live_results
+            if delivery.keys() != (prev.pending.keys() if prev else set()):
                 raise Failure(409, "Missing or mismatched tool results")
-            if req.results and req.tokens != prev.tokens:
+            if delivery and req.tokens != prev.tokens:
                 raise Failure(409, "Keep the same token budget for a pending tool")
-            if not req.results and not standby:
+            if not delivery and not standby:
                 busy = [
                     s.owner
                     for s in [*self.running, *self.saved.values()]
@@ -505,7 +607,7 @@ class Gateway(ThreadingHTTPServer):
             slot.input_digest = (
                 input_digest(req, slot.visible_prefix or slot.prefix, latest)
                 if latest and slot.prefix
-                else None
+                else recovery
             )
             slot.tokens = req.tokens
             slot.model = req.model
@@ -517,13 +619,17 @@ class Gateway(ThreadingHTTPServer):
             slot.first_ms = None
             slot.elapsed_ms = None
             slot.meter_usage = {}
-            slot.reused = bool(req.results)
+            slot.reused = bool(delivery)
             slot.last_request_id = request_id
             if self.archive and not preparing:
                 # Durable intent precedes stdin / first tool reply. A crash
                 # after this point is never treated as permission to retry.
                 try:
-                    self.archive.write(slot, "delivering" if req.results else "running")
+                    if expired:
+                        self.archive.write(slot, "running", timeout_source=expired)
+                    else:
+                        phase = "delivering" if delivery else "running"
+                        self.archive.write(slot, phase)
                 except BaseException:
                     self._retire(slot)
                     raise
@@ -1331,14 +1437,14 @@ class Handler(BaseHTTPRequestHandler):
             )
             self.session_id = slot.id
             self.request_id = request_id
-            if not req.results:
+            if not req.live_results:
                 slot.launch(
                     req,
                     self.server.base_url,
                     self.server.timeout_tools,
                     self.server.deepseek_key,
                 )
-            if req.results:
+            if req.live_results:
                 self.history_mode = "tool"
             elif req.import_history:
                 self.history_mode = "imported"

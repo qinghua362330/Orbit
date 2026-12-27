@@ -18,7 +18,7 @@ from archive import Archive
 from gateway import MAX_SESSIONS, Gateway, selectors
 from runtime import Failure
 from schema import Request, digest
-from test_gateway import TOOL, A, B, assistant, result, user
+from test_gateway import ALMA_BASH, TOOL, A, B, assistant, result, user
 
 REPLY = {"content": [{"type": "text", "text": "answer-should-not-be-indexed"}]}
 OWNER = digest(A)
@@ -543,6 +543,184 @@ os._exit(0)
         self.assertEqual(self.finish("earliest", sid=records[0].id).turns, 2)
         self.assertEqual(len(self.g.saved), 1)
 
+    def test_alma_bash_can_echo_only_the_implicit_foreground_flag(self):
+        self.g.mode = "live"
+        opts = dict(tools=[ALMA_BASH])
+        req = request("read pages", **opts)
+        slot = self.g.claim(OWNER, req)
+        calls = [
+            {
+                "type": "tool_use",
+                "name": "Bash",
+                "id": f"toolu_command_{i}",
+                "input": {"command": f"echo {i}", "description": "Show the page"},
+            }
+            for i in range(3)
+        ]
+        calls[0]["input"]["run_in_background"] = False
+        slot.pending = dict.fromkeys(b["id"] for b in calls)
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        self.g.keep(slot, req, {"content": calls})
+
+        echoed = copy.deepcopy(calls)
+        for call in echoed:
+            call["input"]["run_in_background"] = False
+        results = [result(b["id"], "ok")["content"][0] for b in reversed(calls)]
+        history = [user("read pages"), assistant({"content": echoed})]
+        for changed in (
+            {"command": "echo 0"},
+            {"description": "Changed"},
+            {"timeout_ms": 120000},
+            {"run_in_background": True},
+            {"run_in_background": 0},
+            {"run_in_background": "false"},
+            {"extra": False},
+        ):
+            with self.subTest(changed=changed), patch.dict(echoed[1]["input"], changed):
+                self.blocked(request(results, history=history, **opts))
+        with patch.dict(echoed[0]["input"]):
+            del echoed[0]["input"]["run_in_background"]
+            self.blocked(request(results, history=history, **opts))
+        self.blocked(request(results[:1], history=history, **opts))
+        reply = request(results, history=history, **opts)
+        self.assertIs(self.g.claim(OWNER, reply), slot)
+        self.assertNotIn("run_in_background", calls[1]["input"])
+        slot.pending.clear()
+        self.g.keep(slot, reply, REPLY)
+        self.blocked(reply)
+        follow = [*history, user(results), assistant(REPLY)]
+        next_turn = self.g.claim(OWNER, request("again", history=follow, **opts))
+        self.assertEqual(next_turn.id, slot.id)
+
+    def test_foreground_flag_is_not_a_generic_optional_boolean_default(self):
+        from gateway import tool_echo
+
+        args = {"command": "echo 1", "description": "test", "run_in_background": False}
+        schema = ALMA_BASH["input_schema"]
+        required = [*schema["required"], "run_in_background"]
+        props = schema["properties"]
+        flag = {"type": "boolean", "default": True}
+        for name, contract in (
+            ("Other", schema),
+            ("Bash", {**schema, "required": required}),
+            ("Bash", {**schema, "additionalProperties": True}),
+            ("Bash", {**schema, "properties": {"run_in_background": flag}}),
+            ("Bash", {**schema, "properties": {**props, "run_in_background": flag}}),
+        ):
+            tools = {name: {"inputSchema": contract}}
+            call = {"type": "tool_use", "name": name, "id": "toolu_x", "input": args}
+            self.assertIsNone(tool_echo([assistant({"content": [call]})], tools))
+
+    def test_alma_parallel_file_tools_echo_only_their_own_defaults(self):
+        self.g.mode = "live"
+
+        def tool(name, required, **properties):
+            return {
+                "name": name,
+                "input_schema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            }
+
+        tools = [
+            tool(
+                "Glob",
+                ["pattern"],
+                pattern={"type": "string", "minLength": 1},
+                path={"type": "string", "default": "."},
+                limit={
+                    "type": "integer",
+                    "default": 200,
+                    "exclusiveMinimum": 0,
+                    "maximum": 2000,
+                },
+                includeStats={"type": "boolean"},
+            ),
+            tool(
+                "Write",
+                ["file_path", "content"],
+                file_path={"type": "string"},
+                content={"type": "string"},
+                create_directories={"type": "boolean"},
+            ),
+            tool(
+                "Edit",
+                ["file_path", "old_string"],
+                file_path={"type": "string"},
+                old_string={"type": "string", "minLength": 1},
+                new_string={"type": "string", "default": ""},
+                replace_all={"type": "boolean"},
+            ),
+        ]
+        req = request("parallel file tools", tools=tools)
+        slot = self.g.claim(OWNER, req)
+        examples = [
+            ({"pattern": "*.txt"}, "includeStats", True),
+            ({"file_path": "a.txt", "content": "draft"}, "create_directories", True),
+            (
+                {"file_path": "b.txt", "old_string": "x", "new_string": "y"},
+                "replace_all",
+                False,
+            ),
+        ]
+        calls = []
+        for spec, (args, flag, value) in zip(tools, examples):
+            # Two calls per tool distinguish an added flag from a dropped one.
+            for values in (args, {**args, flag: value}):
+                calls.append(
+                    {
+                        "type": "tool_use",
+                        "name": spec["name"],
+                        "id": f"toolu_files_{len(calls)}",
+                        "input": values,
+                    }
+                )
+        slot.pending = dict.fromkeys(b["id"] for b in calls)
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        self.g.keep(slot, req, {"content": calls})
+        echoed = copy.deepcopy(calls)
+        for call in echoed[:2]:
+            call["input"].update(path=".", limit=200)
+        for call, (_, flag, value) in zip(echoed[::2], examples):
+            call["input"][flag] = value
+        results = [result(b["id"], "ok")["content"][0] for b in reversed(calls)]
+        history = [user("parallel file tools"), assistant({"content": echoed})]
+
+        def reply():
+            return request(results, history=history, tools=tools)
+
+        for i, (_, flag, value) in enumerate(examples):
+            added, explicit = echoed[2 * i : 2 * i + 2]
+            with self.subTest(tool=added["name"]):
+                for invalid in (not value, int(value)):
+                    with patch.dict(added["input"], {flag: invalid}):
+                        self.blocked(reply())
+                with patch.dict(explicit["input"]):
+                    del explicit["input"][flag]
+                    self.blocked(reply())
+                with patch.dict(added, name=tools[i - 1]["name"]):
+                    self.blocked(reply())
+                with patch.dict(added["input"], {examples[i - 1][1]: value}):
+                    self.blocked(reply())
+                field = tools[i]["input_schema"]["required"][-1]
+                with patch.dict(added["input"], {field: "changed"}):
+                    self.blocked(reply())
+        returned = reply()
+        self.assertIs(self.g.claim(OWNER, returned), slot)
+        slot.pending.clear()
+        self.g.keep(slot, returned, REPLY)
+        self.blocked(returned)
+        follow = [*history, user(results), assistant(REPLY)]
+        next_turn = self.g.claim(OWNER, request("next", history=follow, tools=tools))
+        self.assertEqual(next_turn.id, slot.id)
+
     def pending_defaults(self, label):
         self.g.mode = "live"
         schema = {
@@ -635,6 +813,61 @@ os._exit(0)
         reply.messages[-2]["content"].pop(0)
         self.assertIs(self.g.claim(OWNER, reply, slot.id), slot)
         self.assertEqual(slot.phase, "delivering")
+
+    def pending_mixed_signatures(self, *, add_default=False):
+        self.g.mode = "live"
+        tool = copy.deepcopy(TOOL)
+        tool["input_schema"]["properties"].update(
+            offset={"type": "integer", "default": 1},
+            limit={"type": "integer", "default": 10},
+        )
+        opts = dict(tools=[tool], thinking={"type": "adaptive"})
+        first = request("remember", **opts)
+        slot = self.g.claim(OWNER, first)
+        thought = {"type": "thinking", "thinking": "", "signature": "S1"}
+        self.g.keep(slot, first, {"content": [thought, *REPLY["content"]]})
+
+        # The client drops S1 before the next turn but echoes S2 verbatim.
+        visible = [user("remember"), assistant(REPLY)]
+        second = request("lookup", history=visible, **opts)
+        self.assertIs(self.g.claim(OWNER, second), slot)
+        call = {
+            "type": "tool_use",
+            "id": "toolu_mixed",
+            "name": tool["name"],
+            "input": {"id": "42", "offset": 1},
+        }
+        msg = {"content": [{**thought, "signature": "S2"}, call]}
+        slot.pending = {call["id"]: None}
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        self.g.keep(slot, second, msg)
+        echoed = copy.deepcopy(msg)
+        if add_default:
+            echoed["content"][1]["input"]["limit"] = 10
+        history = [*visible, user("lookup"), assistant(echoed)]
+        answer = result(call["id"], "ok")["content"]
+        return slot, request(answer, history=history, **opts)
+
+    def test_tool_result_keeps_new_signature_after_omitting_prior_thinking(self):
+        slot, reply = self.pending_mixed_signatures()
+        with patch.dict(reply.messages[-2]["content"][0], signature="changed"):
+            self.blocked(reply)
+            self.blocked(reply, slot.id)
+        with patch.dict(reply.messages[0]["content"][0], text="other history"):
+            self.blocked(reply)
+        self.assertIs(self.g.claim(OWNER, reply), slot)
+
+    def test_tool_defaults_keep_new_signature_after_omitting_prior_thinking(self):
+        slot, reply = self.pending_mixed_signatures(add_default=True)
+        thought, call = reply.messages[-2]["content"]
+        with patch.dict(thought, signature="changed"):
+            self.blocked(reply)
+        with patch.dict(call["input"]):
+            del call["input"]["offset"]
+            self.blocked(reply)
+        self.assertIs(self.g.claim(OWNER, reply), slot)
 
     def test_partially_delivered_tool_results_are_not_resumed(self):
         req = request("two calls", tools=[TOOL])

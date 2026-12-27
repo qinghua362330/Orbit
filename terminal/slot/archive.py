@@ -363,6 +363,24 @@ class Archive:
         return rows[0][0] if rows else None
 
     @_storage
+    def timed_out_tool(self, owner, req, prefix):
+        """Find a never-delivered handoff without opening its workspace."""
+        sid = self.seek(owner, req, prefix)
+        if not sid and req.tool_echo and req.tool_echo[0][0] != prefix:
+            sid = self.seek(owner, req, req.tool_echo[0][0])
+        if not sid:
+            return None
+        row = _verified(self._db().execute(_SELECT, (_tag(owner), sid)).fetchone())
+        if (
+            row["phase"] == "tool_timeout"
+            and row["scope_digest"] == req.scope_digest
+            and row["affinity"] == req.affinity
+            and row["tokens"] == req.tokens
+        ):
+            return sid
+        return None
+
+    @_storage
     def check_input(self, owner, fingerprint, affinity):
         """A retry can change configuration or omit its external session label."""
         if (
@@ -461,7 +479,7 @@ class Archive:
         slot.last_request_id = row["receipt"]
 
     @_storage
-    def write(self, slot, phase):
+    def write(self, slot, phase, *, timeout_source=None):
         # Only the transition writing a new user turn may insert a row.
         expected = {
             "running": ("ready", "new"),
@@ -508,10 +526,14 @@ class Archive:
             if db.execute(statement, fields).rowcount != 1:
                 raise Failure(409, "Session changed. Reload before continuing.")
             if reserve:
-                db.execute(
+                # A timeout can seed one new conversation. Its reservation
+                # belongs to the source and outlives a released child.
+                saved = db.execute(
                     "INSERT OR IGNORE INTO history_inputs VALUES (?,?,?)",
-                    (fields["owner"], slot.input_digest, slot.id),
+                    (fields["owner"], slot.input_digest, timeout_source or slot.id),
                 )
+                if timeout_source and saved.rowcount != 1:
+                    raise Failure(409, "This handoff has already been imported")
                 db.execute("COMMIT")
         except BaseException:
             if reserve and db.in_transaction:

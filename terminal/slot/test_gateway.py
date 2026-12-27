@@ -19,6 +19,20 @@ TOOL = {
         "required": ["id"],
     },
 }
+ALMA_BASH = {
+    "name": "Bash",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "minLength": 1},
+            "description": {"type": "string", "minLength": 1},
+            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000},
+            "run_in_background": {"type": "boolean"},
+        },
+        "required": ["command", "description"],
+        "additionalProperties": False,
+    },
+}
 
 
 def user(content):
