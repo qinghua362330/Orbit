@@ -6,13 +6,25 @@ import {
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import type { TerminalCommand } from './terminal-commands'
 import { quotaLife, type TerminalQuota } from './terminal-quota'
 import { TerminalQuotaCard } from './terminal-quota-card'
 import { useTerminalInventory } from './terminal-slot-list'
-import { terminalPath, type TerminalSlot } from './terminal-slots'
+import {
+  terminalListKey,
+  terminalPath,
+  useTerminalSlots,
+  type TerminalSlot,
+} from './terminal-slots'
+import { refreshTerminalSubscription } from './terminal-subscription'
+import {
+  terminalRow,
+  terminalSelectionId,
+  terminalTierLabel,
+} from './terminal-vm'
 
 // Keep React's real mount/effect lifecycle and TanStack's real subscriptions.
 // Capture only the controls, with an in-memory DOM and no network or browser.
@@ -154,6 +166,125 @@ function render(child: ReactNode) {
     )
   )
 }
+it('槽列表后台刷新失败时保留旧行并报错，重新获取成功后解除告警', async () => {
+  let view: ReturnType<typeof useTerminalSlots>
+  function Inventory() {
+    view = useTerminalSlots()
+    return null
+  }
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(terminalListKey, [slot])
+  await render(<Inventory />)
+  expect(view!.failed).toBe(false)
+  const refresh = () =>
+    tick(0, () => {
+      void client.invalidateQueries({ queryKey: terminalListKey, exact: true })
+    })
+  vi.mocked(api).mockRejectedValueOnce(new Error('offline'))
+  await refresh()
+  expect(view!.slots).toEqual([slot])
+  expect(view!.failed).toBe(true)
+  vi.mocked(api).mockResolvedValueOnce([])
+  await refresh()
+  expect(view!.slots).toEqual([])
+  expect(view!.failed).toBe(false)
+})
+
+describe('列表中的套餐查询不触发额度探测', () => {
+  const plan = terminalPath(slot.id) + '/subscription'
+  const reads = () =>
+    vi.mocked(api).mock.calls.filter(([path]) => path === plan)
+  const labels: string[] = []
+  function Inventory() {
+    const { slots } = useTerminalInventory([], [slot])
+    useLayoutEffect(() => {
+      labels.push(terminalTierLabel(slots[0]))
+    }, [slots])
+    return null
+  }
+
+  it('健康统计刷新失败时隐藏旧柱状图，保留套餐和额度，恢复后显示新读数', async () => {
+    let current!: Vm
+    let requests = 7
+    function List() {
+      const { slots, watch } = useTerminalInventory([], [slot])
+      useLayoutEffect(() => {
+        watch([terminalSelectionId(slot.id)])
+        current = slots[0]
+      }, [slots, watch])
+      return null
+    }
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === plan) return { status: 'ok', subscription_type: 'max' }
+      if (url === path)
+        return {
+          ...empty,
+          status: 'ok',
+          stale: false,
+          checked_at_ms: Date.now(),
+          five_hour: { used_percentage: 15, resets_at: null },
+        }
+      if (!requests) throw new Error('overview failed')
+      return {
+        today: { requests },
+        health_24h: Array.from({ length: 48 }, () => [requests, 0]),
+      }
+    })
+    await render(<List />)
+    await tick(5)
+    expect(current.health_24h?.[0]).toEqual([7, 0])
+    requests = 0
+    await tick(15_100)
+    expect(current.health_24h).toBeUndefined()
+    expect(current.today_requests).toBeUndefined()
+    expect(terminalTierLabel(current)).toBe('Max')
+    expect(terminalRow(current)?.quota?.five_hour?.used_percentage).toBe(15)
+    requests = 9
+    await tick(15_100)
+    expect(current.health_24h?.[0]).toEqual([9, 0])
+    expect(current.today_requests).toBe(9)
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('首次读取有独立状态，只在前台每五分钟兜底，支持手动重读', async () => {
+    labels.length = 0
+    vi.mocked(api).mockResolvedValue({ status: 'ok', subscription_type: 'pro' })
+    await render(<Inventory />)
+    expect(labels[0]).toBe('读取中…')
+    expect(labels).not.toContain('未识别')
+    expect(labels).toContain('Pro')
+    await tick(299_900)
+    expect(reads()).toHaveLength(1)
+    await tick(200)
+    expect(reads()).toHaveLength(2)
+    Object.assign(document, { visibilityState: 'hidden' })
+    await tick(300_100)
+    expect(reads()).toHaveLength(2)
+    Object.assign(document, { visibilityState: 'visible' })
+    vi.mocked(api).mockResolvedValue({ status: 'signed_out' })
+    await tick(0, () => refreshTerminalSubscription(client, slot))
+    expect(reads()).toHaveLength(3)
+    expect(labels).toContain('未登录')
+    expect(posts()).toHaveLength(0)
+  })
+  it.each([
+    ['busy', 3],
+    ['unsupported', 1],
+    ['unavailable', 1],
+  ] as const)(
+    '%s 最多发出 %i 次读取，页面空闲不持续重试',
+    async (status, count) => {
+      vi.mocked(api).mockResolvedValue({ status })
+      await render(<Inventory />)
+      await tick(9_900)
+      expect(reads()).toHaveLength(1)
+      await tick(600_000)
+      expect(reads()).toHaveLength(count)
+      expect(posts()).toHaveLength(0)
+    }
+  )
+})
+
 describe('原生额度必须由用户明确触发', () => {
   it.each(['empty', 'ok', 'unavailable'] as const)(
     '缓存 %s 时，打开、重载、切页与过期只读缓存，不自动发起探测',

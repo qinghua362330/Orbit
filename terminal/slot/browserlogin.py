@@ -2,7 +2,8 @@
 
 The original CLI creates the authorization request, checks the callback and
 stores its own credentials. An optional guest browser assists only with the
-email step. Orbit never reads the CLI credential file or accesses a mailbox.
+email step. Orbit never accesses a mailbox. A separate, guest-local plan
+lookup can supplement the CLI status with allowlisted subscription metadata.
 """
 
 import contextlib
@@ -18,6 +19,7 @@ import time
 from pathlib import Path
 
 import privacy
+import quota
 from official import CLI_PATH, IntegrityError
 from proxyenv import env as proxy_env
 from proxyenv import read as read_proxy
@@ -42,6 +44,8 @@ BROWSER_CODE_WAIT = 60
 LOGIN_CODE_WAIT = 60
 LOGIN_STATUS_TIMEOUT = 15
 STATUS_TTL = 5
+SUBSCRIPTION_TTL = 60
+SUBSCRIPTION_TIMEOUT = 5
 RESPONSE_WAIT = 1.0
 UNMANAGED = object()
 
@@ -139,6 +143,9 @@ class Login:
         self.current = None
         self._verdict = None
         self._generation = 0
+        self._plan_lock = threading.Lock()
+        self._plan_epoch = 0
+        self._plan = None
         self._last_id = None
         # Contains no account data. A failed final check must not enable API
         # traffic for an unconfirmed account, even across a gateway restart.
@@ -183,6 +190,7 @@ class Login:
             self.phase, self.message = STARTING, ""
             self._generation += 1
             self._verdict = None
+            self._plan = None
             item.timer = threading.Timer(LOGIN_TTL, self._timeout, args=(item,))
             item.timer.daemon = True
             item.timer.start()
@@ -446,6 +454,7 @@ class Login:
             self.phase, self.message = phase, message
             self._generation += 1
             self._verdict = (time.monotonic(), verdict) if verdict is not None else None
+            self._plan = None
             item.close()
 
     def _timeout(self, item):
@@ -466,6 +475,8 @@ class Login:
         with self.lock:
             if self.current:
                 self._finish(self.current, IDLE)
+            self._plan_epoch += 1
+            self._plan = None
             self.phase, self.message = IDLE, ""
 
     def _spawn(self, env, email=""):
@@ -592,29 +603,94 @@ class Login:
                 if previous and previous[0] > started:
                     return dict(previous[1])
                 self._verdict = (started, verdict)
-                if self.on_account_change and previous is not None:
+                if previous is None and not verdict["loggedIn"]:
+                    # The first explicit sign-out may follow a plan-only GET.
+                    self._plan_epoch += 1
+                    self._plan = None
+                if previous is not None:
                     old = previous[1]
                     if (
                         old.get("loggedIn") != verdict.get("loggedIn")
                         or old.get("email", "").casefold()
                         != verdict.get("email", "").casefold()
                     ):
-                        self.on_account_change()
+                        self._plan_epoch += 1
+                        self._plan = None
+                        if self.on_account_change:
+                            self.on_account_change()
         return dict(verdict)
 
-    def _cli_status(self, proxy):
+    def subscription(self):
+        """Coalesce only plan readers. Never hold the login lock across a CLI."""
+        if self.official is None or self.command is not None:
+            return {"status": "unsupported"}
+        if not self._plan_lock.acquire(timeout=SUBSCRIPTION_TIMEOUT):
+            return {"status": "busy"}
+        try:
+            with self.lock:
+                if self.current is not None:
+                    return {"status": "busy"}
+                self.check_ready()
+                epoch = self._generation, self._plan_epoch
+                home = self.home
+            version = quota.subscription_version(home)
+            with self.lock:
+                if epoch != (self._generation, self._plan_epoch) or self.home != home:
+                    return {"status": "busy"}
+                cached = self._plan
+                if (
+                    cached is not None
+                    and cached[:2] == (epoch, version)
+                    and time.monotonic() < cached[2]
+                ):
+                    return cached[3].copy()
+                self._plan = None
+            try:
+                report = self._status_report(self._proxy(), subscription=True)
+                result = quota.subscription(report, home, version)
+            except (OSError, Failure, ValueError, RecursionError):
+                result = {"status": "unavailable"}
+            if quota.subscription_version(home) != version:
+                return {"status": "busy"}
+            with self.lock:
+                if (
+                    self.current is not None
+                    or self._review
+                    or self.home != home
+                    or epoch != (self._generation, self._plan_epoch)
+                ):
+                    return {"status": "busy"}
+                ttl = SUBSCRIPTION_TTL if result["status"] == "ok" else 10
+                self._plan = (epoch, version, time.monotonic() + ttl, result.copy())
+                return result
+        except (OSError, Failure, ValueError, RecursionError):
+            with self.lock:
+                self._plan = None
+            return {"status": "unavailable"}
+        finally:
+            self._plan_lock.release()
+
+    def _status_report(self, proxy, *, subscription=False):
         env = self._base_env(proxy)
+        if subscription:
+            # This is a local status inspection, independent of get_usage.
+            env = privacy.apply_policy(env, privacy.default_policy())
+            env["CLAUDE_CODE_MAX_RETRIES"] = "0"
+            env["CLAUDE_CODE_DISABLE_FEATURE_FLAGS"] = "1"
         try:
             with self._cli(["auth", "status", "--json"], env) as (argv, exe, fds):
                 done = subprocess.run(
                     argv,
                     executable=exe,
                     pass_fds=fds,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
                     cwd=str(self.home),
                     env=env,
-                    timeout=LOGIN_STATUS_TIMEOUT,
+                    timeout=SUBSCRIPTION_TIMEOUT
+                    if subscription
+                    else LOGIN_STATUS_TIMEOUT,
                     check=False,
                 )
         except (OSError, subprocess.SubprocessError, Failure, ValueError):
@@ -622,12 +698,23 @@ class Login:
         if done.returncode not in (0, 1):
             return None
         try:
-            report = json.loads(done.stdout.decode("utf8", "replace").strip())
-        except ValueError:
+            if subscription:
+                if len(done.stdout) > 65536:
+                    return None
+                report = quota.status_json(done.stdout)
+            else:
+                report = json.loads(done.stdout.decode("utf8", "replace").strip())
+        except (ValueError, RecursionError):
             return None
         if not isinstance(report, dict) or not isinstance(report.get("loggedIn"), bool):
             return None
         if report["loggedIn"] and done.returncode != 0:
+            return None
+        return report
+
+    def _cli_status(self, proxy):
+        report = self._status_report(proxy)
+        if report is None:
             return None
         verdict = {"loggedIn": report["loggedIn"]}
         email = report.get("email")

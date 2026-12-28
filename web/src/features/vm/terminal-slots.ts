@@ -46,6 +46,8 @@ export type TerminalSlot = {
   name: string
   mode: keyof typeof terminalModes
   state: keyof typeof terminalStates
+  /** Start time of this boot in milliseconds. Absent on older controllers. */
+  since?: number | null
   model: string
   detail: string
   active: number
@@ -200,8 +202,14 @@ export function useTerminalSlots() {
     updatedAt: query.dataUpdatedAt,
     clusterUnavailable: enabled && !!query.data && partial.data === true,
     pending: available && (me.isPending || (enabled && query.isPending)),
-    // 控制服务缺失或不可用时，Claude 槽禁止退回旧内核表单。
-    failed: available && (!admin || (!query.isPending && !query.data)),
+    // A background failure leaves the previous rows in React Query. Keep
+    // them visible, but don't treat the inventory as fresh or allow creation.
+    failed:
+      available &&
+      (!admin ||
+        query.isError ||
+        query.isPaused ||
+        (!query.isPending && !query.data)),
   }
 }
 

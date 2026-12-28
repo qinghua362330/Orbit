@@ -630,7 +630,9 @@ export function VmListPage({
         )}
         {linuxTerminals && isAdmin && showTerminals && terminalFailed && (
           <p role='alert' className='p-3 text-sm text-destructive'>
-            Claude Code 终端服务暂时不可用。请稍后重试，现有的其他槽位仍可管理。
+            {allTerminals
+              ? '原生槽列表更新失败，当前显示上次获取的槽位。恢复连接后会自动更新。'
+              : 'Claude Code 终端服务暂时不可用。请稍后重试，现有的其他槽位仍可管理。'}
           </p>
         )}
         {showIndependentFirst && (

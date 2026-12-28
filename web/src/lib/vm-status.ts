@@ -8,7 +8,7 @@ import {
   verdictPrimaryView,
   type VerdictPrimaryView,
 } from '@/lib/health-verdict'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, terminalVmSource } from '@/lib/vm-kind'
 
 export const MAIN_POOL_LABELS: Readonly<Record<MainPoolKind, string>> = {
   anthropic: 'Anthropic',
@@ -1205,7 +1205,13 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
     const plan = openaiPlanLabel(vm?.plan_type || vm?.chatgpt_plan_type)
     return { key: 'codex', label: plan, cls: 'codex', text: plan }
   }
-  if (!vm?.has_token) return { key: 'none', label: '—', cls: 'none', text: '—' }
+  // A terminal's official CLI owns the credential. Its independently read
+  // plan can be displayed without manufacturing a managed VM token.
+  if (
+    !vm ||
+    (!vm.has_token && !(terminalVmSource in vm && vm.verified_subscription))
+  )
+    return { key: 'none', label: '—', cls: 'none', text: '—' }
   // Legacy account_tier may come from Fable usage or a default Pro policy.
   const verified = vm.verified_subscription
   const rateLimitTier = verified ? verified.rate_limit_tier : vm.rate_limit_tier

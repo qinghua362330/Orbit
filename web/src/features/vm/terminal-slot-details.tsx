@@ -1,7 +1,7 @@
 import { lazy, Suspense, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Copy } from 'lucide-react'
+import { Copy, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
@@ -52,7 +52,14 @@ import {
   terminalStatus,
   type TerminalSlot,
 } from './terminal-slots'
+import {
+  canReadSubscription,
+  refreshTerminalSubscription,
+  terminalSubscriptionOptions,
+} from './terminal-subscription'
 import { TerminalTelemetryEditor } from './terminal-telemetry-editor'
+import { terminalVm } from './terminal-vm'
+import { TierBadge } from './vm-brief-parts'
 
 export type TerminalSection = 'terminal' | 'api' | 'usage' | 'telemetry'
 
@@ -98,6 +105,7 @@ export function TerminalSlotDetails({
   const pendingLabel = protocolByPath(pending?.path)?.[1]
   const [selections, setSelections] = useState<ProbeSelections>({})
   const root = terminalPath(vm.id)
+  const subscription = useQuery(terminalSubscriptionOptions(vm))
   const catalog = useQuery(terminalModelOptions(vm, tab === 'api'))
   const [choice, setChoice] = useState('')
   const reading =
@@ -129,7 +137,28 @@ export function TerminalSlotDetails({
         }}
       >
         <header>
-          <SheetTitle className='ve-ell text-lg'>{vm.name}</SheetTitle>
+          <div className='flex items-center gap-2'>
+            <SheetTitle className='ve-ell text-lg'>{vm.name}</SheetTitle>
+            {vm.mode === 'native' ? (
+              <TierBadge
+                vm={terminalVm(vm, undefined, undefined, subscription.data)}
+              />
+            ) : null}
+            {canReadSubscription(vm) ? (
+              <Button
+                type='button'
+                variant='ghost'
+                size='icon'
+                className='size-6'
+                aria-label='刷新套餐'
+                title='刷新套餐'
+                loading={subscription.isFetching}
+                onClick={() => refreshTerminalSubscription(client, vm)}
+              >
+                <RefreshCw className='size-3.5' />
+              </Button>
+            ) : null}
+          </div>
           <SheetDescription className='mt-1 text-xs'>
             {terminalStatus(vm)} · {terminalModes[vm.mode]} ·{' '}
             {vm.platform === 'kvm' && vm.state === 'booting'
@@ -201,7 +230,11 @@ export function TerminalSlotDetails({
           >
             {vm.mode === 'native' ? (
               <div className='mb-4'>
-                <TerminalQuotaCard slot={vm} active={tab === 'usage'} />
+                <TerminalQuotaCard
+                  slot={vm}
+                  active={tab === 'usage'}
+                  signedOut={subscription.data?.status === 'signed_out'}
+                />
               </div>
             ) : null}
             <TerminalSlotUsage

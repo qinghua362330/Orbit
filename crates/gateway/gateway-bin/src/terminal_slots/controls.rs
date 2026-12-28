@@ -9,6 +9,14 @@ use serde_json::Value;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const MAX_REPLY: usize = 4096;
 
+/// Use the same control list for routing, request checks and reply filtering.
+pub(super) fn handles(action: &str) -> bool {
+    matches!(
+        action,
+        "telemetry" | "quota" | "subscription" | "management"
+    )
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -71,6 +79,49 @@ fn management(bytes: &[u8]) -> Option<Management> {
 #[serde(deny_unknown_fields)]
 struct QuotaRefresh {
     refresh: bool,
+}
+
+// Decode directly into a closed struct so even duplicate nullable fields
+// fail. Require string scalars, never externally tagged enum objects.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Subscription {
+    status: String,
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
+    seat_tier: Option<String>,
+}
+
+impl Subscription {
+    fn valid(&self) -> bool {
+        matches!(
+            (
+                self.status.as_str(),
+                self.subscription_type.as_deref(),
+                self.rate_limit_tier.as_deref(),
+                self.seat_tier.as_deref(),
+            ),
+            ("ok", Some("free" | "pro" | "enterprise"), None, None)
+                | (
+                    "ok",
+                    Some("max"),
+                    None | Some("default_claude_max_5x" | "default_claude_max_20x"),
+                    None,
+                )
+                | (
+                    "ok",
+                    Some("team"),
+                    None,
+                    None | Some("standard" | "premium")
+                )
+                | (
+                    "unknown" | "signed_out" | "busy" | "unavailable" | "unsupported",
+                    None,
+                    None,
+                    None,
+                )
+        )
+    }
 }
 
 pub(super) fn check_body(action: &str, bytes: &[u8]) -> Reply<()> {
@@ -139,9 +190,19 @@ impl Quota {
 }
 
 fn sanitized(action: &str, buf: &[u8]) -> Option<Value> {
+    if buf.len() > MAX_REPLY {
+        return None;
+    }
     match action {
         "telemetry" => serde_json::to_value(policy(buf)?).ok(),
         "management" => serde_json::to_value(management(buf)?).ok(),
+        "subscription" => {
+            let plan: Subscription = object(buf)?;
+            if !plan.valid() {
+                return None;
+            }
+            serde_json::to_value(plan).ok()
+        }
         "quota" => {
             let q: Quota = object(buf)?;
             if !q.valid() {
@@ -184,7 +245,9 @@ pub(super) async fn reply(action: &str, mut res: reqwest::Response) -> Reply<Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_slots::{aux_path, panel_action};
+    use crate::terminal_slots::{
+        accounting_or_cleanup, aux_path, includes_queue, inference_path, panel_action,
+    };
     use http::Method;
     use serde_json::json;
 
@@ -199,6 +262,145 @@ mod tests {
                 assert!(!panel_action(&method, &format!("v1/{action}")));
             }
         }
+    }
+
+    #[test]
+    fn subscription_is_read_only_and_never_an_api_key_or_queue_route() {
+        let path = "/v1/subscription";
+        assert!(handles("subscription"));
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            assert_eq!(panel_action(&method, "subscription"), method == Method::GET);
+            assert!(!panel_action(&method, "v1/subscription"));
+            assert!(!panel_action(&method, "subscription/"));
+            assert!(!aux_path(&method, path));
+            assert!(!inference_path(&method, path));
+        }
+        assert!(!includes_queue(path));
+        assert!(!accounting_or_cleanup(path));
+        assert!(check_body("subscription", br#"{"refresh":true}"#).is_err());
+    }
+
+    #[test]
+    fn subscription_accepts_only_the_tiers_for_the_reported_plan() {
+        let accepts = |v: &Value| sanitized("subscription", v.to_string().as_bytes()).is_some();
+        for plan in ["free", "pro", "max", "team", "enterprise"] {
+            let mut data = json!({"status":"ok","subscription_type":plan});
+            assert!(accepts(&data));
+            for rate in ["default_claude_max_5x", "default_claude_max_20x"] {
+                data["rate_limit_tier"] = json!(rate);
+                assert_eq!(accepts(&data), plan == "max");
+                data["seat_tier"] = json!("standard");
+                assert!(!accepts(&data));
+                data["seat_tier"] = Value::Null;
+            }
+            data["rate_limit_tier"] = Value::Null;
+            for seat in ["standard", "premium"] {
+                data["seat_tier"] = json!(seat);
+                assert_eq!(accepts(&data), plan == "team");
+            }
+        }
+        for status in [
+            "unknown",
+            "signed_out",
+            "busy",
+            "unavailable",
+            "unsupported",
+        ] {
+            let mut data = json!({"status":status});
+            assert!(accepts(&data));
+            for (field, value) in [
+                ("subscription_type", "pro"),
+                ("seat_tier", "premium"),
+                ("rate_limit_tier", "default_claude_max_5x"),
+            ] {
+                data[field] = json!(value);
+                assert!(!accepts(&data));
+                data[field] = Value::Null;
+                assert!(accepts(&data));
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_rejects_duplicate_unexpected_oversized_or_malformed_fields() {
+        for body in [
+            "",
+            "[]",
+            "{}",
+            r#"["unknown",null,null,null]"#,
+            r#"{"status":"unknown"}{}"#,
+            r#"{"status":{"unknown":null}}"#,
+            r#"{"status":"ok"}"#,
+            r#"{"status":"ok","subscription_type":null}"#,
+            r#"{"status":"ok","subscription_type":"MAX"}"#,
+            r#"{"status":"ok","subscription_type":"max","rate_limit_tier":"max"}"#,
+            r#"{"status":"ok","subscription_type":"team","seat_tier":false}"#,
+            r#"{"status":"ok","subscription_type":"team","seat_tier":"enterprise"}"#,
+            r#"{"status":"timeout"}"#,
+            r#"{"status":"unknown","email":null}"#,
+            r#"{"status":"unknown","status":"unknown"}"#,
+            r#"{"status":"unknown","subscription_type":null,"subscription_type":null}"#,
+            r#"{"status":"unknown","seat_tier":null,"seat_\u0074ier":null}"#,
+            r#"{"status":"unknown","rate_limit_tier":null,"rate_limit_tier":null}"#,
+        ] {
+            assert!(sanitized("subscription", body.as_bytes()).is_none());
+        }
+        let oversized = format!(r#"{{"status":"unknown"}}{}"#, " ".repeat(MAX_REPLY));
+        assert!(sanitized("subscription", oversized.as_bytes()).is_none());
+        assert!(sanitized("subscription", b"{\"status\":\"\xff\"}").is_none());
+    }
+
+    #[tokio::test]
+    async fn subscription_preserves_legacy_404_without_reflecting_worker_errors() {
+        let response = |status: u16, body: Vec<u8>| {
+            reqwest::Response::from(
+                http::Response::builder()
+                    .status(status)
+                    .header("X-Request-ID", "fixture-private")
+                    .body(body)
+                    .unwrap(),
+            )
+        };
+        for (status, body, expected) in [
+            (404, b"fixture-private".to_vec(), StatusCode::NOT_FOUND),
+            (302, b"fixture-private".to_vec(), StatusCode::BAD_GATEWAY),
+            (200, vec![b' '; MAX_REPLY + 1], StatusCode::BAD_GATEWAY),
+            (
+                200,
+                br#"{"status":"unknown","email":"fixture-private"}"#.to_vec(),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let error = reply("subscription", response(status, body))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), expected);
+            assert_eq!(error.headers()[http::header::CACHE_CONTROL], "no-store");
+            assert!(!error.headers().contains_key("X-Request-ID"));
+            let bytes = axum::body::to_bytes(error.into_body(), MAX_REPLY)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("fixture-private"));
+        }
+        let body = br#"{"status":"ok","subscription_type":"max"}"#.to_vec();
+        let result = reply("subscription", response(200, body)).await.unwrap();
+        assert_eq!(result.headers()[http::header::CACHE_CONTROL], "no-store");
+        assert!(!result.headers().contains_key("X-Request-ID"));
+        let bytes = axum::body::to_bytes(result.into_body(), MAX_REPLY)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"ok":true,"data":{"status":"ok","subscription_type":"max",
+                "rate_limit_tier":null,"seat_tier":null}})
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ from schema import (
 from turn_options import OPTIONS
 
 MAX_SESSIONS = 128
-ADMIN_CONTROLS = frozenset({"/v1/telemetry", "/v1/quota"})
+ADMIN_CONTROLS = frozenset({"/v1/telemetry", "/v1/quota", "/v1/subscription"})
 # Smaller single-model and non-persistent fixtures keep the legacy budget.
 STANDBY_TARGET = 2
 
@@ -1553,6 +1553,10 @@ class Gateway(ThreadingHTTPServer):
     def admin_request(self, path, raw=None):
         if self.mode != "live" or path not in ADMIN_CONTROLS:
             raise Failure(404, "Control unavailable on this slot")
+        if path == "/v1/subscription":
+            if raw is not None:
+                raise Failure(405, "Read-only control")
+            return self.login.subscription()
         if raw is None:
             if path == "/v1/telemetry":
                 return privacy.read_policy(self.login.home)
@@ -1906,6 +1910,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             if path in ADMIN_CONTROLS:
                 self.check_admin_target(path)
+                if path == "/v1/subscription":
+                    raise Failure(405, "Read-only control")
                 size = int(self.headers["Content-Length"])
                 if not 0 < size <= 4096:
                     raise Failure(413 if size else 400, "Invalid control request size")

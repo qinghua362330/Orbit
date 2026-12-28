@@ -46,7 +46,7 @@ export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {
 /** 「正常」只给没降智、完全可用的账号；不可用优先于降智。 */
 export function vmListState(vm: Vm): VmListState {
   const row = terminalRow(vm)
-  if (row) return row.slot.state === 'ready' ? 'normal' : 'unavailable'
+  if (row) return zoneOf(vm) === 'available' ? 'normal' : 'unavailable'
   if (zoneOf(vm) === 'unavailable') return 'unavailable'
   return isRestrictedSchedule(vm) || openAiDegradedState(vm)
     ? 'restricted'
@@ -56,7 +56,10 @@ export function vmListState(vm: Vm): VmListState {
 /** 需关注：受限，或者不可用且要人处理。运维自己关掉的不算。 */
 export function needsAttention(vm: Vm): boolean {
   const row = terminalRow(vm)
-  if (row) return row.slot.state === 'error'
+  if (row)
+    return (
+      row.slot.state === 'error' || row.subscription?.status === 'signed_out'
+    )
   const state = vmListState(vm)
   return (
     state === 'restricted' || (state === 'unavailable' && !vmManuallyOff(vm))

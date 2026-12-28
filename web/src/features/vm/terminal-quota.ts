@@ -5,6 +5,7 @@ import {
 } from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
+import { refreshTerminalSubscription } from './terminal-subscription'
 import type { WindowReadout } from './vm-rack-model'
 
 export const quotaProbeNotice =
@@ -33,6 +34,18 @@ export type TerminalQuota = {
   seven_day: QuotaWindow | null
   seven_day_sonnet: QuotaWindow | null
   seven_day_opus?: QuotaWindow | null
+}
+
+// A signed-out account has no report. Keep this presentation separate from
+// the quota cache and from the user's explicit probe and timer settings.
+export const signedOutQuota: TerminalQuota = {
+  status: 'signed_out',
+  stale: false,
+  checked_at_ms: null,
+  five_hour: null,
+  seven_day: null,
+  seven_day_sonnet: null,
+  seven_day_opus: null,
 }
 
 export function quotaOnline() {
@@ -160,6 +173,7 @@ export function quotaKey(slot: TerminalSlot) {
     slot.platform,
     slot.node_id,
     slot.name,
+    slot.since,
   ] as const
 }
 
@@ -171,6 +185,9 @@ export function probeKey(slot: TerminalSlot) {
 // blank snapshot. A late response from the previous login cannot win.
 export function discardTerminalQuota(client: QueryClient, slot: TerminalSlot) {
   if (slot.mode !== 'native') return
+  // Both login transitions and a manual PTY visit can replace the account.
+  // Re-read the local subscription only. Quota probes still require consent.
+  refreshTerminalSubscription(client, slot)
   const queryKey = quotaKey(slot)
   void client.cancelQueries({ queryKey })
   client.setQueryData<TerminalQuota>(queryKey, {

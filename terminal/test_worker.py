@@ -57,14 +57,19 @@ class Guest(BaseHTTPRequestHandler):
     def respond(self):
         body = self.rfile.read(int(self.headers.get("content-length", "0")))
         self.server.calls.append((self.command, self.path, self.headers, body))
-        self.send_response(200)
+        status, raw = 200, b"{}"
+        if self.path == "/v1/subscription":
+            status, raw = self.server.subscription
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", "2")
+        self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-Session-ID", getattr(self.server, "session", SESSION))
+        if self.path == "/v1/subscription":
+            self.send_header("X-Request-ID", "fixture-private")
         if self.headers.get("X-Conversation-ID"):
             self.send_header("X-Conversation-ID", self.headers["X-Conversation-ID"])
         self.end_headers()
-        self.wfile.write(b"{}")
+        self.wfile.write(raw)
 
     do_GET = do_POST = do_DELETE = respond
 
@@ -636,6 +641,133 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn("X-Slot-Admin", headers)
                 self.assertNotIn("Cookie", headers)
         self.assertEqual(len(self.guest.calls), 4)
+
+    def test_subscription_reads_only_the_selected_guest_and_strips_headers(self):
+        self.finish(self.reserve(mode="native"))
+        self.finish(self.reserve("second", mode="native"))
+        plans = [
+            {"status": "ok", "subscription_type": plan}
+            for plan in ("free", "pro", "max", "team", "enterprise")
+        ]
+        for tier in ("default_claude_max_5x", "default_claude_max_20x"):
+            plans.append(dict(plans[2], rate_limit_tier=tier, seat_tier=None))
+        for seat in ("standard", "premium"):
+            plans.append(dict(plans[3], seat_tier=seat, rate_limit_tier=None))
+        for status in ("unknown", "signed_out", "busy", "unavailable", "unsupported"):
+            plans.append({"status": status, "subscription_type": None})
+        for index, plan in enumerate(plans):
+            slot = ("slot", "slot2")[index % 2]
+            self.guest.subscription = (200, json.dumps(plan).encode())
+            result = self.expect(
+                200,
+                "GET",
+                f"{ROOT}/{slot}/v1/subscription",
+                headers=[
+                    ("Cookie", "unused"),
+                    ("Authorization", "Bearer ignored"),
+                    ("X-API-Key", "ignored"),
+                    ("Sec-Fetch-Site", "same-origin"),
+                ],
+            )
+            self.assertEqual(result, plan)
+            method, path, headers, body = self.guest.calls[-1]
+            self.assertEqual((method, path, body), ("GET", "/v1/subscription", b""))
+            self.assertEqual(
+                headers.get_all("x-api-key"), [self.registry.select(slot).spec["key"]]
+            )
+            for name in ("Cookie", "Authorization", "X-Slot-Admin", "X-Session-ID"):
+                self.assertNotIn(name, headers)
+        self.assertEqual(len(self.guest.calls), len(plans))
+
+    def test_subscription_rejects_untrusted_requests_without_a_guest_call(self):
+        self.finish(self.reserve(mode="native"))
+        route = ROOT + "/slot/v1/subscription"
+        self.expect(401, "GET", route, admin=False)
+        for method in ("POST", "DELETE"):
+            self.expect(404, method, route)
+        self.expect(404, "GET", route + "/")
+        self.expect(404, "GET", ROOT + "/slot/subscription")
+        self.expect(404, "GET", "/v1/subscription")
+        for suffix in ("?", "?beta=true", "?slot=slot2", "?refresh=true"):
+            self.expect(400, "GET", route + suffix)
+        for header in (
+            "X-Session-ID",
+            "X-Conversation-ID",
+            "X-Claude-Code-Session-ID",
+            "X-VM2API-Pool",
+        ):
+            self.expect(400, "GET", route, headers=[(header, SESSION)])
+        for header in (
+            ("Origin", "https://other.test"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ):
+            self.expect(403, "GET", route, headers=[header])
+        self.expect(413, "GET", route, {})
+        for header in (("Transfer-Encoding", "chunked"), ("Content-Length", "0")):
+            self.expect(400, "GET", route, headers=[header])
+        self.assertEqual(self.guest.calls, [])
+
+    def test_subscription_rejects_private_or_inconsistent_errors_without_retries(self):
+        self.finish(self.reserve(mode="native"))
+        route = ROOT + "/slot/v1/subscription"
+        private = json.dumps({"status": "unknown", "email": UPSTREAM}).encode()
+        cases = [
+            (404, private, 404),
+            (503, private, 503),
+            (302, private, 502),
+            (201, private, 502),
+            (200, private, 502),
+        ]
+        for raw in (
+            b"null",
+            b"{}",
+            b'{"status":"ok"}',
+            b'{"status":"other"}',
+            b'{"status":"ok","subscription_type":"other"}',
+            b'{"status":"unknown","subscription_type":"pro"}',
+            b'{"status":"busy","rate_limit_tier":"default_claude_max_5x"}',
+            b'{"status":"ok","subscription_type":"free","seat_tier":"standard"}',
+            b'{"status":"ok","subscription_type":"team","seat_tier":"other"}',
+            b'{"status":"ok","subscription_type":"max","rate_limit_tier":42}',
+            b'{"status":"ok","subscription_type":"pro","rate_limit_tier":"default_claude_max_20x"}',
+            b'{"status":"unknown","status":"unknown"}',
+            b'{"status":"busy","seat_tier":null,"seat_tier":null}',
+            b'{"status":"busy"}' + b" " * worker.SUBSCRIPTION_LIMIT,
+            b'{"status":"busy"}{}',
+            b'{"status":"\xff"}',
+        ):
+            cases.append((200, raw, 502))
+        for status, raw, expected in cases:
+            self.guest.subscription = (status, raw)
+            self.expect(expected, "GET", route)
+        self.assertEqual(len(self.guest.calls), len(cases))
+
+    def test_subscription_requires_a_complete_bounded_response(self):
+        self.finish(self.reserve(mode="native"))
+        route = ROOT + "/slot/v1/subscription"
+        raw = b'{"status":"unknown"}'
+
+        def truncated(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(raw) + 1))
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        def chunked(handler):
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            for part in (raw[:5], raw[5:], padding):
+                handler.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+            handler.wfile.write(b"0\r\n\r\n")
+
+        with patch.object(Guest, "do_GET", truncated):
+            self.expect(502, "GET", route)
+        with patch.object(Guest, "do_GET", chunked):
+            padding = b" " * (worker.SUBSCRIPTION_LIMIT - len(raw))
+            self.assertEqual(self.expect(200, "GET", route), {"status": "unknown"})
+            padding += b" "
+            self.expect(502, "GET", route)
 
     def test_quota_and_telemetry_use_only_selected_guest_credentials(self):
         self.finish(self.reserve())

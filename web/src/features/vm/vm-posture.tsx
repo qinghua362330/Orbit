@@ -9,7 +9,7 @@ import { sumVmLifetimeUsage } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { DEGRADATION_LABEL, degradationKey } from './openai-degradation-state'
 import type { TerminalSlot } from './terminal-slots'
-import { terminalRow } from './terminal-vm'
+import { terminalRow, terminalTierLabel } from './terminal-vm'
 import {
   average,
   fleetSummary,
@@ -199,7 +199,7 @@ function ClaudeProfile({ vms, now }: { vms: Vm[]; now: number }) {
   let warming = 0
   for (const vm of vms) {
     const label = terminalRow(vm)
-      ? '未识别'
+      ? terminalTierLabel(vm)
       : credTypeOf(vm) === 'apikey'
         ? 'API Key'
         : vm.has_token

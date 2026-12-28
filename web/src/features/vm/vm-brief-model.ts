@@ -277,6 +277,8 @@ export function degradationSaysItAll(vm: Vm): boolean {
 /** 一句中文说明这台槽为什么是现在的状态。预热期间不管什么状态都带上预热进度。 */
 export function slotReason(vm: Vm, now: number): string {
   const row = terminalRow(vm)
+  if (row?.subscription?.status === 'signed_out')
+    return '运行中 · Claude Code 未登录，请打开终端授权'
   if (row) return terminalReason(row.slot)
   const reason = stateReason(vm, now)
   const warmup = vm.warmup ? warmupPhaseLabel[vm.warmup.phase] : null

@@ -18,7 +18,8 @@ LIMIT = 4 * 1024 * 1024
 INFERENCE_LIMIT = 32 * 1024 * 1024
 INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
 LOGIN_PATHS = frozenset({"/v1/login", "/v1/login/code", "/v1/login/cancel"})
-ADMIN_PATHS = LOGIN_PATHS | {"/v1/telemetry", "/v1/quota"}
+ADMIN_PATHS = LOGIN_PATHS | {"/v1/telemetry", "/v1/quota", "/v1/subscription"}
+SUBSCRIPTION_LIMIT = 4096
 PRIVACY_FLAGS = {
     "disable_nonessential_traffic",
     "disable_telemetry",
@@ -32,13 +33,62 @@ SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 ROUTES = {
     "GET": re.compile(
-        r"/v1/(?:runtime|models|slots|sessions|usage|overview|login|telemetry|quota)"
+        r"/v1/(?:runtime|models|slots|sessions|usage|overview|login|telemetry|quota|subscription)"
     ),
     "POST": re.compile(
         r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel|telemetry|quota)"
     ),
     "DELETE": re.compile(r"/v1/(?:sessions|slots)/[a-f0-9-]{36}"),
 }
+
+
+def subscription_reply(response):
+    """Limit account metadata before it leaves the private controller."""
+    if response.status != 200:
+        # A legacy guest may not implement this endpoint. Keep an explicit
+        # 404, never forward guest diagnostics, redirects or response headers.
+        code = response.status if 400 <= response.status < 600 else 502
+        raise Invalid(code, "未能读取槽内套餐。")
+    if response.length is not None and response.length > SUBSCRIPTION_LIMIT:
+        raise Invalid(502, "槽内套餐响应无效。")
+    raw = response.read(SUBSCRIPTION_LIMIT + 1)
+    if len(raw) > SUBSCRIPTION_LIMIT or response.length not in (0, None):
+        raise Invalid(502, "槽内套餐响应无效。")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError, Invalid):
+        raise Invalid(502, "槽内套餐响应无效。") from None
+    if not isinstance(data, dict) or data.keys() - {
+        "status",
+        "subscription_type",
+        "rate_limit_tier",
+        "seat_tier",
+    }:
+        raise Invalid(502, "槽内套餐响应无效。")
+    status = data.get("status")
+    plan = data.get("subscription_type")
+    rate = data.get("rate_limit_tier")
+    seat = data.get("seat_tier")
+    if status == "ok" and plan == "max":
+        valid = seat is None and rate in (
+            None,
+            "default_claude_max_5x",
+            "default_claude_max_20x",
+        )
+    elif status == "ok" and plan == "team":
+        valid = rate is None and seat in (None, "standard", "premium")
+    elif status == "ok":
+        valid = plan in ("free", "pro", "enterprise") and rate is None and seat is None
+    else:
+        valid = (
+            status in ("unknown", "signed_out", "busy", "unavailable", "unsupported")
+            and plan is None
+            and rate is None
+            and seat is None
+        )
+    if not valid:
+        raise Invalid(502, "槽内套餐响应无效。")
+    return data
 
 
 def check_control_body(path, raw):
@@ -204,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self, limit=LIMIT):
         if (
-            self.headers.get("Transfer-Encoding")
+            "Transfer-Encoding" in self.headers
             or len(self.headers.get_all("Content-Length", [])) > 1
         ):
             raise Invalid(400, "请使用单个 Content-Length。")
@@ -435,8 +485,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(info)
         control = path in ADMIN_PATHS
         if control:
-            if query or selector:
-                raise Invalid(400, "控制请求不能携带查询参数或会话标识。")
+            if self.headers.get_all("Sec-Fetch-Site", []) not in (
+                [],
+                ["same-origin"],
+                ["none"],
+            ):
+                raise Invalid(403, "仅接受同源访问。")
+            if "?" in self.path or selector or "X-VM2API-Pool" in self.headers:
+                raise Invalid(400, "控制请求不能携带查询参数或路由选择器。")
             if self.command == "POST":
                 data = self.body(LOGIN_CODE_BODY if path == "/v1/login/code" else 4096)
                 check_control_body(path, data)
@@ -456,6 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             m.connection(http=True) as pool,
             pool.response(self.command, target, data, headers) as response,
         ):
+            if path == "/v1/subscription":
+                return self.reply(subscription_reply(response))
             if control and not 200 <= response.status < 300:
                 # Never reflect diagnostics from the signed-in environment.
                 message = (

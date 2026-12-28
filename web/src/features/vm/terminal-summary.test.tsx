@@ -9,6 +9,7 @@ import { VmListPage } from './list-page'
 import { runTerminalAction } from './terminal-commands'
 import { quotaKey } from './terminal-quota'
 import { terminalListKey, type TerminalSlot } from './terminal-slots'
+import { subscriptionKey } from './terminal-subscription'
 import {
   matchesTerminal,
   terminalSummaryOptions,
@@ -72,7 +73,7 @@ describe('终端槽位列表', () => {
   it.each([
     ['电脑', VmListPage],
     ['手机', MobileVmPage],
-  ] as const)('%s 原生槽列表展示五小时和每周剩余', (kind, Page) => {
+  ] as const)('%s 原生槽列表展示套餐、五小时和每周剩余', (kind, Page) => {
     local()
     const client = new QueryClient()
     client.setQueryData(['panel', 'me'], { role: 'admin', user: 'test' })
@@ -83,6 +84,11 @@ describe('终端槽位列表', () => {
     })
     const native: TerminalSlot = { ...vm, mode: 'native', platform: 'kvm' }
     client.setQueryData(terminalListKey, [native])
+    client.setQueryData(subscriptionKey(native), {
+      status: 'ok',
+      subscription_type: 'max',
+      rate_limit_tier: 'default_claude_max_20x',
+    })
     client.setQueryData(quotaKey(native), {
       status: 'ok',
       stale: false,
@@ -97,7 +103,7 @@ describe('终端槽位列表', () => {
       </QueryClientProvider>
     )
     if (kind === '电脑') expect(html).toContain('探测用量 独立终端')
-    for (const value of ['5H', '7D', '63%', '37%'])
+    for (const value of ['Max 20x', '5H', '7D', '63%', '37%'])
       expect(html).toContain(value)
     client.clear()
   })

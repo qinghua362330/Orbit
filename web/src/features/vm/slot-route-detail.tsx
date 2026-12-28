@@ -14,6 +14,7 @@ import {
   useTerminalSlots,
   type TerminalSlot,
 } from './terminal-slots'
+import { subscriptionKey } from './terminal-subscription'
 import { useCloseGuard, VmWriteGuard } from './vm-write-guard'
 
 function SlotNotice({ children }: { children: ReactNode }) {
@@ -36,7 +37,12 @@ function NativeDetails({ vm }: { vm: TerminalSlot }) {
   return (
     <SlotNotice>
       <VmWriteGuard />
-      <TerminalSlotDetails vm={vm} section='usage' close={() => close(false)} />
+      <TerminalSlotDetails
+        key={JSON.stringify(subscriptionKey(vm))}
+        vm={vm}
+        section='usage'
+        close={() => close(false)}
+      />
     </SlotNotice>
   )
 }

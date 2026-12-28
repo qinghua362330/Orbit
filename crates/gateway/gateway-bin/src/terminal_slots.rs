@@ -1153,10 +1153,7 @@ pub(crate) async fn panel(
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
-        if matches!(
-            action,
-            "login" | "login/code" | "login/cancel" | "telemetry" | "quota" | "management"
-        ) {
+        if controls::handles(action) || matches!(action, "login" | "login/code" | "login/cancel") {
             // Neither worker nor guest controls may become inference
             // requests. Keep private data out of URLs and selectors.
             let mut sites = parts.headers.get_all("sec-fetch-site").iter();
@@ -1167,7 +1164,10 @@ pub(crate) async fn panel(
             {
                 return Err(private());
             }
-            if selector.is_some() || parts.uri.query().is_some() {
+            if selector.is_some()
+                || parts.uri.query().is_some()
+                || parts.headers.contains_key("x-vm2api-pool")
+            {
                 return Err(invalid());
             }
             let route = if action == "management" {
@@ -1180,7 +1180,16 @@ pub(crate) async fn panel(
         }
     }
     let suffix = control.as_ref().map_or(suffix, |(_, path)| path.as_str());
-    let limit = if matches!(control, Some(("login/code", _))) {
+    let limit = if control.is_some() && parts.method == Method::GET {
+        let mut lengths = parts.headers.get_all(header::CONTENT_LENGTH).iter();
+        if parts.headers.contains_key(header::TRANSFER_ENCODING)
+            || lengths.next().is_some_and(|length| length != "0")
+            || lengths.next().is_some()
+        {
+            return Err(invalid());
+        }
+        0
+    } else if matches!(control, Some(("login/code", _))) {
         LOGIN_CODE_BODY
     } else {
         4096
@@ -1188,7 +1197,7 @@ pub(crate) async fn panel(
     let body = to_bytes(body, limit).await.map_err(|_| invalid())?;
     if let Some((action, _)) = &control {
         if parts.method == Method::POST {
-            if matches!(*action, "telemetry" | "quota" | "management") {
+            if controls::handles(action) {
                 controls::check_body(action, &body)?;
             } else {
                 check_login_body(action, &body)?;
@@ -1260,7 +1269,9 @@ pub(crate) async fn panel(
     });
     let res = res?;
     let status = res.status();
-    if let Some((action @ ("telemetry" | "quota" | "management"), _)) = &control {
+    if let Some((action, _)) = &control
+        && controls::handles(action)
+    {
         return controls::reply(action, res).await;
     }
     if control.is_some() && !status.is_success() {
@@ -1290,7 +1301,7 @@ pub(crate) async fn panel(
 fn panel_action(method: &Method, action: &str) -> bool {
     matches!(
         (method.as_str(), action),
-        ("GET", "snapshot")
+        ("GET", "snapshot" | "subscription")
             | ("GET" | "POST", "quota" | "telemetry")
             | ("POST", "start" | "stop" | "ticket" | "proxy" | "management")
             | ("GET", "login")

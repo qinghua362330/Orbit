@@ -3,6 +3,10 @@ import { parseSlotCode, parseVmNum } from './vm-name'
 
 export type VmKind = 'claude' | 'codex'
 
+// Only the terminal list adapter can tag a row. A legacy VM's ID or JSON
+// cannot opt into the terminal's independent subscription source.
+export const terminalVmSource = Symbol('terminal-slot')
+
 function labelOf(vm: Vm | undefined, key: 'platform' | 'family' | 'kind') {
   return String(vm?.[key] || '')
     .trim()

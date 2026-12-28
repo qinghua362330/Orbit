@@ -40,6 +40,10 @@ import {
 } from './terminal-slot-details'
 import { TerminalSlotForm } from './terminal-slot-form'
 import { terminalListKey, type TerminalSlot } from './terminal-slots'
+import {
+  subscriptionKey,
+  terminalSubscriptionOptions,
+} from './terminal-subscription'
 import { terminalSummaryOptions } from './terminal-summary'
 import { policyKey } from './terminal-telemetry'
 import { terminalVm, terminalSelectionId } from './terminal-vm'
@@ -94,7 +98,10 @@ export function useTerminalInventory(
         !!shown || !visible.has(terminalSelectionId(slot.id))
       )
     ),
-    combine: (results) => results.map((result) => result.data),
+    // Unlike the usage drawer, these compact health bars have no stale-data
+    // warning. Suppress a failed snapshot until its next successful read.
+    combine: (results) =>
+      results.map((r) => (r.isError || r.isPaused ? undefined : r.data)),
   })
   const quotas = useQueries({
     queries: (terminals ?? []).map((slot) =>
@@ -106,13 +113,21 @@ export function useTerminalInventory(
     combine: (results) =>
       results.map((r) => (r.isError ? failedQuota(r.error, r.data) : r.data)),
   })
+  // Search and distribution must also see slots outside the current page.
+  // The drawer observes the same query when open, including on direct links.
+  const subscriptions = useQueries({
+    queries: (terminals ?? []).map(terminalSubscriptionOptions),
+    combine: (results) => results.map((r) => r.data),
+  })
   const slots = useMemo(() => {
     if (!terminals?.length) return regular
     return [
-      ...terminals.map((slot, i) => terminalVm(slot, data[i], quotas[i])),
+      ...terminals.map((slot, i) =>
+        terminalVm(slot, data[i], quotas[i], subscriptions[i])
+      ),
       ...regular,
     ]
-  }, [regular, terminals, data, quotas])
+  }, [regular, terminals, data, quotas, subscriptions])
   const act = useCallback<TerminalCommand>(
     (action, targets, done) => {
       const slot = targets[0]
@@ -161,7 +176,7 @@ export function useTerminalInventory(
       <>
         {shown && detail ? (
           <TerminalSlotDetails
-            key={shown.id}
+            key={JSON.stringify(subscriptionKey(shown))}
             vm={shown}
             section={detail.section}
             login={detail.login}
@@ -229,6 +244,7 @@ function ActionDialog({
           // Discard cached settings on restart and before a deleted ID is reused.
           if (slot.mode === 'native') {
             client.removeQueries({ queryKey: quotaKey(slot) })
+            client.removeQueries({ queryKey: subscriptionKey(slot) })
             client.removeQueries({ queryKey: policyKey(slot) })
           }
           ok.push(slot.id)

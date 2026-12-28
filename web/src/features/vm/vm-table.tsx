@@ -25,7 +25,7 @@ import {
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
 import { matchesTerminal } from './terminal-summary'
-import { terminalRow } from './terminal-vm'
+import { terminalRow, terminalTierLabel } from './terminal-vm'
 import type { VmPlatform } from './vm-platform'
 
 export type VmSortKey =
@@ -167,6 +167,7 @@ export function filterVms(
     if (row)
       return (
         matchesTerminal(row.slot, needle) ||
+        terminalTierLabel(vm).toLowerCase().includes(needle) ||
         !!vm.proxy_id?.toLowerCase().includes(needle)
       )
     const hay = [

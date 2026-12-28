@@ -47,6 +47,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Post, "/api/panel/terminal-slots/:id/telemetry"),
     (Method::Get, "/api/panel/terminal-slots/:id/quota"),
     (Method::Post, "/api/panel/terminal-slots/:id/quota"),
+    (Method::Get, "/api/panel/terminal-slots/:id/subscription"),
     (Method::Post, "/api/panel/terminal-slots/:id/ticket"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/runtime"),
     (Method::Get, "/api/panel/terminal-slots/:id/v1/models"),
@@ -307,6 +308,13 @@ mod tests {
 
     #[test]
     fn admin_panel_never_dispatches_or_bills_inference() {
+        assert_eq!(
+            HTTP.iter()
+                .filter(|(_, path)| path.ends_with("/subscription"))
+                .copied()
+                .collect::<Vec<_>>(),
+            [(Method::Get, "/api/panel/terminal-slots/:id/subscription")]
+        );
         for &(method, path) in HTTP {
             if path.contains("/v1/") {
                 assert_eq!(
@@ -316,6 +324,92 @@ mod tests {
                 );
             }
             assert!(!path.ends_with("/check"));
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_rejects_untrusted_or_ambiguous_reads_before_contacting_the_worker() {
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "test-only-key")])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .extension(Arc::new(TerminalPanel))
+        .build();
+        let denied = StatusCode::FORBIDDEN;
+        let invalid = StatusCode::BAD_REQUEST;
+        let session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let path = "/api/panel/terminal-slots/slot/subscription";
+        let admin = (AuthKind::Session, "admin");
+        for ((kind, role), query, field, body, expected) in [
+            ((AuthKind::Managed, "admin"), "", None, "", denied),
+            ((AuthKind::Integration, "admin"), "", None, "", denied),
+            ((AuthKind::Session, "user"), "", None, "", denied),
+            (
+                admin,
+                "",
+                Some(("origin", "https://other.test")),
+                "",
+                denied,
+            ),
+            (
+                admin,
+                "",
+                Some(("sec-fetch-site", "cross-site")),
+                "",
+                denied,
+            ),
+            ((AuthKind::Master, "admin"), "?", None, "", invalid),
+            (admin, "?beta=true", None, "", invalid),
+            (admin, "?slot=slot2", None, "", invalid),
+            (admin, "", Some(("x-session-id", session)), "", invalid),
+            (admin, "", Some(("x-conversation-id", session)), "", invalid),
+            (
+                admin,
+                "",
+                Some(("x-claude-code-session-id", session)),
+                "",
+                invalid,
+            ),
+            (admin, "", Some(("x-vm2api-pool", "other")), "", invalid),
+            (admin, "", Some(("content-length", "1")), "", invalid),
+            (
+                admin,
+                "",
+                Some(("transfer-encoding", "chunked")),
+                "",
+                invalid,
+            ),
+            (admin, "", None, "{}", invalid),
+        ] {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri(format!("{path}{query}"))
+                .header(header::HOST, "127.0.0.1:8787");
+            if let Some((field, value)) = field {
+                builder = builder.header(field, value);
+            }
+            let req = builder.body(Body::from(body)).unwrap();
+            let meta = RequestMeta {
+                method: "GET".to_owned(),
+                raw_url: format!("{path}{query}"),
+                path: path.to_owned(),
+                search: query.to_owned(),
+                headers: NodeHeaders::from_header_map(req.headers()),
+                remote_addr: Some("127.0.0.1".to_owned()),
+                encrypted: false,
+            };
+            let auth = AuthContext {
+                kind,
+                role: Some(role.to_owned()),
+                ..AuthContext::master()
+            };
+            let res = panel(State(state.clone()), Extension(auth), Extension(meta), req)
+                .await
+                .unwrap_err();
+            assert_eq!(res.status(), expected);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         }
     }
 
@@ -373,6 +467,7 @@ mod tests {
             ("POST", "/api/panel/terminal-slots/slot/login"),
             ("POST", "/api/panel/terminal-slots/slot/login/code"),
             ("POST", "/api/panel/terminal-slots/slot/login/cancel"),
+            ("GET", "/api/panel/terminal-slots/slot/subscription"),
             ("GET", "/api/panel/terminal-slots/slot/ws"),
         ] {
             let req = Request::builder()

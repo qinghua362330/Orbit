@@ -12,7 +12,7 @@ import {
 import { claudeTier } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { slotKernel } from './dataplane-contract'
-import { terminalRow } from './terminal-vm'
+import { terminalRow, terminalTierLabel, terminalTierTip } from './terminal-vm'
 import { useVmActions } from './vm-actions-context'
 import {
   quotaLevel,
@@ -47,27 +47,28 @@ export const RATE_FG: Record<HealthTone, string> = {
 
 /** 套餐徽章。等级是分类，用淡底，颜色留给状态。 */
 export function TierBadge({ vm }: { vm: Vm }) {
-  if (terminalRow(vm))
-    return (
-      <span className='ve-tier' title='未提供订阅信息'>
-        未识别
-      </span>
-    )
+  const terminal = terminalRow(vm)
   const plan = slotGeminiPlanLabel(vm)
   const byKey = vm.gemini
     ? vm.gemini.auth_method === 'api_key'
     : credTypeOf(vm) === 'apikey'
-  const label = byKey
-    ? 'API Key'
-    : vm.gemini
-      ? compactGeminiPlanBadge(plan)
-      : claudeTier(vm).label
+  const label = terminal
+    ? terminalTierLabel(vm)
+    : byKey
+      ? 'API Key'
+      : vm.gemini
+        ? compactGeminiPlanBadge(plan)
+        : claudeTier(vm).label
   if (!label || label === '—') return null
   const tone =
     tierVisual(vm).accent ??
     (/Max|Ultra/.test(label) ? 'max' : /Pro/.test(label) ? 'pro' : undefined)
   return (
-    <span className='ve-tier' data-tone={tone} title={plan ?? undefined}>
+    <span
+      className='ve-tier'
+      data-tone={tone}
+      title={terminal ? terminalTierTip(terminal) : (plan ?? undefined)}
+    >
       {label}
     </span>
   )

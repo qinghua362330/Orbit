@@ -20,6 +20,7 @@ import {
   type TerminalSlot,
   type useTerminalSlots,
 } from '@/features/vm/terminal-slots'
+import { subscriptionKey } from '@/features/vm/terminal-subscription'
 import { useWriteBusy } from '@/features/vm/vm-write-guard'
 import { OnboardSteps, Step } from './onboard-steps'
 
@@ -279,7 +280,11 @@ export function SelectedTerminalSteps({
     )
   const vm = rows[0]
   return (
-    <TerminalAccount key={vm.id + ':' + vm.state} vm={vm} onReset={onReset} />
+    <TerminalAccount
+      key={JSON.stringify(subscriptionKey(vm))}
+      vm={vm}
+      onReset={onReset}
+    />
   )
 }
 
