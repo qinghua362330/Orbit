@@ -1197,6 +1197,48 @@ class RelayReuse(Case):
         self.request(pool)
         self.assertEqual(self.spawn.call_count, 1)
 
+    def test_timeout_drains_already_sent_gets_before_replacement(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        sent = threading.Barrier(4)
+        peers = []
+
+        def delayed(conn):
+            peer = conn.proc.peer
+            with peer.makefile("rb") as src:
+                if src.readline().split()[:2] != [b"GET", b"/v1/models"]:
+                    raise AssertionError("not a warmup")
+                http.client.parse_headers(src)
+            peers.append(peer)
+            sent.wait(3)
+            # The request crossed the socket but there will be no reply.
+            return http.client.HTTPConnection.getresponse(conn)
+
+        wait_for = pool._available.wait_for
+
+        def expire(predicate, timeout):
+            return False if timeout == 4 else wait_for(predicate, timeout=timeout)
+
+        with patch.object(ce.RelayHTTP, "getresponse", new=delayed):
+            pool.prime(reply, ADMIN, threading.Event())
+            sent.wait(3)
+        self.assertEqual(len(pool._opening), 3)
+        with pool.response("POST", "/v1/messages", b"{}", {}) as active:
+            with patch.object(pool._available, "wait_for", side_effect=expire):
+                cold = pool._borrow(inference=True)
+            self.assertTrue(pool._abandon_prewarm)
+            self.assertFalse(pool._opening)
+            self.assertTrue(all(peer.fileno() == -1 for peer in peers))
+            self.assertEqual(active.read(), b"{}")
+            self.assertIsNone(cold.sock)
+            cold.close()
+        with pool._available:
+            self.assertTrue(wait_for(lambda: not pool._preparing, timeout=3))
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertEqual(self.methods, [b"GET", b"POST"])
+        self.request(pool)
+        self.assertEqual(self.spawn.call_count, 4)
+
     def test_spare_launch_cannot_hold_ready_or_use_a_retired_generation(self):
         for action in ("stop", "close", "replace"):
             with self.subTest(action=action):

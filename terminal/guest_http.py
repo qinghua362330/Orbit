@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import re
 import select
+import socket
 import threading
 import time
 from collections import deque
@@ -49,6 +50,7 @@ class GuestPool:
         self._available = threading.Condition(self._lock)
         self.short_get_wait = 0
         self._preparing = 0
+        self._opening = set()
         self._abandon_prewarm = False
         self._hot_reads = 0
         self._waiting = False
@@ -80,7 +82,7 @@ class GuestPool:
         # Retire the pool immediately; late returns will close rather than park.
         with self._edit_idle() as retired:
             self._closed = True
-            self._available.notify_all()
+            self._cancel_opening()
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -130,6 +132,7 @@ class GuestPool:
 
     def _shed_spares(self):
         with self._edit_idle() as retired:
+            self._cancel_opening()
             self._trim(retired)
             while len(self._idle) > 1:
                 retired.append(self._idle.popleft()[1])
@@ -140,6 +143,17 @@ class GuestPool:
                 end = min(end, time.monotonic() + IDLE_SECONDS)
                 self._idle[0] = end, conn, last_end
                 self._schedule(end)
+
+    def _cancel_opening(self):
+        # Only startup GETs own these sockets. A successful lease leaves this
+        # set under the same lock that publishes it to the next borrower.
+        self._abandon_prewarm = True
+        for conn in self._opening:
+            sock = conn.sock
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+        self._available.notify_all()
 
     def _expire(self, timer_id):
         with self._edit_idle() as retired:
@@ -182,9 +196,20 @@ class GuestPool:
                     or self._abandon_prewarm,
                     timeout=4,
                 ):
-                    self._abandon_prewarm = True
-                    self._available.notify_all()
+                    self._cancel_opening()
                 if self._closed:
+                    raise http.client.NotConnected()
+                self._trim(retired)
+            if not self._idle and self._abandon_prewarm and self._opening:
+                # Give each aborted relay back to the node before a cold
+                # replacement is admitted. Condition.wait releases the lock.
+                if (
+                    not self._available.wait_for(
+                        lambda: not self._opening or self._idle or self._closed,
+                        timeout=6,
+                    )
+                    or self._closed
+                ):
                     raise http.client.NotConnected()
                 self._trim(retired)
             while self._idle:
@@ -223,6 +248,11 @@ class GuestPool:
             earliest = self._trim(retired, parking=True)
             if self._closed or len(self._idle) >= MAX_IDLE:
                 return False
+            if conn in self._opening:
+                if self._abandon_prewarm:
+                    return False
+                self._opening.remove(conn)
+                self._available.notify_all()
             if self._idle:
                 # A superseded lease stays short, even if the newest socket is
                 # borrowed or closed before the next expiry timer fires.
@@ -274,7 +304,16 @@ class GuestPool:
         try:
             if conn.sock is None:
                 if prewarm is not None:
-                    conn.connect(prewarm=prewarm)
+                    # A slow host check has no child to drain. Register only
+                    # at the point where the relay is about to be spawned.
+                    def reserve():
+                        with self._available:
+                            if self._closed or self._abandon_prewarm or not prewarm():
+                                return False
+                            self._opening.add(conn)
+                            return True
+
+                    conn.connect(prewarm=reserve)
                 else:
                     conn.connect()
             elif (
@@ -331,4 +370,10 @@ class GuestPool:
                     self._hot_reads -= 1
                     self._available.notify()
             if conn is not None:
-                conn.close()
+                try:
+                    conn.close()
+                finally:
+                    if prewarm is not None:
+                        with self._available:
+                            self._opening.discard(conn)
+                            self._available.notify_all()
