@@ -12,8 +12,10 @@ import { api, ApiError } from '@/lib/api'
 import type { TerminalCommand } from './terminal-commands'
 import {
   discardTerminalQuota,
+  probeTerminalQuota,
   quotaKey,
   quotaLife,
+  terminalQuotaOptions,
   type TerminalQuota,
 } from './terminal-quota'
 import { TerminalQuotaCard } from './terminal-quota-card'
@@ -208,6 +210,112 @@ describe('列表中的套餐查询不触发额度探测', () => {
     }, [slots])
     return null
   }
+
+  it('显式探测确认退出，列表立即去掉套餐和可用标记，共享一次复核，忙时不重试', async () => {
+    let current!: Vm
+    function List() {
+      const { slots } = useTerminalInventory([], [slot])
+      useLayoutEffect(() => {
+        current = slots[0]
+      }, [slots])
+      return null
+    }
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === plan)
+        return reads().length === 1
+          ? { status: 'ok', subscription_type: 'max' }
+          : { status: 'busy' }
+      return { ...empty, stale: false, status: 'signed_out' }
+    })
+    await render(
+      <>
+        <List />
+        <Inventory />
+      </>
+    )
+    expect(terminalTierLabel(current)).toBe('Max')
+    await tick(10, () => void probeTerminalQuota(client, slot))
+    expect(terminalTierLabel(current)).toBe('未登录')
+    expect(current.verified_subscription).toBeUndefined()
+    expect(current.availability_state).toBe('unavailable')
+    expect(current.status).toBe('running')
+    await tick(31_000)
+    expect(reads()).toHaveLength(2)
+    expect(reads()[1][1]?.method).toBe('GET')
+    expect(posts()).toEqual([explicit])
+    expect(vi.mocked(api)).toHaveBeenCalledTimes(3)
+  })
+
+  it('只有晚于退出结论的有效额度才解除遮挡，旧缓存、未来或过期快照不触发复核', async () => {
+    const start = Date.now()
+    let snapshot = {
+      ...empty,
+      status: 'ok' as const,
+      stale: false,
+      checked_at_ms: start - 1,
+      five_hour: { used_percentage: 18, resets_at: null },
+    }
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === plan)
+        return reads().length === 1
+          ? { status: 'signed_out' }
+          : { status: 'ok', subscription_type: 'team', seat_tier: 'premium' }
+      return snapshot
+    })
+    labels.length = 0
+    await render(<Inventory />)
+    const sample = () =>
+      tick(5, () => {
+        void client.fetchQuery({
+          ...terminalQuotaOptions(slot, true),
+          staleTime: 0,
+        })
+      })
+    await sample()
+    snapshot = { ...snapshot, checked_at_ms: Date.now(), stale: true }
+    await sample()
+    snapshot = { ...snapshot, checked_at_ms: Date.now() + 60_000, stale: false }
+    await sample()
+    expect(reads()).toHaveLength(1)
+    expect(labels.at(-1)).toBe('未登录')
+    snapshot = { ...snapshot, checked_at_ms: Date.now() }
+    await sample()
+    expect(reads()).toHaveLength(2)
+    expect(labels.at(-1)).toBe('Team Premium')
+    expect(posts()).toHaveLength(0)
+    expect(vi.mocked(api)).toHaveBeenCalledTimes(6)
+  })
+
+  it('较新的套餐复核优先，相同退出快照不会在每次 GET 后重新覆盖它', async () => {
+    labels.length = 0
+    let confirm!: (data: unknown) => void
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === plan)
+        return reads().length === 1
+          ? { status: 'ok', subscription_type: 'pro' }
+          : new Promise((resolve) => {
+              confirm = resolve
+            })
+      return { ...empty, status: 'signed_out', stale: false }
+    })
+    await render(<Inventory />)
+    const sample = () =>
+      tick(5, () => {
+        void client.fetchQuery({
+          ...terminalQuotaOptions(slot, true),
+          staleTime: 0,
+        })
+      })
+    await sample()
+    expect(labels.at(-1)).toBe('未登录')
+    await tick(5, () => confirm({ status: 'ok', subscription_type: 'max' }))
+    expect(labels.at(-1)).toBe('Max')
+    await sample()
+    await sample()
+    expect(labels.at(-1)).toBe('Max')
+    expect(reads()).toHaveLength(2)
+    expect(posts()).toHaveLength(0)
+  })
 
   it('健康统计刷新失败时隐藏旧柱状图，保留套餐和额度，恢复后显示新读数', async () => {
     let current!: Vm

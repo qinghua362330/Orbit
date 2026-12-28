@@ -30,6 +30,7 @@ import type { TestChatResult } from './test-chat-types'
 
 type ProbeProps = {
   vm: TerminalSlot
+  active?: boolean
   protocol?: ProbeProtocol
   selections?: ProbeSelections
   onDraft?: (protocol: ProbeProtocol, dirty: boolean) => void
@@ -39,6 +40,7 @@ type ProbeProps = {
 
 export function TerminalProbeCard({
   vm,
+  active = true,
   protocol = 'messages',
   selections = {},
   onDraft,
@@ -69,6 +71,7 @@ export function TerminalProbeCard({
       <ProbeConversation
         key={vm.id + ':' + vm.mode + ':' + path + ':' + version}
         vm={vm}
+        active={active}
         protocol={path}
         selected={protocol === path}
         resume={protocolByPath(target?.path)?.[0] === path ? target : undefined}
@@ -82,6 +85,7 @@ export function TerminalProbeCard({
 
 function ProbeConversation({
   vm,
+  active,
   protocol,
   selected,
   resume,
@@ -137,7 +141,7 @@ function ProbeConversation({
       window.removeEventListener('pagehide', clear)
       document.removeEventListener('visibilitychange', hide)
     }
-  }, [allowTemporary, selected, vm.since])
+  }, [active, allowTemporary, selected, vm.since])
   useEffect(() => {
     if (selected && resume) input.current?.focus()
   }, [selected, resume])
@@ -310,7 +314,7 @@ function ProbeConversation({
           ) : null}
         </CardHeader>
         <CardContent className='space-y-3'>
-          {allowTemporary ? (
+          {active && allowTemporary ? (
             <label className='block space-y-1 text-xs'>
               <span>本槽临时 API Key（可选）</span>
               <Input

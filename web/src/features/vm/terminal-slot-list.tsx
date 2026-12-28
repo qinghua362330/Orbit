@@ -27,23 +27,15 @@ import {
 } from './terminal-commands'
 import { terminalManagement, type ManagementField } from './terminal-management'
 import { TerminalManagementDialog } from './terminal-management-dialog'
-import {
-  failedQuota,
-  probeTerminalQuota,
-  quotaKey,
-  terminalQuotaOptions,
-  canCheckQuota,
-} from './terminal-quota'
+import { probeTerminalQuota, quotaKey, canCheckQuota } from './terminal-quota'
+import { useTerminalReadings } from './terminal-readings'
 import {
   TerminalSlotDetails,
   type TerminalSection,
 } from './terminal-slot-details'
 import { TerminalSlotForm } from './terminal-slot-form'
 import { terminalListKey, type TerminalSlot } from './terminal-slots'
-import {
-  subscriptionKey,
-  terminalSubscriptionOptions,
-} from './terminal-subscription'
+import { subscriptionKey } from './terminal-subscription'
 import { terminalSummaryOptions } from './terminal-summary'
 import { policyKey } from './terminal-telemetry'
 import { terminalVm, terminalSelectionId } from './terminal-vm'
@@ -103,31 +95,21 @@ export function useTerminalInventory(
     combine: (results) =>
       results.map((r) => (r.isError || r.isPaused ? undefined : r.data)),
   })
-  const quotas = useQueries({
-    queries: (terminals ?? []).map((slot) =>
-      terminalQuotaOptions(
-        slot,
-        !shown && visible.has(terminalSelectionId(slot.id))
-      )
-    ),
-    combine: (results) =>
-      results.map((r) => (r.isError ? failedQuota(r.error, r.data) : r.data)),
-  })
   // Search and distribution must also see slots outside the current page.
   // The drawer observes the same query when open, including on direct links.
-  const subscriptions = useQueries({
-    queries: (terminals ?? []).map(terminalSubscriptionOptions),
-    combine: (results) => results.map((r) => r.data),
-  })
+  const readings = useTerminalReadings(
+    terminals ?? [],
+    (slot) => !shown && visible.has(terminalSelectionId(slot.id))
+  )
   const slots = useMemo(() => {
     if (!terminals?.length) return regular
     return [
       ...terminals.map((slot, i) =>
-        terminalVm(slot, data[i], quotas[i], subscriptions[i])
+        terminalVm(slot, data[i], readings[i].quota, readings[i].subscription)
       ),
       ...regular,
     ]
-  }, [regular, terminals, data, quotas, subscriptions])
+  }, [regular, terminals, data, readings])
   const act = useCallback<TerminalCommand>(
     (action, targets, done) => {
       const slot = targets[0]

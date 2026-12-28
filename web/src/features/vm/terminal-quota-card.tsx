@@ -22,7 +22,6 @@ import {
   quotaLife,
   quotaOnline,
   quotaProbeNotice,
-  signedOutQuota,
   terminalQuotaOptions,
   type TerminalQuota,
 } from './terminal-quota'
@@ -125,20 +124,20 @@ export function TerminalQuotaCard({
   slot,
   active = true,
   compact = false,
-  signedOut = false,
+  reading,
 }: {
   slot: TerminalSlot
   active?: boolean
   compact?: boolean
-  signedOut?: boolean
+  reading?: { quota?: TerminalQuota }
 }) {
   const client = useQueryClient()
   const enabled = active && canCheckQuota(slot)
   const now = useNow(30_000, enabled)
   const probing = useIsFetching({ queryKey: probeKey(slot), exact: true }) > 0
   const cached = useQuery(terminalQuotaOptions(slot, enabled && !probing))
-  const quota = signedOut
-    ? signedOutQuota
+  const quota = reading
+    ? reading.quota
     : cached.isError
       ? failedQuota(cached.error, cached.data)
       : cached.data

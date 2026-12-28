@@ -87,14 +87,50 @@ export function canReadSubscription(slot: TerminalSlot) {
   return slot.mode === 'native' && slot.state === 'ready'
 }
 
+// A list and an open drawer can observe the same conflict. Keep its single
+// recheck scoped to this exact query and boot, never to a persistent slot ID.
+const rechecked = new WeakMap<object, 'ok' | 'signed_out'>()
+export function verifyTerminalSubscription(
+  client: QueryClient,
+  slot: TerminalSlot,
+  status: 'ok' | 'signed_out'
+) {
+  if (!canReadSubscription(slot)) return
+  const queryKey = subscriptionKey(slot)
+  const query = client
+    .getQueryCache()
+    .find<TerminalSubscription>({ queryKey, exact: true })
+  if (!query?.isActive()) return
+  const current = query.state.data?.status
+  if (current === status) {
+    rechecked.delete(query)
+    return
+  }
+  if (
+    (current !== 'ok' && current !== 'signed_out') ||
+    query.state.fetchStatus !== 'idle' ||
+    rechecked.get(query) === status ||
+    !onlineManager.isOnline()
+  )
+    return
+  rechecked.set(query, status)
+  void client.refetchQueries(
+    { queryKey, exact: true, type: 'active' },
+    { cancelRefetch: false }
+  )
+}
+
 // Reset synchronously cancels the old login's read and clears the label.
 // Only mounted, enabled views of this exact boot will fetch a replacement.
 export function refreshTerminalSubscription(
   client: QueryClient,
   slot: TerminalSlot
 ) {
-  if (canReadSubscription(slot))
-    void client.resetQueries({ queryKey: subscriptionKey(slot), exact: true })
+  if (!canReadSubscription(slot)) return
+  const queryKey = subscriptionKey(slot)
+  const query = client.getQueryCache().find({ queryKey, exact: true })
+  if (query) rechecked.delete(query)
+  void client.resetQueries({ queryKey, exact: true })
 }
 
 export function terminalSubscriptionOptions(slot: TerminalSlot) {
@@ -130,11 +166,14 @@ export function terminalSubscriptionOptions(slot: TerminalSlot) {
     staleTime: 30_000,
     gcTime: 0,
     refetchIntervalInBackground: false,
-    refetchInterval: ({ state }) => {
+    refetchInterval: (query) => {
+      const { state } = query
       if (state.data?.status === 'ok') return 5 * 60_000
       // Up to two short follow-ups per fresh lookup. A new identity or a
       // manual refresh resets the query, including its update count.
-      return state.data?.status === 'busy' && state.dataUpdateCount < 3
+      return state.data?.status === 'busy' &&
+        state.dataUpdateCount < 3 &&
+        !rechecked.has(query)
         ? 10_000
         : false
     },

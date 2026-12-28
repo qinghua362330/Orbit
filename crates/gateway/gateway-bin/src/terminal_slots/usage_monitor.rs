@@ -48,14 +48,14 @@ impl Call {
 
 #[async_trait::async_trait]
 trait Controller: Sync {
-    async fn read(&self, slot: &ReadySlot, call: Call) -> Option<Vec<u8>>;
+    async fn read(&self, slot: &ReadySlot, call: Call) -> Option<(StatusCode, Vec<u8>)>;
 }
 
 struct Loopback;
 
 #[async_trait::async_trait]
 impl Controller for Loopback {
-    async fn read(&self, slot: &ReadySlot, call: Call) -> Option<Vec<u8>> {
+    async fn read(&self, slot: &ReadySlot, call: Call) -> Option<(StatusCode, Vec<u8>)> {
         let (method, path, body) = call.request(slot)?;
         let mut res = slot
             .worker
@@ -64,10 +64,13 @@ impl Controller for Loopback {
             .send(method, &path, "", None, body)
             .await
             .ok()?;
-        if res.status() != StatusCode::OK
-            || res
-                .content_length()
-                .is_some_and(|size| size > controls::MAX_REPLY as u64)
+        if res.status() != StatusCode::OK {
+            // Keep the status only. Never copy controller diagnostics.
+            return Some((res.status(), Vec::new()));
+        }
+        if res
+            .content_length()
+            .is_some_and(|size| size > controls::MAX_REPLY as u64)
         {
             return None;
         }
@@ -78,7 +81,7 @@ impl Controller for Loopback {
             }
             buf.extend_from_slice(&chunk);
         }
-        Some(buf)
+        Some((StatusCode::OK, buf))
     }
 }
 
@@ -154,12 +157,16 @@ impl Pass<'_> {
         if !eligible() {
             return Some(Outcome::Skip);
         }
-        let raw = self.controller.read(slot, Call::Runtime).await?;
+        let (StatusCode::OK, raw) = self.controller.read(slot, Call::Runtime).await? else {
+            return None;
+        };
         let row = controls::object::<Runtime>(&raw)?;
         if !row.eligible(slot) || !eligible() {
             return Some(Outcome::Skip);
         }
-        let raw = self.controller.read(slot, Call::Cached).await?;
+        let (StatusCode::OK, raw) = self.controller.read(slot, Call::Cached).await? else {
+            return None;
+        };
         let cached = controls::sanitized("quota", &raw)?;
         if !due(&cached, &slot.id, self.cfg, current_time_ms()) {
             return Some(if cached["status"] == "ok" {
@@ -173,7 +180,13 @@ impl Pass<'_> {
         }
         // The worker pins the generation, then the guest checks idle state
         // and first-party login immediately before the official get_usage.
-        let raw = self.controller.read(slot, Call::Refresh).await?;
+        let raw = match self.controller.read(slot, Call::Refresh).await? {
+            (StatusCode::OK, raw) => raw,
+            // A turn may have won the worker lease after the cached read.
+            // Skip this tick without increasing or clearing prior backoff.
+            (StatusCode::CONFLICT, _) => return Some(Outcome::Skip),
+            _ => return None,
+        };
         let value = controls::sanitized("quota", &raw)?;
         Some(match value["status"].as_str() {
             Some("ok") if !due(&value, &slot.id, self.cfg, current_time_ms()) => Outcome::Healthy,
@@ -357,6 +370,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Lock<Vec<Call>>,
+        rejection: Option<(Call, StatusCode)>,
         runtime: Option<Value>,
         cached: Option<Value>,
         latency: Duration,
@@ -367,8 +381,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Controller for Fake {
-        async fn read(&self, slot: &ReadySlot, call: Call) -> Option<Vec<u8>> {
+        async fn read(&self, slot: &ReadySlot, call: Call) -> Option<(StatusCode, Vec<u8>)> {
             self.calls.lock().push(call);
+            if let Some((action, status)) = self.rejection
+                && action == call
+            {
+                return Some((status, Vec::new()));
+            }
             let value = match call {
                 Call::Runtime => self.runtime.clone().unwrap_or_else(|| {
                     json!({
@@ -390,7 +409,7 @@ mod tests {
                     sample(current_time_ms())
                 }
             };
-            serde_json::to_vec(&value).ok()
+            Some((StatusCode::OK, serde_json::to_vec(&value).ok()?))
         }
     }
 
@@ -578,6 +597,47 @@ mod tests {
         fake.run(&monitor, &guard, &cfg).await;
         assert_eq!(fake.completed.load(Ordering::SeqCst), 5);
         assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_scheduled_refresh_conflicts_skip_without_changing_backoff() {
+        let guard = proxy_guard::ProxyGuard::default();
+        let _leader = inventory(&guard, 1).await;
+        let target = guard.quota_targets().pop().unwrap();
+        let cfg = config();
+        for (call, status, expected) in [
+            (Call::Refresh, StatusCode::CONFLICT, Outcome::Skip),
+            (Call::Runtime, StatusCode::CONFLICT, Outcome::Failed),
+            (Call::Cached, StatusCode::CONFLICT, Outcome::Failed),
+            (
+                Call::Refresh,
+                StatusCode::TOO_MANY_REQUESTS,
+                Outcome::Failed,
+            ),
+            (
+                Call::Refresh,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Outcome::Failed,
+            ),
+        ] {
+            let fake = Fake {
+                rejection: Some((call, status)),
+                ..Default::default()
+            };
+            let pass = Pass {
+                cfg: &cfg,
+                guard: &guard,
+                controller: &fake,
+                current: &|| true,
+            };
+            let (_, outcome) = pass.timed(target.clone()).await;
+            assert_eq!(outcome, expected, "{call:?} {status}");
+            let mut state = State::default();
+            state.record(&target, Outcome::Failed);
+            state.record(&target, outcome);
+            let delay = if expected == Outcome::Skip { 60 } else { 120 };
+            assert_eq!(state.failures[&target.id].delay, Duration::from_secs(delay));
+        }
     }
 
     #[tokio::test(start_paused = true)]

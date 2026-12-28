@@ -116,13 +116,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', fetchMock)
   root = createRoot(node('div') as unknown as HTMLDivElement)
   client.setQueryData(quotaKey(vm), { status: 'empty' })
-  await act(async () =>
-    root.render(
-      <QueryClientProvider client={client}>
-        <TerminalProbeCard vm={vm} />
-      </QueryClientProvider>
-    )
-  )
+  await showApi(true)
   await click('打开测试对话')
   await act(async () => ui.edit('合成消息'))
 })
@@ -141,6 +135,31 @@ async function click(text: string) {
   expect(button?.disabled).toBeFalsy()
   await act(async () => button?.onClick())
 }
+
+async function showApi(active: boolean) {
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <TerminalProbeCard vm={vm} active={active} />
+      </QueryClientProvider>
+    )
+  )
+}
+
+it('接口页保留挂载时，切走即清空未发送的临时 Key，保留对话草稿', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({}, { status: 404 }))
+  await click(sendLabel)
+  const field = keyField!
+  field.value = secret
+  await showApi(false)
+  expect(field.value).toBe('')
+  await showApi(true)
+  expect(keyField?.value).toBe('')
+  expect(ui.draft).toBe('合成消息')
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(client.getQueriesData({}))).not.toContain(secret)
+  expect(writes).not.toHaveBeenCalled()
+})
 
 it('404 后只用一次临时 Key，代理拒绝时保留草稿，成功后只失效额度 GET', async () => {
   expect(keyField).toBeUndefined()

@@ -44,6 +44,7 @@ import {
 import { TerminalProxyBinding } from './terminal-proxy-field'
 import { terminalQuotaBoundary } from './terminal-quota'
 import { TerminalQuotaCard } from './terminal-quota-card'
+import { useTerminalReadings } from './terminal-readings'
 import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
   terminalModes,
@@ -55,7 +56,6 @@ import {
 import {
   canReadSubscription,
   refreshTerminalSubscription,
-  terminalSubscriptionOptions,
 } from './terminal-subscription'
 import { TerminalTelemetryEditor } from './terminal-telemetry-editor'
 import { terminalVm } from './terminal-vm'
@@ -105,12 +105,12 @@ export function TerminalSlotDetails({
   const pendingLabel = protocolByPath(pending?.path)?.[1]
   const [selections, setSelections] = useState<ProbeSelections>({})
   const root = terminalPath(vm.id)
-  const subscription = useQuery(terminalSubscriptionOptions(vm))
+  const [reading] = useTerminalReadings([vm])
   const catalog = useQuery(terminalModelOptions(vm, tab === 'api'))
   const [choice, setChoice] = useState('')
-  const reading =
+  const readingModel =
     vm.mode === 'native' && vm.state === 'ready' && catalog.isPending
-  const { choices = [], preferred = reading ? '' : vm.model } =
+  const { choices = [], preferred = readingModel ? '' : vm.model } =
     catalog.data ?? {}
   const model = choices.includes(choice) ? choice : preferred
   function resume(target: ProbeTarget, discard = false) {
@@ -141,7 +141,7 @@ export function TerminalSlotDetails({
             <SheetTitle className='ve-ell text-lg'>{vm.name}</SheetTitle>
             {vm.mode === 'native' ? (
               <TierBadge
-                vm={terminalVm(vm, undefined, undefined, subscription.data)}
+                vm={terminalVm(vm, undefined, undefined, reading.subscription)}
               />
             ) : null}
             {canReadSubscription(vm) ? (
@@ -152,7 +152,7 @@ export function TerminalSlotDetails({
                 className='size-6'
                 aria-label='刷新套餐'
                 title='刷新套餐'
-                loading={subscription.isFetching}
+                loading={reading.fetching}
                 onClick={() => refreshTerminalSubscription(client, vm)}
               >
                 <RefreshCw className='size-3.5' />
@@ -233,7 +233,7 @@ export function TerminalSlotDetails({
                 <TerminalQuotaCard
                   slot={vm}
                   active={tab === 'usage'}
-                  signedOut={subscription.data?.status === 'signed_out'}
+                  reading={reading}
                 />
               </div>
             ) : null}
@@ -263,6 +263,7 @@ export function TerminalSlotDetails({
           >
             <TerminalApi
               vm={{ ...vm, model }}
+              active={tab === 'api'}
               models={catalog.data?.choices}
               modelError={catalog.isError}
               onModel={setChoice}
@@ -302,6 +303,7 @@ export function TerminalSlotDetails({
 
 export function TerminalApi({
   vm,
+  active = true,
   models,
   modelError,
   onModel,
@@ -316,6 +318,7 @@ export function TerminalApi({
   onReset,
 }: {
   vm: TerminalSlot
+  active?: boolean
   models?: string[]
   modelError?: boolean
   onModel?: (model: string) => void
@@ -407,6 +410,7 @@ export function TerminalApi({
       >
         <TerminalProbeCard
           vm={vm}
+          active={active}
           protocol={route}
           selections={selections}
           onDraft={onDraft}

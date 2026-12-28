@@ -236,6 +236,23 @@ describe('原生 Claude 套餐', () => {
     const html = detail()
     expect(html).toContain('未登录')
     expect(html).not.toMatch(/63%|37%/)
+    client.setQueryData(subscriptionKey(slot), signedOut, {
+      updatedAt: previous.checked_at_ms - 1,
+    })
+    const resumed = detail()
+    expect(resumed).toContain('63%')
+    expect(resumed).not.toContain('未登录')
+    client.setQueryData(subscriptionKey(slot), pro, {
+      updatedAt: previous.checked_at_ms - 1,
+    })
+    client.setQueryData(quotaKey(slot), {
+      status: 'signed_out',
+      stale: false,
+      signedOutAt: previous.checked_at_ms,
+    })
+    const loggedOut = detail()
+    expect(loggedOut).toContain('未登录')
+    expect(loggedOut).not.toContain('>Pro<')
     expect(read).not.toHaveBeenCalled()
   })
 

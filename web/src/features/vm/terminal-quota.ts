@@ -31,6 +31,8 @@ type QuotaWindow = { used_percentage: number; resets_at: number | null }
 export type TerminalQuota = {
   /** Local only. Ignore stale readings until the guest confirms this login. */
   needsIdentityCheck?: true
+  /** Local observation of a transition. Re-reading the guest cache is not a new logout. */
+  signedOutAt?: number
   status: keyof typeof quotaLabels
   checked_at_ms: number | null
   stale: boolean
@@ -290,6 +292,8 @@ function afterIdentityCheck(
   known: TerminalQuota | undefined,
   result: TerminalQuota
 ) {
+  if (result.status === 'signed_out' && !result.stale)
+    return { ...result, signedOutAt: known?.signedOutAt ?? Date.now() }
   if (
     known?.needsIdentityCheck &&
     result.status !== 'signed_out' &&
