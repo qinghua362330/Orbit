@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from archive import Archive
 from gateway import MAX_SESSIONS, Gateway, selectors
+from resident import ResidentPool
 from runtime import Failure
 from schema import Request, digest
 from test_gateway import ALMA_BASH, TOOL, A, B, assistant, result, user
@@ -71,6 +72,23 @@ class ArchiveTests(unittest.TestCase):
             self.g.claim(owner, req, sid)
         self.assertEqual(error.exception.code, code)
         return str(error.exception)
+
+    def test_waiting_turn_does_not_follow_a_login_change(self):
+        sid = self.finish("old account").id
+        self.restart()
+        pool = self.g.pool = ResidentPool()
+        with (
+            patch.object(pool, "has_room", side_effect=[False, True]),
+            patch.object(
+                pool.changed,
+                "wait",
+                side_effect=lambda _: self.g._refresh_signed_in_standby(),
+            ) as wait,
+        ):
+            self.blocked(request("continue"), sid=sid)
+        wait.assert_called_once()
+        self.assertFalse(self.g.running)
+        self.assertEqual(self.g.archive.lookup(OWNER, sid)["phase"], "ready")
 
     def test_affinity_disambiguates_matching_histories_after_restart(self):
         names = ("x-session-id", "x-conversation-id", "x-claude-code-session-id")
@@ -324,6 +342,102 @@ class ArchiveTests(unittest.TestCase):
         self.blocked(key, slot.id)
         self.blocked(request("next", history=history, system="new"))
         self.blocked(request("different turn", history=history, system="new"))
+
+    def test_import_guard_scopes_every_history_key_and_bound_echo(self):
+        slot = self.finish("seed")
+        store = self.g.archive
+        db = store.conn
+        req = request("changed settings", model="opus")
+        req.affinity = digest("label")
+        req.scope_digest = digest("scope")
+        req.echo_binding = digest("binding")
+        visible, signed, echo, miss = map(digest, ("visible", "signed", "echo", "miss"))
+        db.execute(
+            """UPDATE conversations SET phase='tool_timeout', visible_prefix=?,
+            latest_signed_prefix=?, scope_digest=?, affinity=? WHERE id=?""",
+            (visible, signed, req.scope_digest, req.affinity, slot.id),
+        )
+        db.execute(
+            "INSERT INTO history_echoes VALUES (?,?,?,?,?,?,?)",
+            (req.echo_binding, echo, slot.prefix, visible, signed, 1, slot.id),
+        )
+        keys = (
+            (slot.prefix, miss),
+            (miss, slot.prefix),
+            (miss, visible),
+            (signed, miss),
+            (echo, miss),
+        )
+        for pair in keys:
+            with self.subTest(pair=pair):
+                for label in (None, req.affinity):
+                    same = copy.copy(req)
+                    same.affinity = label
+                    with self.assertRaisesRegex(Failure, "Tool handoff") as error:
+                        store.check_import(OWNER, same, *pair)
+                    self.assertEqual(error.exception.code, 409)
+                store.check_import(OTHER, req, *pair)
+                for field, value in (
+                    ("scope_digest", None),
+                    ("scope_digest", miss),
+                    ("affinity", miss),
+                    ("path", "/v1/responses"),
+                ):
+                    other = copy.copy(req)
+                    setattr(other, field, value)
+                    store.check_import(OWNER, other, *pair)
+        for binding in (None, miss):
+            other = copy.copy(req)
+            other.echo_binding = binding
+            store.check_import(OWNER, other, echo, miss)
+        db.execute("UPDATE conversations SET affinity=NULL")
+        with self.assertRaisesRegex(Failure, "Tool handoff"):
+            store.check_import(OWNER, req, echo, miss)
+        db.execute("UPDATE conversations SET phase='ready'")
+        for pair in keys:
+            store.check_import(OWNER, req, *pair)
+
+    def test_import_guard_retains_error_order_across_matching_keys(self):
+        first = self.finish("first")
+        second = self.finish("second")
+        db = self.g.archive.conn
+        db.execute(
+            """UPDATE conversations SET prefix=?,visible_prefix=?,phase='tool_timeout'
+            WHERE id=?""",
+            ("0" * 64, digest("shared"), first.id),
+        )
+        db.execute(
+            "UPDATE conversations SET phase='turn_interrupted' WHERE id=?", (second.id,)
+        )
+        with self.assertRaisesRegex(Failure, "Tool handoff"):
+            self.g.archive.check_import(
+                OWNER, request("next"), second.prefix, digest("shared")
+            )
+
+    def test_import_miss_does_not_scan_unrelated_history(self):
+        store = self.g.archive
+        seed = self.finish("seed")
+        db = store.conn
+        db.execute(
+            """WITH RECURSIVE rows(n) AS (
+                VALUES (1) UNION ALL SELECT n+1 FROM rows WHERE n<1000
+            )
+            INSERT INTO conversations
+                (id,owner,version,phase,created,last_use,name,model,tokens,
+                 route,profile,prefix,turns,can_chat,resumes)
+            SELECT printf('00000000-0000-4000-8000-%012d',n),owner,version,phase,
+                   created,last_use,name,model,tokens,route,profile,printf('%064x',n),
+                   turns,can_chat,resumes
+            FROM rows CROSS JOIN conversations WHERE id=?""",
+            (seed.id,),
+        )
+        # Budget VM instructions instead of wall time or SQLite plan wording.
+        # An indexed miss needs only a few hundred even in a large archive.
+        db.set_progress_handler(lambda: 1, 2000)
+        try:
+            store.check_import(OWNER, request("next"), digest("x"), digest("y"))
+        finally:
+            db.set_progress_handler(None, 0)
 
     def test_retry_cannot_bypass_reservation_via_a_different_profile_or_label(self):
         self.g.mode = "live"

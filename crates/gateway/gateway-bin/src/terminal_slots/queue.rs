@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -167,6 +167,7 @@ fn session_key(headers: &HeaderMap, key: &ApiKeyAuthRecord) -> Reply<Option<Sess
 #[derive(Default)]
 struct State {
     key_limit: u32,
+    limit_revision: u64,
     running: u32,
     sessions: HashMap<SessionKey, u32>,
     waiting: VecDeque<(u64, Option<SessionKey>)>,
@@ -186,6 +187,9 @@ impl State {
 
     fn update_limit(&mut self, key_limit: u32, changed: &Notify) {
         let before = self.limit();
+        if self.key_limit != key_limit {
+            self.limit_revision = self.limit_revision.wrapping_add(1);
+        }
         self.key_limit = key_limit;
         if self.limit() > before && !self.waiting.is_empty() {
             changed.notify_waiters();
@@ -205,6 +209,44 @@ impl State {
             .map(|(id, _)| *id)
     }
 
+    // Give each free position to one of the earliest independent turns.
+    // Each ticket remains in the FIFO during its own read-only auth check.
+    // A slow check therefore occupies only its position, and a duplicate
+    // label cannot consume a second one. Anonymous turns are independent.
+    fn eligible(&self, ticket: u64) -> bool {
+        let free = self.limit().saturating_sub(self.running) as usize;
+        if free == 0 {
+            return false;
+        }
+        let mut selected = [None; GUEST_LIMIT as usize];
+        let mut count = 0;
+        for &(id, session) in &self.waiting {
+            if session.is_some()
+                && (!self.available(session) || selected[..count].contains(&session))
+            {
+                continue;
+            }
+            if id == ticket {
+                return true;
+            }
+            selected[count] = session;
+            count += 1;
+            if count == free {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn waiting_session(&self) -> usize {
+        let mut earlier = HashSet::new();
+        self.waiting
+            .iter()
+            .filter_map(|(_, session)| *session)
+            .filter(|id| self.sessions.contains_key(id) || !earlier.insert(*id))
+            .count()
+    }
+
     fn claim(&mut self, queue: &Arc<Queue>, session: Option<SessionKey>) -> Permit {
         self.running += 1;
         if let Some(id) = session {
@@ -214,6 +256,7 @@ impl State {
             queue: queue.clone(),
             session,
             bound: None,
+            waited: None,
         }
     }
 }
@@ -223,6 +266,7 @@ pub(crate) struct Permit {
     queue: Arc<Queue>,
     session: Option<SessionKey>,
     bound: Option<SessionKey>,
+    pub(super) waited: Option<Duration>,
 }
 
 impl Permit {
@@ -316,7 +360,8 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
     // Take a fresh policy per admission. Already queued turns retain their
     // own deadline and FIFO position across a settings reload.
     let settings = queue.settings(slot, configured).await;
-    let end = Instant::now() + settings.timeout;
+    let started = Instant::now();
+    let end = started + settings.timeout;
     let end = deadline.map_or(end, |d| d.min(end));
     let mut pending = {
         let mut state = queue.state.lock();
@@ -348,10 +393,16 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
             let changed = queue.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if queue.state.lock().first_ready() != Some(pending.ticket) {
+            let revision = {
+                let state = queue.state.lock();
+                state
+                    .eligible(pending.ticket)
+                    .then_some(state.limit_revision)
+            };
+            let Some(revision) = revision else {
                 changed.await;
                 continue;
-            }
+            };
             // Keep the ticket in place while rechecking the original token.
             // This repeats only the read-only preflight, never RPM or dispatch.
             let fresh = refresh().await?;
@@ -364,12 +415,17 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
                 ));
             }
             let mut state = queue.state.lock();
+            // Another concurrent check or a settings update may have lowered
+            // the limit. A stale result must never restore the former limit.
+            if state.limit_revision != revision {
+                continue;
+            }
             state.update_limit(fresh.max_concurrency.unwrap_or(0), &queue.changed);
-            // A limit change or another session becoming idle can move the
-            // eligible head while the credential check is in progress.
-            if state.first_ready() == Some(pending.ticket) {
+            if state.eligible(pending.ticket) {
                 state.waiting.retain(|(n, _)| *n != pending.ticket);
-                return Ok((fresh, state.claim(&queue, session)));
+                let mut permit = state.claim(&queue, session);
+                permit.waited = Some(started.elapsed());
+                return Ok((fresh, permit));
             }
         }
     };
@@ -392,6 +448,7 @@ pub(super) async fn snapshot(slot: &str, key_limit: u32, configured: Option<Sett
     json!({
         "running": state.running,
         "waiting": state.waiting.len(),
+        "waiting_session": state.waiting_session(),
         "limit": state.limit(),
         "key_limit": state.key_limit,
         "capacity": settings.capacity,

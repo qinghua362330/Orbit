@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mock_model
+import resident
 import runtime
 from demo_files import pdf
 from gateway import Gateway, Handler, selectors, start_gateway
@@ -65,6 +66,42 @@ class OfflineHistoryCase(unittest.TestCase):
         req.chat = False
         req.previous_id = req.response_id = None
         return req
+
+
+class PoolAdmissionTests(OfflineHistoryCase):
+    def test_no_durable_intent_or_interruption_when_previous_pid_cannot_drain(self):
+        req = self.messages_request([user("first")])
+        slot = self.g.claim(self.owner, req)
+        self.g.keep(slot, req, self.reply(1))
+        sid = slot.id
+        self.restart()
+        self.g.pool = resident.ResidentPool()
+        before = dict(self.g.archive.lookup(self.owner, sid))
+        req = self.messages_request([user("next")])
+        with (
+            patch.object(self.g.pool, "has_room", return_value=False),
+            patch.object(resident, "DRAIN_TIMEOUT", 0),
+            self.assertRaises(Failure) as blocked,
+        ):
+            self.g.claim(self.owner, req, sid)
+        self.assertEqual(blocked.exception.code, 503)
+        self.assertEqual(dict(self.g.archive.lookup(self.owner, sid)), before)
+        self.assertFalse(self.g.running)
+        original = self.g.claim(self.owner, req, sid)
+        self.assertEqual(original.id, sid)
+        self.g.keep(original, req, self.reply(2))
+        self.assertEqual(self.g.archive.lookup(self.owner, sid)["turns"], 2)
+
+    def test_delayed_standby_cannot_cross_account_change(self):
+        self.g.pool = resident.ResidentPool()
+        epoch = self.g.login_epoch
+        self.g._refresh_signed_in_standby()
+        self.assertIsNone(
+            self.g.prepare_session(
+                self.owner, {"auto_claim": True}, standby=True, standby_epoch=epoch
+            )
+        )
+        self.assertFalse(self.g.running or self.g.saved)
 
 
 class ThoughtHistoryTests(OfflineHistoryCase):
@@ -481,7 +518,7 @@ class RecoveryTests(unittest.TestCase):
                 self.sid = response.getheader("x-session-id")
                 self.receipt = response.getheader("x-request-id")
                 self.history_mode = response.getheader("x-orbit-history")
-                if status == 409:
+                if status in (409, 410):
                     self.assertEqual(response.getheader("x-should-retry"), "false")
                 return (
                     raw
@@ -1018,6 +1055,33 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("lookup", text_of(resumed))
         self.assertEqual(self.calls.call_count, 3)
 
+    def test_alma_timeout_before_service_tick_matches_post_restart_behavior(self):
+        history, call = self.alma_bash_request()
+        old = self.sid
+        fresh = [
+            *result(call["id"], "PAGE-RECEIPT")["content"],
+            {
+                "type": "text",
+                "text": (
+                    "[Context: <reminder>Authoritative Local DateTime: sample</reminder>"
+                    " THREAD ID - Your current thread ID is: test.]"
+                    "\n[Message sent-at: sample]"
+                ),
+            },
+            {"type": "text", "text": "Continue without executing it again"},
+        ]
+        with (
+            patch.object(self.g, "service_actions", return_value=None),
+            patch.object(runtime.Slot, "deliver", side_effect=AssertionError),
+        ):
+            with self.g.lock:
+                self.g.saved[old].deadline = 0
+            self.send(fresh, history=history, tools=[ALMA_BASH])
+            self.assertNotEqual(self.sid, old)
+            self.assertEqual(self.history_mode, "imported")
+            self.send(fresh, history=history, tools=[ALMA_BASH], status=409)
+        self.assertEqual(self.calls.call_count, 1)
+
     def test_alma_new_turn_after_tool_timeout_seeds_results_without_redelivery(self):
         history, call = self.alma_bash_request()
         tools = [ALMA_BASH]
@@ -1046,8 +1110,12 @@ class RecoveryTests(unittest.TestCase):
             "type": "text",
             "text": "<system-reminder>continue</system-reminder>",
         }
+        expired = self.send(returned, history=history, tools=tools, status=410)
+        self.assertEqual(expired["error"]["type"], "invalid_request_error")
+        self.assertIn("expired", expired["error"]["message"])
+        with patch.dict(returned[0], tool_use_id="toolu_other"):
+            self.send(returned, history=history, tools=tools, status=409)
         for invalid in (
-            returned,
             [*returned, reminder],
             [*returned, question],
             [*returned, context, reminder],
@@ -1213,6 +1281,12 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("event: error", data)
         self.assertNotIn("input_json_delta", data)
         self.assertNotIn("tool_use", data)
+        receipt = self.receipt
+        (entry,) = self.call("usage?request_id=" + receipt)["recent"]
+        self.assertEqual(entry["request_id"], receipt)
+        self.assertEqual(entry["status"], "error")
+        self.assertGreater(entry["input_tokens"], 0)
+        self.assertGreater(entry["output_tokens"], 0)
         self.restart()
         self.assertEqual(self.call("sessions")["data"][0]["reason"], "tool_interrupted")
         self.assertEqual(self.calls.call_count, 1)
@@ -1248,6 +1322,7 @@ class RecoveryTests(unittest.TestCase):
         )
 
     def test_standby_does_not_count_as_history_or_inference(self):
+        self.enterContext(patch.object(resident, "available_mib", return_value=1500))
         self.g.enable_resident(digest(A))
         self.g.refill.result(timeout=20)
         self.assertEqual(self.call("sessions?view=history")["total"], 0)
@@ -1259,7 +1334,9 @@ class RecoveryTests(unittest.TestCase):
         self.g.refill.result(timeout=20)
         overview = self.call("overview")
         self.assertEqual(overview["history"]["total"], 1)
-        self.assertEqual(sum(x["standby"] for x in overview["sessions"]), 2)
+        self.assertEqual(
+            sum(x["standby"] for x in overview["sessions"]), resident.TURNS
+        )
         self.assertEqual(self.calls.call_count, 1)
         self.assertIn(
             "worker", text_of(self.send("history?", sid=sid, max_tokens=4096))

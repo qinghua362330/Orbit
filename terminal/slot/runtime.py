@@ -95,6 +95,16 @@ def upstream(msg):
     return Failure(502, msg)
 
 
+def _tool_input(block, args):
+    if args:
+        try:
+            block["input"] = json.loads(args, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            raise upstream("Invalid tool input JSON") from None
+    if not isinstance(block["input"], dict):
+        raise upstream("Tool input must be a JSON object")
+
+
 def remaining(deadline):
     n = deadline - time.monotonic()
     if n <= 0:
@@ -154,6 +164,7 @@ class Slot:
         self.id = str(uuid.uuid4())
         self.terminal = None
         self.cli_idle = False
+        self.discard_cli = False
         self.discovered_models = ()
         self.pending = {}
         self.pending_echo = None
@@ -227,7 +238,8 @@ class Slot:
         policy = None if base_url or deepseek_key else privacy.launch_policy()
         if self.terminal:
             if (
-                self.terminal.process.poll() is None
+                not self.discard_cli
+                and self.terminal.process.poll() is None
                 and req.tokens == self.process_tokens
                 and req.profile == self.process_profile
                 and policy == self.process_privacy
@@ -383,6 +395,7 @@ class Slot:
             except IntegrityError:
                 raise Failure(503, "Claude Code integrity check failed") from None
             self.cli_idle = False
+            self.discard_cli = False
             self.process_tokens = req.tokens
             self.process_profile = req.profile
             self.process_privacy = policy
@@ -492,7 +505,14 @@ class Slot:
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
             while True:
-                if not sel.select(remaining(self.deadline)):
+                wait = remaining(self.deadline)
+                if self.discard_cli:
+                    # An unexpected callback can block the CLI before its
+                    # result frame. Do not wait out the entire tool deadline.
+                    self._check_unclaimed_tools()
+                    if not sel.select(min(wait, 0.1)):
+                        continue
+                elif not sel.select(wait):
                     raise Failure(504, "CLI response timed out")
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
@@ -597,31 +617,61 @@ class Slot:
         if self.archive and not self.version:
             self.archive.remove_workspace(self.owner, self.id)
 
-    def receipt(self, calls, deadline):
+    def _check_unclaimed_tools(self):
+        folder = getattr(self, "folder", None)
+        try:
+            if not self.pending and (
+                folder is None or not any(p.suffix == ".call" for p in folder.iterdir())
+            ):
+                return
+        except OSError:
+            pass
+        self.interruption = "tool_interrupted"
+        raise upstream("Unexpected MCP callback after a non-tool stop")
+
+    def receipt(self, calls, deadline, *, check_batch=False):
         # The CLI may dispatch MCP calls serially even for one multi-tool message.
         while time.monotonic() < deadline:
+            # Validate the entire batch already present before accepting its
+            # first call. Further serial calls are checked during delivery.
+            arrived = {}
             for path in self.folder.glob("*.call"):
                 payload = json.loads(path.read_text(encoding="utf8"))
                 identity = payload["id"]
-                if identity not in calls:
+                if identity not in calls or identity in arrived:
                     raise upstream("Unexpected MCP receipt")
-                block = calls.pop(identity)
+                block = calls[identity]
                 if (
                     payload["name"] != bridge_name(block["name"])
                     or payload["input"] != block["input"]
                 ):
                     raise upstream("MCP arguments changed")
+                arrived[identity] = path
+                if not check_batch:
+                    break
+            if arrived:
+                identity, path = next(iter(arrived.items()))
+                block = calls.pop(identity)
                 path.rename(path.with_suffix(".accepted"))
                 return block["id"], path.with_suffix(".reply")
             time.sleep(0.004)
         raise upstream("MCP confirmation missing")
 
     def capture(self, calls):
-        self.outstanding = dict(calls)
+        outstanding = dict(calls)
+        try:
+            first = self.receipt(outstanding, time.monotonic() + 10, check_batch=True)
+        except Exception:
+            self.interruption = "tool_interrupted"
+            self.discard_cli = True
+            raise
+        self.first = first
+        self.outstanding = outstanding
         self.pending = dict.fromkeys(b["id"] for b in calls.values())
-        self.first = self.receipt(self.outstanding, time.monotonic() + 10)
 
     def deliver(self, results):
+        if not self.pending or results.keys() != self.pending.keys():
+            raise Failure(409, "Missing or mismatched tool results")
         receipt = self.first
         deadline = time.monotonic() + 30
         while True:
@@ -633,12 +683,14 @@ class Slot:
         self.pending.clear()
 
     def turn(self, req, emit):
+        self.discard_cli = False
         if req.live_results:
             self.configure_turn(req, followup=req.prompt)
             self.deliver(req.live_results)
         self.mark("dispatch_ms")
         ends = time.monotonic() + TURN_MAX_SECONDS
         calls = {}
+        drafts = []
         deferred = []
 
         def text_event(event):
@@ -706,6 +758,8 @@ class Slot:
                     }
                 )
             elif kind == "content_block_start":
+                if current is not None:
+                    raise upstream("Missing content block stop")
                 raw = e["content_block"]
                 if self.first_block_kind is None:
                     self.mark("first_block_ms")
@@ -731,6 +785,8 @@ class Slot:
                         not raw["name"].startswith(PREFIX)
                         or name not in req.tools
                         or name not in req.allowed_tools
+                        or not isinstance(raw.get("id"), str)
+                        or not raw["id"]
                         or raw["id"] in calls
                     ):
                         raise upstream("Unexpected tool requested")
@@ -798,26 +854,13 @@ class Slot:
                 else:
                     raise upstream("Unexpected content delta from CLI")
             elif kind == "content_block_stop" and current:
-                if current["type"] in ("tool_use", "server_tool_use"):
-                    if args:
-                        try:
-                            current["input"] = json.loads(
-                                args, parse_constant=_reject_constant
-                            )
-                        except (ValueError, RecursionError):
-                            raise upstream("Invalid tool input JSON") from None
-                    if not isinstance(current["input"], dict):
-                        raise upstream("Tool input must be a JSON object")
-                    contract = req.strict.get(current.get("name"))
-                    if (
-                        current["type"] == "tool_use"
-                        and contract
-                        and not contracts.matches(contract, current["input"])
-                    ):
-                        raise upstream(
-                            "Tool input did not match the requested strict schema"
-                        )
-                if current["type"] != "tool_use":
+                if current["type"] == "tool_use":
+                    # A client tool can be truncated or refused. Wait for
+                    # the final stop and usage before parsing its arguments.
+                    drafts.append((current, args))
+                else:
+                    if current["type"] == "server_tool_use":
+                        _tool_input(current, args)
                     text_event({"type": kind, "index": index})
                 msg["content"].append(current)
                 current = None
@@ -825,7 +868,7 @@ class Slot:
                 msg.update(_public_fields(e, _MESSAGE_FIELDS))
                 msg.update(_public_fields(e["delta"], _MESSAGE_FIELDS))
                 usage_details.update(_public_fields(e.get("usage", {}), _USAGE_DETAILS))
-                reason = e["delta"].get("stop_reason") or reason
+                stop = e["delta"].get("stop_reason")
                 msg["stop_sequence"] = e["delta"].get(
                     "stop_sequence", msg["stop_sequence"]
                 )
@@ -850,8 +893,29 @@ class Slot:
                     ):
                         self.meter_usage[k] = value
                 msg["usage"] = {**self.meter_usage, **usage_details}
+                if reason and stop and reason != stop:
+                    raise upstream("Conflicting model stop reasons")
+                reason = stop or reason
             elif kind == "message_stop":
                 break
+        stopped = reason in ("refusal", "max_tokens")
+        suppressed = stopped and bool(calls)
+        if suppressed:
+            # These are not handoffs. A final tool draft may even lack its
+            # block stop. Preserve every other block and its public SSE index.
+            if current and current["type"] != "tool_use":
+                raise upstream("Incomplete model response")
+            current = None
+            retained = []
+            indices = {}
+            for i, block in enumerate(msg["content"]):
+                if block["type"] != "tool_use":
+                    indices[i] = len(retained)
+                    retained.append(block)
+            msg["content"] = retained
+            for event in deferred:
+                event["index"] = indices[event["index"]]
+            calls.clear()
         if not msg or not reason or current or bool(calls) != (reason == "tool_use"):
             raise upstream("Incomplete model response")
         names = [b["name"] for b in calls.values()] + hosted
@@ -873,6 +937,13 @@ class Slot:
             if not contracts.matches(req.contract, value):
                 raise upstream("Model output did not match the requested JSON schema")
         if calls:
+            for block, args in drafts:
+                _tool_input(block, args)
+                contract = req.strict.get(block["name"])
+                if contract and not contracts.matches(contract, block["input"]):
+                    raise upstream(
+                        "Tool input did not match the requested strict schema"
+                    )
             self.capture(calls)
             for i, b in enumerate(msg["content"]):
                 if b["type"] == "tool_use":
@@ -896,12 +967,20 @@ class Slot:
                         }
                     )
                     deferred.append({"type": "content_block_stop", "index": i})
-            for event in sorted(deferred, key=lambda e: e["index"]):
-                emit(event)
         else:
+            if stopped and req.tools:
+                # A stray callback can also arrive without a public draft.
+                # Require a clean CLI result before allowing any reuse.
+                self.discard_cli = True
+                self._check_unclaimed_tools()
             if next(self.events)["type"] != "cli_end":
                 raise upstream("Unexpected follow-up turn")
+            if self.discard_cli:
+                self._check_unclaimed_tools()
+                self.discard_cli = suppressed
             self.cli_idle = True
-            self.warm_until = time.monotonic() + 120
+            self.warm_until = 0 if self.discard_cli else time.monotonic() + 120
+        for event in sorted(deferred, key=lambda e: e["index"]):
+            emit(event)
         msg["stop_reason"] = reason
         return msg

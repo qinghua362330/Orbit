@@ -101,7 +101,8 @@ async fn one_writer_per_session_is_scoped_to_its_slot_and_does_not_block_others(
     assert_eq!(stats["running"], 2);
     assert_eq!(stats["waiting"], 2);
     assert!(stats.as_object().unwrap().values().all(|n| n.is_u64()));
-    assert_eq!(stats.as_object().unwrap().len(), 9);
+    assert_eq!(stats.as_object().unwrap().len(), 10);
+    assert_eq!(stats["waiting_session"], 2);
     drop(current);
     assert!(poll!(&mut later).is_pending());
     let next = same.await.unwrap();
@@ -110,6 +111,93 @@ async fn one_writer_per_session_is_scoped_to_its_slot_and_does_not_block_others(
     drop(later.await.unwrap());
     drop((other, independent));
     assert_eq!(snapshot(id, 3, None).await["waiting"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_checks_reserve_the_earliest_independent_positions() {
+    let id = "slot9931";
+    let mut busy = Vec::new();
+    for _ in 0..4 {
+        let active = turn(id, 4, None).await.unwrap();
+        assert!(active.waited.is_none());
+        busy.push(active);
+    }
+    let request = parts(Some(FIRST));
+    let allow = Notify::new();
+    let mut slow = Box::pin(admit(key(id, 4), &request, PROTO, None, None, || async {
+        allow.notified().await;
+        Ok(key(id, 4))
+    }));
+    let mut duplicate = Box::pin(turn(id, 4, Some(FIRST)));
+    let mut others: Vec<_> = (0..4).map(|_| Box::pin(turn(id, 4, None))).collect();
+    assert!(poll!(&mut slow).is_pending());
+    assert!(poll!(&mut duplicate).is_pending());
+    for later in &mut others {
+        assert!(poll!(later).is_pending());
+    }
+    drop(busy);
+    assert!(poll!(&mut slow).is_pending());
+    tokio::time::advance(Duration::from_millis(80)).await;
+    assert_eq!(snapshot(id, 4, None).await["waiting_session"], 1);
+    let mut tail = others.pop().unwrap();
+    assert!(poll!(&mut tail).is_pending());
+    let mut admitted = Vec::new();
+    for later in others {
+        let permit = poll!(later).map(Result::unwrap);
+        let std::task::Poll::Ready(permit) = permit else {
+            panic!("an independent turn was blocked by a slow auth read");
+        };
+        assert_eq!(permit.waited, Some(Duration::from_millis(80)));
+        admitted.push(permit);
+    }
+    assert!(poll!(&mut tail).is_pending());
+    assert!(poll!(&mut duplicate).is_pending());
+    allow.notify_one();
+    let (_, first) = slow.await.unwrap();
+    assert_eq!(snapshot(id, 4, None).await["running"], 4);
+    assert!(poll!(&mut duplicate).is_pending());
+    drop(first);
+    assert!(poll!(&mut tail).is_pending());
+    drop(duplicate.await.unwrap());
+    drop(tail.await.unwrap());
+    drop(admitted);
+    assert_eq!(snapshot(id, 4, None).await["running"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_checks_cannot_restore_a_stale_higher_limit() {
+    let id = "slot9932";
+    let a = turn(id, 2, None).await.unwrap();
+    let b = turn(id, 2, None).await.unwrap();
+    let request = parts(None);
+    let mut lower = Box::pin(admit(key(id, 2), &request, PROTO, None, None, || {
+        ready(Ok(key(id, 1)))
+    }));
+    let reads = std::cell::Cell::new(0);
+    let allow = Notify::new();
+    let mut stale = Box::pin(admit(key(id, 2), &request, PROTO, None, None, || async {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            allow.notified().await;
+            Ok(key(id, 2))
+        } else {
+            Ok(key(id, 1))
+        }
+    }));
+    assert!(poll!(&mut lower).is_pending());
+    assert!(poll!(&mut stale).is_pending());
+    drop((a, b));
+    assert!(poll!(&mut stale).is_pending());
+    assert_eq!(reads.get(), 1);
+    let first = lower.await.unwrap();
+    allow.notify_one();
+    assert!(poll!(&mut stale).is_pending());
+    assert_eq!(for_slot(id).state.lock().limit(), 1);
+    drop(first);
+    let (fresh, last) = stale.await.unwrap();
+    assert_eq!(reads.get(), 2);
+    assert_eq!(fresh.max_concurrency, Some(1));
+    drop(last);
 }
 
 #[tokio::test(start_paused = true)]

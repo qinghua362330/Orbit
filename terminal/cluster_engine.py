@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 import weakref
+from concurrent.futures import Future
 from pathlib import Path
 
 import fleet
@@ -33,6 +34,7 @@ DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 FIRST = 5000
 BINARY = "/usr/local/bin/orbit-guest"
 LIMITS = {"2g", "3g", "4g", "8g", "16g"}
+ENGINE_READ_SECONDS = 22
 
 
 class EngineError(OSError):
@@ -157,7 +159,7 @@ class Engine:
         sock = bridge(self.base, self.node)
         return [DOCKER, "--host", "unix://" + str(sock), *args]
 
-    def read(self, *args, timeout=22, missing=False):
+    def read(self, *args, timeout=ENGINE_READ_SECONDS, missing=False):
         p = subprocess.run(
             self.cmd(*args),
             stdin=subprocess.DEVNULL,
@@ -277,9 +279,54 @@ class Guest:
         self.active = self.folder / f"{i}.active"
         self.stamp = self.folder / f"{i}.volume"
         self.cid = None
+        self._relay_lock = threading.Lock()
+        self._relay_check = None
+        self._publication = 0
 
     def check_host(self):
         ensure(self.engine.identifier() == self.engine_id)
+
+    def _set_cid(self, cid):
+        with self._relay_lock:
+            self.cid = cid
+            self._publication += 1
+            self._relay_check = None
+
+    def relay_target(self):
+        engine = self.engine
+        return (
+            self.cid,
+            engine,
+            self.engine_id,
+            engine.node,
+            engine.base,
+            self._publication,
+        )
+
+    def check_relay_host(self, target):
+        # Only overlapping cold relays share the probe. Lifecycle checks and
+        # PTY attachment still perform their own independent check_host().
+        with self._relay_lock:
+            ensure(self.relay_target() == target)
+            check = self._relay_check
+            leader = check is None or check[0] != target
+            if leader:
+                check = self._relay_check = (target, Future())
+        _, done = check
+        if leader:
+            passed = False
+            try:
+                self.check_host()
+                passed = True
+            finally:
+                with self._relay_lock:
+                    if self._relay_check is check:
+                        self._relay_check = None
+                # Give waiters only a verdict, never tracebacks or Docker output.
+                done.set_result(passed)
+        else:
+            ensure(done.result(timeout=ENGINE_READ_SECONDS))
+        ensure(self.relay_target() == target)
 
     def current(self):
         cid = self.engine.read(
@@ -510,10 +557,10 @@ class Guest:
         # Keep the candidate private until every check and the atomic write
         # has succeeded. Failed attestation must not even expose a relay ID.
         write_private(self.live, json.dumps([self.tag, cid]))
-        self.cid = cid
+        self._set_cid(cid)
 
     def unpublish(self):
-        self.cid = None
+        self._set_cid(None)
         write_private(self.live, "")
 
 
@@ -524,20 +571,20 @@ class RelayHTTP(http.client.HTTPConnection):
         super().__init__("127.0.0.1", 8787, timeout=guest_http.CONNECT_SECONDS)
         self.auto_open = False
         self.guest = guest
-        self.cid = guest.cid
+        self.target = guest.relay_target()
+        self.cid, self.engine = self.target[:2]
         self.proc = None
 
     def connect(self):
         ensure(self.cid and CONTAINER.fullmatch(self.cid))
-        # Recheck the daemon on each new socket, never on hot pooled requests.
-        # A slow check may race a restart, so keep the original generation's ID.
-        self.guest.check_host()
-        ensure(self.guest.cid == self.cid)
+        self.guest.check_relay_host(self.target)
+        cmd = self.engine.cmd("exec", "-i", self.cid, BINARY, "relay")
         parent, child = socket.socketpair()
         try:
             with child:
+                ensure(self.guest.relay_target() == self.target)
                 self.proc = subprocess.Popen(
-                    self.guest.engine.cmd("exec", "-i", self.cid, BINARY, "relay"),
+                    cmd,
                     env=ENV,
                     stdin=child,
                     stdout=child,
@@ -546,9 +593,11 @@ class RelayHTTP(http.client.HTTPConnection):
                     start_new_session=True,
                 )
             parent.settimeout(35)
+            ensure(self.guest.relay_target() == self.target)
             self.sock = parent
         except BaseException:
             parent.close()
+            self.close()
             raise
 
     def close(self):
@@ -571,9 +620,12 @@ class RelayPool(guest_http.GuestPool):
     _extended_lock = threading.Lock()
 
     def __init__(self, guest, process, since):
-        cid = guest.cid
+        target = self.target = guest.relay_target()
         super().__init__(
-            8787, process, since, lambda p: guest.cid != cid or fleet.exited(p)
+            8787,
+            process,
+            since,
+            lambda p: guest.relay_target() != target or fleet.exited(p),
         )
         self.guest = guest
         if guest.runtime == "kvm":
@@ -620,7 +672,10 @@ class RelayPool(guest_http.GuestPool):
             return 600
 
     def _connection(self):
-        return RelayHTTP(self.guest)
+        conn = RelayHTTP(self.guest)
+        if conn.target != self.target:
+            raise http.client.NotConnected()
+        return conn
 
 
 def live_guest(root, instance):
@@ -635,7 +690,7 @@ def live_guest(root, instance):
     ensure(tag == guest.tag and isinstance(cid, str) and CONTAINER.fullmatch(cid))
     guest.check_host()
     ensure(guest.current() == cid and private_text(guest.live) == marker)
-    guest.cid = cid
+    guest._set_cid(cid)
     return guest
 
 

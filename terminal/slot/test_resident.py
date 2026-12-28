@@ -7,19 +7,105 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import attach
 import mock_model
+import resident
 from gateway import STANDBY_TARGET, start_gateway
 from runtime import cli_models
 from schema import MAX_SYSTEM_BYTES, Request, digest
 from test_gateway import TOOL
 
 KEY = "slot-" + secrets.token_urlsafe(32)
+
+
+class PoolPolicyTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(resident, "available_mib", return_value=1600):
+            self.pool = resident.ResidentPool()
+
+    def test_default_and_adaptive_presets_only_contain_launch_settings(self):
+        opus = "claude-opus-5-6"
+        pool = self.pool
+        pool.discover([(opus, "Opus", "opus")])
+        self.assertEqual(
+            [v.model for v in pool.preferences()], ["sonnet", opus, "sonnet", opus]
+        )
+        saved = [
+            SimpleNamespace(tokens=p.tokens, profile=p.key()[1], standby=True)
+            for p in pool.preferences()
+        ]
+        # A named reservation is never eligible for replacement.
+        saved.append(SimpleNamespace(standby=False))
+        for options in (
+            {"system": "private prompt"},
+            {"tools": [TOOL]},
+            {"model": "claude-unknown-97-1"},
+        ):
+            req = Request({"model": opus, **options}, prepare=True)
+            self.assertIsNone(pool.observe(req, saved))
+        self.assertFalse(pool.recent)
+        self.assertIsNone(pool.next_blank(saved))
+        body = {"model": opus, "max_tokens": 8192, "output_config": {"effort": "high"}}
+        req = Request({**body, "temperature": 0.4}, prepare=True)
+        self.assertIsNone(pool.observe(req, saved))
+        replacement = pool.observe(req, saved)
+        self.assertTrue(replacement.standby)
+        saved.remove(replacement)
+        self.assertEqual(pool.next_blank(saved).options(), {**body, "auto_claim": True})
+        pool.reset()
+        self.assertFalse(pool.recent or pool.aliases)
+
+    def test_steady_memory_does_not_loop_between_filling_and_evicting(self):
+        pool = self.pool
+        ready = 0
+        sizes = []
+        for _ in range(12):
+            pool.check_memory(800 - 130 * ready, ready)
+            ready = min(ready + 1, pool.blanks)
+            sizes.append(ready)
+        self.assertEqual(sizes, [1] * 12)
+        for recovered in (500, 700):
+            pool.check_memory(230, 4)
+            self.assertEqual((pool.blanks, pool.chats), (0, 1))
+            pool.check_memory(recovered, 0)
+            self.assertEqual((pool.blanks, pool.chats), (0, 4))
+        pool.check_memory(1536)
+        self.assertEqual((pool.blanks, pool.chats), (4, 4))
+
+    def test_cgroup_headroom_takes_precedence_over_host_memory(self):
+        with patch.object(
+            Path,
+            "read_text",
+            side_effect=[
+                "MemAvailable: 16777216 kB",
+                str(2 << 30),
+                str(1800 << 20),
+            ],
+        ):
+            self.assertEqual(resident.available_mib(), 248)
+        with patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertIsNone(resident.available_mib())
+
+    def test_retiring_clis_count_until_exit_even_when_close_failed(self):
+        pool = self.pool
+        workers = [Mock() for _ in range(8)]
+        for worker in workers:
+            worker.terminal.process.poll.return_value = None
+        pool.members.update(workers)
+        self.assertFalse(pool.has_room(set(), None))
+        self.assertTrue(pool.has_room(set(), workers[-1]))
+        workers[0].terminal = None
+        self.assertFalse(pool.has_room({workers[0]}, None))
+        workers[1].terminal.process.poll.return_value = 1
+        self.assertTrue(pool.has_room({workers[0]}, None))
+        self.assertEqual(len(pool.members), 7)
 
 
 class SystemPromptTests(unittest.TestCase):
@@ -106,14 +192,14 @@ class Managed(unittest.TestCase):
         self.addCleanup(self.g.shutdown)
         self.owner = digest(KEY)
 
-    def wait_for_pool(self):
+    def wait_for_pool(self, count=STANDBY_TARGET):
         self.g.refill.result(timeout=30)
         sessions = self.g.sessions(self.owner)
         blanks = [s for s in sessions if s["turns"] == 0]
-        self.assertEqual(len(blanks), STANDBY_TARGET)
+        self.assertEqual(len(blanks), count)
         self.assertTrue(all(s["warm"] for s in blanks))
         self.assertTrue(all(s["standby"] == (s["turns"] == 0) for s in sessions))
-        self.assertEqual(len({s["pid"] for s in blanks}), STANDBY_TARGET)
+        self.assertEqual(len({s["pid"] for s in blanks}), count)
         return {s["id"]: s["pid"] for s in blanks}
 
     def request(self, client, text, *, stream=False, identity=None, **options):
@@ -156,6 +242,7 @@ class Managed(unittest.TestCase):
         # Exercise the native catalog with the actual CLI pointed at loopback.
         # No credentials, capabilities or descriptions from initialize escape.
         self.g.mode = "live"
+        self.enterContext(patch.object(resident, "available_mib", return_value=1500))
         self.g.enable_resident(self.owner)
         with closing(HTTPConnection("127.0.0.1", self.g.server_port, timeout=10)) as c:
             for _ in range(2):
@@ -173,12 +260,14 @@ class Managed(unittest.TestCase):
                     self.assertNotIn("description", catalog[full])
                     Request({"model": full}, prepare=True)
         self.calls.assert_not_called()
-        self.wait_for_pool()
+        self.wait_for_pool(resident.TURNS)
         with self.g.lock:
-            self.assertEqual(
-                {s.model for s in self.g.saved.values() if s.standby},
-                {"sonnet", catalog["sonnet"]["resolved_model"]},
+            self.assertCountEqual(
+                [s.model for s in self.g.saved.values() if s.standby],
+                ["sonnet", catalog["sonnet"]["resolved_model"]]
+                + 2 * [catalog["opus"]["resolved_model"]],
             )
+        self.calls.assert_not_called()
 
     def test_back_to_back_chats_use_separate_prestarted_cli_and_refill(self):
         self.g.enable_resident(self.owner)
@@ -226,6 +315,63 @@ class Managed(unittest.TestCase):
         self.g.service_actions()
         self.assertNotIn(first, self.g.saved)
         self.assertEqual(self.calls.call_count, 3)
+
+    def test_four_independent_chats_reuse_exact_process_and_rebalance_blanks(self):
+        self.g.mode = "live"
+        self.enterContext(patch.object(resident, "available_mib", return_value=1500))
+        self.g.enable_resident(self.owner)
+        original = self.wait_for_pool(4)
+        self.calls.assert_not_called()
+        model = self.g.pool.aliases["opus"]
+
+        def post(item):
+            text, identity = item
+            with closing(
+                HTTPConnection("127.0.0.1", self.g.server_port, timeout=30)
+            ) as c:
+                return self.request(c, text, identity=identity, model=model)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tags = [f"private-{n}" for n in range(4)]
+            first = list(pool.map(post, [(tag, None) for tag in tags]))
+            ids = [sid for sid, _, _ in first]
+            self.assertEqual(len(set(ids)), 4)
+            self.assertEqual(len(set(ids) & set(original)), 2)
+            self.wait_for_pool(4)
+            with self.g.lock:
+                pids = [self.g.saved[i].terminal.process.pid for i in ids]
+                self.assertEqual(
+                    [s.model for s in self.g.saved.values() if s.standby], [model] * 4
+                )
+            second = list(pool.map(post, [("history?", sid) for sid in ids]))
+            self.assertEqual([s for s, _, _ in second], ids)
+            self.assertEqual(
+                [t for _, _, t in second], [t + "\nhistory?" for t in tags]
+            )
+            with self.g.lock:
+                self.assertEqual(
+                    [self.g.saved[i].terminal.process.pid for i in ids], pids
+                )
+        self.assertEqual(self.calls.call_count, 8)
+        report = self.g.overview(self.owner)["process_pool"]
+        self.assertEqual((report["warm_chats"], report["standby_ready"]), (4, 4))
+
+    def test_low_memory_refresh_discovers_models_once_without_retaining_spares(self):
+        self.g.mode = "live"
+        self.enterContext(patch.object(resident, "available_mib", return_value=396))
+        self.g.enable_resident(self.owner)
+        self.assertTrue(self.g.discovered_models)
+        with patch.object(
+            self.g, "_prepare_standby", wraps=self.g._prepare_standby
+        ) as start:
+            self.g.login.on_confirmed()
+            self.g.refill.result(timeout=30)
+            for _ in range(4):
+                self.g.service_actions()
+            self.assertEqual(start.call_count, 1)
+        self.assertTrue(self.g.discovered_models)
+        self.assertEqual(self.g.sessions(self.owner), [])
+        self.calls.assert_not_called()
 
     def test_two_managed_chats_stay_warm_until_expiry_or_eviction(self):
         self.g.enable_resident(self.owner)

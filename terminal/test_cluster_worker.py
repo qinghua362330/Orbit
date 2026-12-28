@@ -734,6 +734,175 @@ class Attestation(Case):
         self.read.assert_called_once()
 
 
+class ColdRelayChecks(Case):
+    """Hold Docker info in flight until every other cold socket has joined."""
+
+    def setUp(self):
+        super().setUp()
+        self.guest = self.saved().container
+        self.guest.cid = CID
+        self.host = self.enterContext(
+            patch.object(ce.Engine, "identifier", return_value=ENGINE)
+        )
+        self.enterContext(
+            patch.object(ce, "bridge", return_value=Path("/fake/docker.sock"))
+        )
+        self.spawn.side_effect = None
+        self.spawn.return_value = SimpleNamespace(wait=lambda timeout: 0)
+        self.workers = self.enterContext(ThreadPoolExecutor(max_workers=8))
+
+    def connection(self, guest):
+        conn = ce.RelayHTTP(guest)
+        self.addCleanup(conn.close)
+        return conn
+
+    def blocked(self, result=ENGINE):
+        entered, release = threading.Event(), threading.Event()
+        joined = threading.Barrier(4, timeout=3)
+        connections = [self.connection(self.guest) for _ in range(4)]
+        self.addCleanup(release.set)
+
+        def probe():
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        with patch.object(self.guest.engine, "identifier", side_effect=probe) as host:
+            jobs = [self.workers.submit(connections[0].connect)]
+            self.assertTrue(entered.wait(timeout=3))
+            check = self.guest._relay_check[1]
+            wait = check.result
+
+            def follower(timeout):
+                self.assertEqual(timeout, 22)
+                joined.wait()
+                return wait(timeout)
+
+            with patch.object(check, "result", side_effect=follower):
+                jobs.extend(self.workers.submit(c.connect) for c in connections[1:])
+                joined.wait()
+            host.assert_called_once_with()
+        return release, jobs, connections
+
+    def test_four_relays_share_only_the_inflight_check_and_never_the_socket(self):
+        release, jobs, connections = self.blocked()
+        self.spawn.assert_not_called()
+        release.set()
+        for job in jobs:
+            job.result(timeout=3)
+        self.assertEqual(len({c.sock.fileno() for c in connections}), 4)
+        self.assertTrue(all(c.sock.gettimeout() == 35 for c in connections))
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertIsNone(self.guest._relay_check)
+        self.connection(self.guest).connect()
+        self.host.assert_called_once_with()
+        self.assertEqual(self.spawn.call_count, 5)
+
+    def test_shared_refusal_or_error_cannot_launch_or_poison_the_next_probe(self):
+        for failure, leader_error in (
+            (FOREIGN, ce.EngineError),
+            (subprocess.TimeoutExpired("info", 22), subprocess.TimeoutExpired),
+        ):
+            with self.subTest(failure=failure):
+                self.spawn.reset_mock()
+                self.host.reset_mock()
+                release, jobs, _ = self.blocked(failure)
+                release.set()
+                for i, job in enumerate(jobs):
+                    with self.assertRaises(leader_error if i == 0 else ce.EngineError):
+                        job.result(timeout=3)
+                self.spawn.assert_not_called()
+                self.assertIsNone(self.guest._relay_check)
+                self.connection(self.guest).connect()
+                self.host.assert_called_once_with()
+                self.assertEqual(self.spawn.call_count, 1)
+
+    def test_other_guest_with_identical_engine_and_cid_checks_independently(self):
+        other = self.saved(name="other").container
+        other.cid = CID
+        release, jobs, _ = self.blocked(FOREIGN)
+        self.connection(other).connect()
+        self.host.assert_called_once_with()
+        release.set()
+        for job in jobs:
+            with self.assertRaises(ce.EngineError):
+                job.result(timeout=3)
+        self.assertEqual(self.spawn.call_count, 1)
+
+    def test_old_probe_cannot_authorize_or_clear_a_new_publication(self):
+        guest = self.guest
+        old = ce.RelayPool(guest, SimpleNamespace(poll=lambda: None), 1)
+        self.addCleanup(old.close)
+        release, stale, _ = self.blocked()
+        guest.unpublish()
+        with (
+            patch.object(guest, "current", return_value=CID),
+            patch.object(guest.engine, "read", return_value=json.dumps(proof(guest))),
+        ):
+            guest.publish()  # Even reusing the same CID requires a fresh probe.
+        self.host.assert_called_once_with()
+        resume, current, _ = self.blocked()
+        newer = guest._relay_check
+        release.set()
+        for job in stale:
+            with self.assertRaises(ce.EngineError):
+                job.result(timeout=3)
+        self.assertIs(guest._relay_check, newer)
+        with self.assertRaises(http.client.NotConnected):
+            old._borrow()
+        self.spawn.assert_not_called()
+        resume.set()
+        for job in current:
+            job.result(timeout=3)
+        self.assertEqual(self.spawn.call_count, 4)
+
+    def test_replaced_engine_or_container_invalidates_every_waiter(self):
+        guest = self.guest
+        for field, value in (
+            ("cid", "d" * 64),
+            ("engine", ce.Engine(self.cfg, guest.node)),
+            ("engine_id", FOREIGN),
+        ):
+            with self.subTest(field=field):
+                release, jobs, _ = self.blocked()
+                with patch.object(guest, field, value):
+                    release.set()
+                    for job in jobs:
+                        with self.assertRaises(ce.EngineError):
+                            job.result(timeout=3)
+                self.spawn.assert_not_called()
+
+    def test_follower_timeout_does_not_cancel_the_probe_or_retry(self):
+        release, jobs, _ = self.blocked()
+        with patch.object(ce, "ENGINE_READ_SECONDS", 0):
+            with self.assertRaises(TimeoutError):
+                self.connection(self.guest).connect()
+        self.host.assert_not_called()
+        self.spawn.assert_not_called()
+        release.set()
+        for job in jobs:
+            job.result(timeout=3)
+        self.assertEqual(self.spawn.call_count, 4)
+
+    def test_unpublish_during_exec_reaps_the_child_before_any_request(self):
+        proc = Mock()
+
+        def replaced(*args, **kwargs):
+            self.guest.unpublish()
+            return proc
+
+        self.spawn.side_effect = replaced
+        conn = self.connection(self.guest)
+        with self.assertRaises(ce.EngineError):
+            conn.connect()
+        self.assertIsNone(conn.sock)
+        self.assertIsNone(conn.proc)
+        proc.wait.assert_called_once_with(timeout=0.35)
+        self.assertEqual(self.spawn.call_count, 1)
+
+
 class RelayReuse(Case):
     """Real HTTP framing over socketpairs, with synthetic cold relay latency."""
 
@@ -1184,6 +1353,20 @@ class RelayReuse(Case):
         self.assertEqual(self.methods, [b"POST"])
         self.assertEqual(self.spawn.call_count, 1)
         self.assertFalse(pool._idle)
+
+    def test_replacing_the_engine_invalidates_idle_and_cold_leases(self):
+        pool = self.pool()
+        self.request(pool)
+        original = pool._idle[0][1]
+        pool.guest.engine = ce.Engine(self.cfg, pool.guest.node)
+        for _ in range(2):
+            with self.assertRaises(http.client.NotConnected):
+                self.request(pool)
+        self.assertIsNone(original.sock)
+        self.assertFalse(pool._idle)
+        self.assertEqual(self.methods, [b"POST"])
+        self.assertEqual(self.spawn.call_count, 1)
+        self.host.assert_called_once_with()
 
     def test_slow_reap_cannot_send_on_a_lease_that_expired_during_wait(self):
         pool = self.pool()

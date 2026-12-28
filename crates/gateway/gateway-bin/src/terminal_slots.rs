@@ -30,7 +30,10 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use vm2_panel::{
     acl::PanelRole,
     auth::{AuthContext, AuthKind},
@@ -406,7 +409,7 @@ fn inference_headers(res: &reqwest::Response) -> http::response::Builder {
     let mut builder = downstream(res);
     // SDKs normally retry HTTP 409. An unchanged session conflict must not
     // submit a second inference or repeat an external tool result.
-    if res.status() == StatusCode::CONFLICT {
+    if matches!(res.status(), StatusCode::CONFLICT | StatusCode::GONE) {
         builder = builder.header("x-should-retry", "false");
     }
     let mut modes = res.headers().get_all("x-orbit-history").iter();
@@ -1587,14 +1590,100 @@ fn server_timing(
     egress: Duration,
     reserve: Duration,
     worker: Duration,
+    waited: Option<Duration>,
 ) -> String {
-    format!(
+    let timing = format!(
         "orbit-policy;dur={}, orbit-egress;dur={}, orbit-reserve;dur={}, orbit-worker;dur={}",
         policy.as_millis(),
         egress.as_millis(),
         reserve.as_millis(),
         worker.as_millis(),
-    )
+    );
+    match waited {
+        Some(time) => format!("{timing}, orbit-queue;dur={}", time.as_millis()),
+        None => timing,
+    }
+}
+
+// Match the worker's socket write timeout. This bounds downstream backpressure
+// only: thinking time and long pauses between upstream chunks do not count.
+const SEND_WAIT: Duration = Duration::from_secs(30);
+const RESPONSE_BUFFER: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Complete,
+    ClientGone,
+    SendTimeout,
+    ReadError,
+}
+
+enum RelayFrame {
+    Chunk(Bytes),
+    Eof(oneshot::Sender<()>),
+}
+
+fn relay_body() -> (mpsc::Sender<RelayFrame>, Body) {
+    let (tx, rx) = mpsc::channel(RESPONSE_BUFFER);
+    let stream = stream::unfold(Some(rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(RelayFrame::Chunk(bytes)) => return Some((Ok(bytes), Some(rx))),
+            Some(RelayFrame::Eof(ack)) => {
+                // This confirms consumption by the HTTP body, not a TCP ACK.
+                if ack.send(()).is_ok() {
+                    return None;
+                }
+            }
+            None => {}
+        }
+        // A dropped sender, read error or stalled writer must not turn a
+        // truncated response into a clean EOF, even if the buffer was full.
+        let error = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "terminal response interrupted",
+        );
+        Some((Err(error), None))
+    });
+    (tx, Body::from_stream(stream))
+}
+
+async fn relay_response<E>(
+    incoming: impl stream::Stream<Item = Result<Bytes, E>>,
+    tx: mpsc::Sender<RelayFrame>,
+    permits: impl Send,
+) -> Delivery {
+    use mpsc::error::SendTimeoutError;
+    {
+        tokio::pin!(incoming);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => return Delivery::ClientGone,
+                part = incoming.next() => part,
+            };
+            let bytes = match next {
+                None => break,
+                Some(Err(_)) => return Delivery::ReadError,
+                Some(Ok(bytes)) => bytes,
+            };
+            match tx.send_timeout(RelayFrame::Chunk(bytes), SEND_WAIT).await {
+                Ok(()) => {}
+                Err(SendTimeoutError::Closed(_)) => return Delivery::ClientGone,
+                Err(SendTimeoutError::Timeout(_)) => return Delivery::SendTimeout,
+            }
+        }
+    }
+    // The worker is done. Do not hold a session or execution permit while
+    // the HTTP body drains its last buffered bytes or accounting settles.
+    drop(permits);
+    let (ack, drained) = oneshot::channel();
+    let finish = async { tx.send(RelayFrame::Eof(ack)).await.is_ok() && drained.await.is_ok() };
+    match tokio::time::timeout(SEND_WAIT, finish).await {
+        Ok(true) => Delivery::Complete,
+        Ok(false) => Delivery::ClientGone,
+        Err(_) => Delivery::SendTimeout,
+    }
 }
 
 pub(crate) async fn inference(
@@ -1660,7 +1749,7 @@ pub(crate) async fn inference(
     // that receives the receipt. A failed request is never replayed.
     let id = id.to_owned();
     let key = key.clone();
-    let (reply, waiting) = tokio::sync::oneshot::channel();
+    let (reply, waiting) = oneshot::channel();
     tokio::spawn(async move {
         if !proxy_guard::shared().permits(&id, &decision) {
             let _ = reply.send(proxy_unavailable(UNKNOWN_BINDING));
@@ -1688,6 +1777,7 @@ pub(crate) async fn inference(
             reserve_start.duration_since(egress_start),
             worker_start.duration_since(reserve_start),
             worker_start.elapsed(),
+            terminal.waited,
         );
         terminal.bind_response(res.headers());
         // Even an error or missing receipt must hold the session and both
@@ -1695,35 +1785,19 @@ pub(crate) async fn inference(
         let receipt = accounting::Receipt::new(&res, dp, &key, &id, path, &input);
         drop(input);
         drop(parts);
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        let stream = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|value| (value, rx))
-        });
+        let (tx, body) = relay_body();
         let response = inference_headers(&res)
             .header("server-timing", timing)
-            .body(Body::from_stream(stream))
+            .body(body)
             .unwrap_or_else(|_| unavailable());
         // Dropping an undelivered response closes rx, exactly as if a
         // streaming client disconnected after it received the headers.
         drop(reply.send(response));
-        let mut incoming = res.bytes_stream();
-        let cancelled = loop {
-            tokio::select! {
-                _ = tx.closed() => break true,
-                part = incoming.next() => match part {
-                    None => break false,
-                    Some(chunk) => if tx.send(chunk).await.is_err() {break true}
-                }
-            }
-        };
-        drop(incoming);
-        // Return the concurrency permit at EOF, but let gateway shutdown
-        // drain the request-specific accounting task before closing stores.
-        drop(permit);
-        drop(terminal);
-        drop(tx);
+        let delivery = relay_response(res.bytes_stream(), tx, (permit, terminal)).await;
+        // Keep the shutdown guard until this request's receipt is settled,
+        // including when its client has already disconnected.
         if let Some(receipt) = receipt {
-            receipt.settle(worker, cancelled).await;
+            receipt.settle(worker, delivery).await;
         }
         drop(inflight);
     });
@@ -1741,6 +1815,7 @@ mod tests {
     fn terminal_inference_conflicts_are_not_automatically_retried() {
         for (code, history, allowed) in [
             (409, "untrusted-value", false),
+            (410, "untrusted-value", false),
             (200, "imported", true),
             (200, "warm", true),
             (503, "unsupported", false),
@@ -1756,7 +1831,7 @@ mod tests {
             assert_eq!(out.status().as_u16(), code);
             assert_eq!(
                 out.headers().get("x-should-retry"),
-                (code == 409).then_some(&HeaderValue::from_static("false"))
+                matches!(code, 409 | 410).then_some(&HeaderValue::from_static("false"))
             );
             assert_eq!(out.headers().contains_key("x-orbit-history"), allowed);
         }
@@ -2273,6 +2348,7 @@ mod tests {
             Duration::from_millis(2),
             Duration::from_millis(15),
             Duration::from_millis(1456),
+            None,
         );
         let out = inference_headers(&response)
             .header("server-timing", timing)
@@ -2282,6 +2358,16 @@ mod tests {
         assert_eq!(
             out.headers()["server-timing"],
             "orbit-policy;dur=0, orbit-egress;dur=2, orbit-reserve;dur=15, orbit-worker;dur=1456"
+        );
+        assert_eq!(
+            server_timing(
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Some(Duration::from_micros(19499)),
+            ),
+            "orbit-policy;dur=0, orbit-egress;dur=0, orbit-reserve;dur=0, orbit-worker;dur=0, orbit-queue;dur=19"
         );
     }
 
@@ -2512,5 +2598,86 @@ mod tests {
             HeaderValue::from_static("https://invalid.invalid"),
         );
         assert!(!local_client(&parts));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_upstream_does_not_spend_the_downstream_budget() {
+        let (tx, body) = relay_body();
+        let incoming = stream::once(async {
+            tokio::time::sleep(SEND_WAIT * 3).await;
+            Ok::<_, ()>(Bytes::from_static(b"data: answer\n\n"))
+        });
+        let (delivery, bytes) = tokio::join!(relay_response(incoming, tx, ()), to_bytes(body, 100));
+        assert_eq!(delivery, Delivery::Complete);
+        assert_eq!(bytes.unwrap(), "data: answer\n\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_eof_releases_permits_even_if_the_client_drops_buffered_bytes() {
+        let (tx, body) = relay_body();
+        let (permit, released) = oneshot::channel::<()>();
+        let incoming = stream::iter([Ok::<_, ()>(Bytes::from_static(b"reply"))]);
+        let task = tokio::spawn(relay_response(incoming, tx, permit));
+        assert!(released.await.is_err());
+        assert!(!task.is_finished());
+        drop(body);
+        assert_eq!(task.await.unwrap(), Delivery::ClientGone);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_interrupts_a_silent_stream_or_full_buffer() {
+        for full in [false, true] {
+            let (tx, body) = relay_body();
+            let count = if full { RESPONSE_BUFFER + 1 } else { 0 };
+            let incoming = stream::iter((0..count).map(|_| Ok::<_, ()>(Bytes::from_static(b"x"))))
+                .chain(stream::pending());
+            let start = Instant::now();
+            let task = tokio::spawn(relay_response(incoming, tx, ()));
+            tokio::task::yield_now().await;
+            drop(body);
+            assert_eq!(task.await.unwrap(), Delivery::ClientGone);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_data_and_eof_are_bounded_and_never_look_complete() {
+        // A short reply can fit entirely in the buffer before the client
+        // reads anything. Also cover a full buffer and an unsent data chunk.
+        for count in [1, RESPONSE_BUFFER, RESPONSE_BUFFER + 1] {
+            let (tx, body) = relay_body();
+            let incoming = stream::iter((0..count).map(|_| Ok::<_, ()>(Bytes::from_static(b"x"))));
+            let start = Instant::now();
+            assert_eq!(
+                relay_response(incoming, tx, ()).await,
+                Delivery::SendTimeout
+            );
+            assert_eq!(start.elapsed(), SEND_WAIT);
+            assert!(to_bytes(body, 1024).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn read_error_stops_polling_and_never_emits_a_successful_tail() {
+        let (tx, body) = relay_body();
+        let mut reads = 0;
+        let incoming = stream::iter([
+            Ok(Bytes::from_static(b"data: partial\n\n")),
+            Err("private upstream error"),
+            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        ])
+        .inspect(|_| reads += 1);
+        assert_eq!(relay_response(incoming, tx, ()).await, Delivery::ReadError);
+        assert_eq!(reads, 2);
+        let mut body = body.into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), "data: partial\n\n");
+        let error = body.next().await.unwrap().unwrap_err();
+        assert!(!error.to_string().contains("private"));
+        assert!(body.next().await.is_none());
     }
 }

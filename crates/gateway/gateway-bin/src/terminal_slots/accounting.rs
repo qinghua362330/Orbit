@@ -1,6 +1,6 @@
 //! Use a request-specific receipt, never differences of cumulative totals.
 //! A usage failure must not trigger a repeat inference.
-use super::{ApiKeyAuthRecord, Backend, Bytes, GatewayDataPlane, Method, Value};
+use super::{ApiKeyAuthRecord, Backend, Bytes, Delivery, GatewayDataPlane, Method, Value};
 use crate::proxy::current_time_ms;
 use gateway_store::{BillingDelta, UsageLogRow};
 use gateway_upstream::{api_key_kind_for_log, format_utc_rfc3339_ms, group_id_for_log};
@@ -29,12 +29,12 @@ fn receipt_failure(status: Option<i32>, cancelled: bool) -> (i32, &'static str) 
 }
 
 async fn collect_receipt<F: Future<Output = Option<Value>>>(
-    cancelled: bool,
+    interrupted: bool,
     mut fetch: impl FnMut() -> F,
 ) -> Option<Value> {
     // A single KVM usage lookup can take more than a second. Share one
     // deadline across the GETs, snapshot fallback and backoff.
-    let budget = Duration::from_secs(if cancelled { 8 } else { 3 });
+    let budget = Duration::from_secs(if interrupted { 8 } else { 3 });
     let deadline = tokio::time::Instant::now() + budget;
     // Keep room for one last read if the row was still being committed.
     let last_poll = deadline - Duration::from_millis(150);
@@ -160,89 +160,213 @@ impl Receipt {
             .find(|entry| entry["request_id"].as_str() == Some(req))?;
         (item["route"].as_str() == self.row.path.as_deref()).then(|| item.take())
     }
-    pub(super) async fn settle(mut self, worker: &Backend, cancelled: bool) {
-        let item = collect_receipt(cancelled, || self.fetch(worker)).await;
-        let row = &mut self.row;
-        let Some(detail) = item else {
-            // The HTTP rejection is known even when accounting is delayed.
-            row.error_code = Some(
-                if row.status == Some(400) {
-                    "invalid_request_error"
-                } else {
-                    "terminal_usage_missing"
-                }
-                .into(),
-            );
-            row.final_state = Some("unverified".into());
-            tracing::warn!(request_id=%row.request_id,"terminal usage receipt unavailable");
-            self.dp.log_sink.enqueue_usage(self.row);
-            return;
-        };
-        let count = |name: &str| detail[name].as_i64().unwrap_or_default().max(0);
-        let ms = |name: &str| detail[name].as_f64().map(|v| v.round() as i64);
-        row.input_tokens = count("input_tokens");
-        row.output_tokens = count("output_tokens");
-        row.cache_read_tokens = count("cache_read_input_tokens");
-        row.cache_creation_tokens = detail["cache_creation_input_tokens"].as_i64();
-        row.model = detail["model"].as_str().map(str::to_owned);
-        row.upstream_model = row.model.clone();
-        row.session_id = detail["session"]
-            .as_str()
-            .filter(|id| super::session(id))
-            .map(str::to_owned);
-        row.first_token_ms = ms("first_ms");
-        row.duration_ms = ms("elapsed_ms");
-        let ok = matches!(detail["status"].as_str(), Some("ok" | "tool"));
-        if !ok {
-            let (status, code) = receipt_failure(row.status, detail["status"] == "cancelled");
-            row.status = Some(status);
-            row.error_code = Some(code.into());
+    pub(super) async fn settle(mut self, worker: &Backend, delivery: Delivery) {
+        let item = collect_receipt(delivery != Delivery::Complete, || self.fetch(worker)).await;
+        if item.is_none() {
+            tracing::warn!(request_id=%self.row.request_id,"terminal usage receipt unavailable");
         }
-        row.final_state = Some(
-            if !ok {
-                "failed"
-            } else if detail["unknown_usage"].as_bool().unwrap_or(true) {
-                "unverified"
-            } else {
-                "verified"
-            }
-            .into(),
-        );
-        if ok
-            || row.input_tokens > 0
-            || row.output_tokens > 0
-            || row.cache_read_tokens > 0
-            || row.cache_creation_tokens.unwrap_or(0) > 0
-        {
-            let delta = BillingDelta {
-                api_key_id: self.key.id.clone(),
-                requests: 1,
-                tokens_in: row.input_tokens as u64,
-                tokens_out: row.output_tokens as u64,
-                cache_read: row.cache_read_tokens as u64,
-                cache_write: row.cache_creation_tokens.unwrap_or_default().max(0) as u64,
-                cost_usd: 0.0,
-                now_ms: current_time_ms(),
-                force_sync_flush: true,
-            };
-            if self
+        // Only the GET above may be retried. Consume this receipt once, even
+        // when upstream finished before the caller closed its connection.
+        if let Some(delta) = apply_receipt(&mut self.row, item.as_ref(), delivery, &self.key.id)
+            && self
                 .dp
                 .auth_store
                 .record_billing_delta(delta)
                 .await
                 .is_err()
-            {
-                tracing::warn!(request_id=%row.request_id,"terminal key counter write failed");
-                row.error_code = Some("terminal_counter_write_failed".into());
-            }
+        {
+            tracing::warn!(request_id=%self.row.request_id,"terminal key counter write failed");
+            self.row
+                .error_code
+                .get_or_insert_with(|| "terminal_counter_write_failed".into());
         }
         self.dp.log_sink.enqueue_usage(self.row);
+    }
+}
+
+/// A successful guest turn can still fail in transit. Keep provider usage
+/// independent of delivery and never overwrite an observed HTTP rejection.
+fn apply_receipt(
+    row: &mut UsageLogRow,
+    detail: Option<&Value>,
+    delivery: Delivery,
+    key_id: &str,
+) -> Option<BillingDelta> {
+    let status = detail.and_then(|d| d["status"].as_str());
+    let ok = matches!(status, Some("ok" | "tool"));
+    let failure = if matches!(row.status, Some(400..=599)) {
+        Some(receipt_failure(row.status, false))
+    } else {
+        match delivery {
+            Delivery::ClientGone => Some((499, "client_cancelled")),
+            Delivery::SendTimeout => Some((504, "terminal_send_timeout")),
+            Delivery::ReadError => Some((502, "terminal_stream_read_error")),
+            Delivery::Complete if detail.is_some() && !ok => {
+                Some(receipt_failure(row.status, status == Some("cancelled")))
+            }
+            Delivery::Complete => None,
+        }
+    };
+    if let Some((code, error)) = failure {
+        row.status = Some(code);
+        row.error_code = Some(error.into());
+        row.final_state = Some(if code == 499 { "cancelled" } else { "failed" }.into());
+    } else if detail.is_none_or(|d| d["unknown_usage"].as_bool() != Some(false)) {
+        row.final_state = Some("unverified".into());
+    } else {
+        row.final_state = Some("verified".into());
+    }
+    let Some(detail) = detail else {
+        row.error_code
+            .get_or_insert_with(|| "terminal_usage_missing".into());
+        return None;
+    };
+    let count = |name: &str| detail[name].as_i64().unwrap_or_default().max(0);
+    let ms = |name: &str| detail[name].as_f64().map(|v| v.round() as i64);
+    row.input_tokens = count("input_tokens");
+    row.output_tokens = count("output_tokens");
+    row.cache_read_tokens = count("cache_read_input_tokens");
+    row.cache_creation_tokens = detail["cache_creation_input_tokens"].as_i64();
+    row.model = detail["model"].as_str().map(str::to_owned);
+    row.upstream_model = row.model.clone();
+    row.session_id = detail["session"]
+        .as_str()
+        .filter(|id| super::session(id))
+        .map(str::to_owned);
+    row.first_token_ms = ms("first_ms");
+    row.duration_ms = ms("elapsed_ms");
+    if ok
+        || row.input_tokens > 0
+        || row.output_tokens > 0
+        || row.cache_read_tokens > 0
+        || row.cache_creation_tokens.unwrap_or(0) > 0
+    {
+        Some(BillingDelta {
+            api_key_id: key_id.into(),
+            requests: 1,
+            tokens_in: row.input_tokens as u64,
+            tokens_out: row.output_tokens as u64,
+            cache_read: row.cache_read_tokens as u64,
+            cache_write: row.cache_creation_tokens.unwrap_or_default().max(0) as u64,
+            cost_usd: 0.0,
+            now_ms: current_time_ms(),
+            force_sync_flush: true,
+        })
+    } else {
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(status: i32) -> UsageLogRow {
+        UsageLogRow {
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn confirmed_usage_survives_every_delivery_outcome() {
+        for status in ["ok", "tool"] {
+            let receipt = serde_json::json!({
+                "status":status, "unknown_usage":false,
+                "input_tokens":20, "output_tokens":4,
+                "cache_read_input_tokens":7, "cache_creation_input_tokens":2,
+            });
+            for (delivery, code, state, error) in [
+                (Delivery::Complete, 200, "verified", None),
+                (
+                    Delivery::ClientGone,
+                    499,
+                    "cancelled",
+                    Some("client_cancelled"),
+                ),
+                (
+                    Delivery::SendTimeout,
+                    504,
+                    "failed",
+                    Some("terminal_send_timeout"),
+                ),
+                (
+                    Delivery::ReadError,
+                    502,
+                    "failed",
+                    Some("terminal_stream_read_error"),
+                ),
+            ] {
+                let mut log = row(200);
+                let delta = apply_receipt(&mut log, Some(&receipt), delivery, "test").unwrap();
+                assert_eq!(log.status, Some(code));
+                assert_eq!(log.final_state.as_deref(), Some(state));
+                assert_eq!(log.error_code.as_deref(), error);
+                assert_eq!(delta.requests, 1);
+                assert_eq!((delta.tokens_in, delta.tokens_out), (20, 4));
+                assert_eq!((delta.cache_read, delta.cache_write), (7, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn known_http_rejections_outrank_disconnects_and_transport_failures() {
+        let rejected = serde_json::json!({"status":"error"});
+        for status in [400, 409, 410, 429, 503] {
+            for detail in [None, Some(&rejected)] {
+                for delivery in [
+                    Delivery::ClientGone,
+                    Delivery::ReadError,
+                    Delivery::SendTimeout,
+                ] {
+                    let mut log = row(status);
+                    assert!(apply_receipt(&mut log, detail, delivery, "test").is_none());
+                    assert_eq!(log.status, Some(status));
+                    assert_ne!(log.final_state.as_deref(), Some("verified"));
+                    if status == 400 {
+                        assert_eq!(log.error_code.as_deref(), Some("invalid_request_error"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_receipt_never_invents_a_bill_or_hides_a_broken_stream() {
+        for (delivery, status, error) in [
+            (Delivery::Complete, 200, "terminal_usage_missing"),
+            (Delivery::ClientGone, 499, "client_cancelled"),
+            (Delivery::SendTimeout, 504, "terminal_send_timeout"),
+            (Delivery::ReadError, 502, "terminal_stream_read_error"),
+        ] {
+            let mut log = row(200);
+            assert!(apply_receipt(&mut log, None, delivery, "test").is_none());
+            assert_eq!(log.status, Some(status));
+            assert_eq!(log.error_code.as_deref(), Some(error));
+            assert_ne!(log.final_state.as_deref(), Some("verified"));
+        }
+    }
+
+    #[test]
+    fn clean_eof_alone_cannot_verify_a_failed_or_partial_turn() {
+        for (status, expected, state) in [
+            ("error", 500, "failed"),
+            ("cancelled", 499, "cancelled"),
+            ("ok", 200, "unverified"),
+        ] {
+            let receipt =
+                serde_json::json!({"status":status,"unknown_usage":true,"input_tokens":8});
+            let mut log = row(200);
+            let delta =
+                apply_receipt(&mut log, Some(&receipt), Delivery::Complete, "test").unwrap();
+            assert_eq!(log.status, Some(expected));
+            assert_eq!(log.final_state.as_deref(), Some(state));
+            assert_eq!(
+                (delta.requests, delta.tokens_in, delta.tokens_out),
+                (1, 8, 0)
+            );
+        }
+    }
 
     #[test]
     fn failure_preserves_http_errors_and_marks_late_stream_failures() {

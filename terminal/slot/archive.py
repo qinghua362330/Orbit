@@ -467,27 +467,33 @@ class Archive:
     @_storage
     def check_import(self, owner, req, prefix, visible):
         """Do not turn an interrupted or pending input into a new conversation."""
+        # As in seek(), probe each history index separately under the gateway
+        # lock. Keep one shared scope check and the former by_history scan
+        # order for the error reported when several blocked histories match.
         row = (
             self._db()
             .execute(
-                """SELECT phase FROM conversations WHERE owner=? AND route=?
-            AND (prefix IN (?,?) OR visible_prefix=? OR latest_signed_prefix=?
-                 OR id IN (SELECT session FROM history_echoes WHERE fingerprint=? AND binding=?))
-            AND phase!='ready'
-            AND scope_digest IS ? AND (? IS NULL OR affinity IS NULL OR affinity=?) LIMIT 1""",
-                (
-                    _tag(owner),
-                    req.path,
-                    prefix,
-                    visible,
-                    visible,
-                    prefix,
-                    prefix,
-                    req.echo_binding,
-                    req.scope_digest,
-                    req.affinity,
-                    req.affinity,
-                ),
+                """SELECT phase FROM (
+                    SELECT rowid AS seq,* FROM conversations WHERE prefix IN (:prefix,:visible)
+                    UNION ALL SELECT rowid,* FROM conversations WHERE visible_prefix=:visible
+                    UNION ALL SELECT rowid,* FROM conversations WHERE latest_signed_prefix=:prefix
+                    UNION ALL SELECT c.rowid,c.* FROM history_echoes e
+                        CROSS JOIN conversations c ON c.id=e.session
+                        WHERE e.fingerprint=:prefix AND e.binding=:binding
+                )
+                WHERE owner=:owner AND route=:route AND phase!='ready'
+                    AND scope_digest IS :scope
+                    AND (:affinity IS NULL OR affinity IS NULL OR affinity=:affinity)
+                ORDER BY prefix,profile,seq LIMIT 1""",
+                {
+                    "owner": _tag(owner),
+                    "route": req.path,
+                    "prefix": prefix,
+                    "visible": visible,
+                    "binding": req.echo_binding,
+                    "scope": req.scope_digest,
+                    "affinity": req.affinity,
+                },
             )
             .fetchone()
         )

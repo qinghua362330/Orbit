@@ -601,14 +601,20 @@ class WorkerTest(unittest.TestCase):
         self.finish(self.reserve("second"))
         policy = dict.fromkeys(worker.PRIVACY_FLAGS, True) | {"revision": 3}
         for slot in ("slot", "slot2"):
-            for path, data in (("/v1/quota", {"refresh": True}), ("/v1/telemetry", policy)):
+            for path, data in (
+                ("/v1/quota", {"refresh": True}),
+                ("/v1/telemetry", policy),
+            ):
                 for method, payload in (("GET", None), ("POST", data)):
                     self.expect(
                         200,
                         method,
                         ROOT + "/" + slot + path,
                         payload,
-                        headers=[("Cookie", "unused"), ("Authorization", "Bearer ignored")],
+                        headers=[
+                            ("Cookie", "unused"),
+                            ("Authorization", "Bearer ignored"),
+                        ],
                     )
                     verb, target, headers, body = self.guest.calls[-1]
                     self.assertEqual((verb, target), (method, path))
@@ -616,7 +622,12 @@ class WorkerTest(unittest.TestCase):
                     self.assertTrue(
                         headers["x-api-key"] == self.registry.select(slot).spec["key"]
                     )
-                    for name in ("X-Slot-Admin", "Cookie", "Authorization", "X-Session-ID"):
+                    for name in (
+                        "X-Slot-Admin",
+                        "Cookie",
+                        "Authorization",
+                        "X-Session-ID",
+                    ):
                         self.assertNotIn(name, headers)
         self.assertEqual(len(self.guest.calls), 8)
 
@@ -628,17 +639,31 @@ class WorkerTest(unittest.TestCase):
             for method, payload in (("GET", None), ("POST", data)):
                 self.expect(401, method, route, payload, admin=False)
                 self.expect(400, method, route + "?slot=other", payload)
-                for name in ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID"):
+                for name in (
+                    "X-Session-ID",
+                    "X-Conversation-ID",
+                    "X-Claude-Code-Session-ID",
+                ):
                     self.expect(400, method, route, payload, headers=[(name, SESSION)])
             self.expect(404, "DELETE", route)
             self.expect(413, "POST", route, b" " * 4097)
             for bad in ([], data | {"slot": "other"}, b'{"revision":0,"revision":1}'):
                 self.expect(400, "POST", route, bad)
-        for bad in ({}, {"refresh": False}, {"refresh": 1}, {"refresh": "true"},
-                    b'{"refresh":true,"refresh":true}'):
+        for bad in (
+            {},
+            {"refresh": False},
+            {"refresh": 1},
+            {"refresh": "true"},
+            b'{"refresh":true,"refresh":true}',
+        ):
             self.expect(400, "POST", ROOT + "/slot/v1/quota", bad)
-        for bad in ({"revision": -1}, {"revision": True}, {"revision": 2**53},
-                    {"disable_telemetry": 1}, {"disable_error_reporting": "true"}):
+        for bad in (
+            {"revision": -1},
+            {"revision": True},
+            {"revision": 2**53},
+            {"disable_telemetry": 1},
+            {"disable_error_reporting": "true"},
+        ):
             self.expect(400, "POST", ROOT + "/slot/v1/telemetry", policy | bad)
         self.assertEqual(self.guest.calls, [])
 
@@ -670,7 +695,9 @@ class WorkerTest(unittest.TestCase):
                 verb, path, headers, body = self.guest.calls[-1]
                 self.assertEqual((verb, path), (method, "/v1/login" + action))
                 self.assertEqual(json.loads(body) if body else None, payload)
-                self.assertTrue(headers["x-api-key"] == self.registry.select(slot).spec["key"])
+                self.assertTrue(
+                    headers["x-api-key"] == self.registry.select(slot).spec["key"]
+                )
                 for name in ("X-Slot-Admin", "Cookie", "Authorization", "X-Session-ID"):
                     self.assertNotIn(name, headers)
         self.assertEqual(len(self.guest.calls), 2 * len(cases))
@@ -688,7 +715,11 @@ class WorkerTest(unittest.TestCase):
         ):
             route = prefix + action
             self.expect(
-                401, method, route, payload, admin=False,
+                401,
+                method,
+                route,
+                payload,
+                admin=False,
                 headers=[("X-Api-Key", key), ("Authorization", "Bearer " + key)],
             )
             self.expect(
@@ -720,7 +751,7 @@ class WorkerTest(unittest.TestCase):
             ("", {"email": email, "slot": "slot2"}),
             ("", b'{"email":"","email":"owner@example.test"}'),
             ("/code", {"code": "fixture", "slot": "slot2"}),
-            ("/code", br'{"code":"fixture","co\u0064e":"other"}'),
+            ("/code", rb'{"code":"fixture","co\u0064e":"other"}'),
             ("/cancel", {"attempt": attempt, "code": "fixture"}),
             ("/cancel", {}),
             ("/cancel", [attempt]),
@@ -736,7 +767,13 @@ class WorkerTest(unittest.TestCase):
             for secret in (email, "fixture", attempt):
                 self.assertNotIn(secret, error)
         self.assertEqual(self.guest.calls, [])
-        raw = b'{"code":"' + br"\u0061" * 4096 + b'","attempt":"' + attempt.encode() + b'"}'
+        raw = (
+            b'{"code":"'
+            + rb"\u0061" * 4096
+            + b'","attempt":"'
+            + attempt.encode()
+            + b'"}'
+        )
         self.expect(200, "POST", prefix + "/code", raw)
         self.assertEqual(self.guest.calls[-1][3], raw)
         self.expect(413, "POST", prefix + "/code", raw + b" " * 8192)
@@ -891,8 +928,9 @@ class PersistentGuest(BaseHTTPRequestHandler):
             self.server.release.wait(6)
             self.close_connection = True
             return
-        self.send_response(200)
-        if action == "stream":
+        self.send_response({"conflict": 409, "expired": 410}.get(action, 200))
+        self.send_header("X-Should-Retry", "true")
+        if action in ("stream", "truncated-stream"):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("X-Session-ID", SESSION)
@@ -901,6 +939,9 @@ class PersistentGuest(BaseHTTPRequestHandler):
             for piece in (self.first, self.last):
                 self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
                 self.wfile.flush()
+                if action == "truncated-stream":
+                    self.close_connection = True
+                    return
                 if piece == self.first and not self.server.release.wait(6):
                     self.close_connection = True
                     return
@@ -1004,13 +1045,26 @@ class GuestPoolTest(unittest.TestCase):
         self.registry.close()
         self.assertTrue(new_guest.peers[new_guest.calls[0][0]][1].wait(2))
 
+    def test_tool_expiry_and_conflict_are_never_retried(self):
+        for action, status in (("expired", 410), ("conflict", 409), ("ok", 200)):
+            with self.response(action) as response:
+                self.assertEqual(response.status, status)
+                self.assertEqual(
+                    response.headers.get_all("X-Should-Retry"),
+                    ["false"] if status != 200 else None,
+                )
+                response.read()
+        self.assertEqual(len(self.guest.calls), 3)
+
     def test_chunked_first_delta_is_immediate_and_busy_stream_is_not_shared(self):
         original = self.post()
         with self.response("stream") as response:
             self.assertEqual(self.guest.calls[-1][0], original)
             self.assertEqual(response.getheader("X-Session-ID"), SESSION)
             self.assertEqual(response.getheader("X-Orbit-History"), "imported")
-            self.assertIsNone(response.getheader("Transfer-Encoding"))
+            self.assertTrue(response.chunked)
+            self.assertIsNone(response.getheader("Content-Length"))
+            self.assertEqual(response.getheader("Connection"), "close")
             # The guest cannot send its final chunk until this test releases it.
             first = PersistentGuest.first
             self.assertEqual(response.read(len(first)), first)
@@ -1022,6 +1076,16 @@ class GuestPoolTest(unittest.TestCase):
             self.guest.release.set()
             self.assertEqual(response.read(), PersistentGuest.last)
         self.assertEqual(self.post(), original)
+
+    def test_truncated_guest_stream_is_not_a_clean_eof_or_replayed(self):
+        with self.response("truncated-stream") as response:
+            self.assertTrue(response.chunked)
+            self.assertEqual(response.read1(), PersistentGuest.first)
+            with self.assertRaises(http.client.IncompleteRead):
+                response.read()
+        peer = self.guest.calls[-1][0]
+        self.assertNotEqual(self.post(), peer)
+        self.assertEqual([row[1] for row in self.guest.calls], ["truncated-stream", ""])
 
     def test_retirement_drains_active_stream_without_putting_its_socket_back(self):
         with self.response("stream") as response:

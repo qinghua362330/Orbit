@@ -20,6 +20,7 @@ from urllib.parse import parse_qs
 
 import privacy
 import quota
+import resident
 from archive import Archive
 from browserlogin import Login, UNMANAGED
 from meter import UsageLedger
@@ -46,8 +47,7 @@ from turn_options import OPTIONS
 
 MAX_SESSIONS = 128
 ADMIN_CONTROLS = frozenset({"/v1/telemetry", "/v1/quota"})
-# Two idle terminals cover two back-to-back new chats. Only the CLI's
-# initialize handshake is sent, never a user or model turn.
+# Smaller single-model and non-persistent fixtures keep the legacy budget.
 STANDBY_TARGET = 2
 
 
@@ -438,6 +438,10 @@ def input_digest(req, prefix, latest):
 
 
 class Gateway(ThreadingHTTPServer):
+    # The accept backlog also serves status, billing and control requests.
+    # The execution limit is applied separately under the session lock.
+    request_queue_size = 64
+
     def __init__(
         self,
         users,
@@ -488,6 +492,7 @@ class Gateway(ThreadingHTTPServer):
         self.retiring = {}
         self.closing = False
         self.resident = None
+        self.pool = None
         self.refresh_after = 0
         self.refill = None
         self.meter = UsageLedger(meter_path)
@@ -503,6 +508,12 @@ class Gateway(ThreadingHTTPServer):
             self.reaper.shutdown(wait=True)
             raise
 
+    def _reap(self, action):
+        future = self.reaper.submit(action)
+        if self.pool:
+            future.add_done_callback(lambda _: self.pool.changed.set())
+        return future
+
     def _retire(self, slot, reason=None):
         # Called under the gateway lock. A new CLI for this exact session must
         # wait for its former process group to finish, but unrelated calls do not.
@@ -512,7 +523,7 @@ class Gateway(ThreadingHTTPServer):
             with contextlib.suppress(Failure):
                 self.archive.interrupt(slot, reason)
         self.saved.pop(slot.id, None)
-        future = self.reaper.submit(slot.close)
+        future = self._reap(slot.close)
         if self.archive and slot.version:
             self.retiring[slot.id] = future
         return future
@@ -544,6 +555,31 @@ class Gateway(ThreadingHTTPServer):
             return 1 if s.standby else 2
 
         self._retire(min(eligible, key=priority))
+
+    def _check_expired_tool(self, owner, req, prefix, identity=None):
+        # Only an exact, expired batch of pure results is provably gone.
+        # A mismatched ID, partial batch or ambiguous lookup is still a
+        # conflict. Separate Alma follow-up text is handled before _find.
+        if (
+            self.archive
+            and req.results
+            and prefix
+            and not req.prompt
+            and req.messages[-2]["role"] == "assistant"
+            and req.results.keys()
+            == {b["id"] for b in req.messages[-2]["content"] if b["type"] == "tool_use"}
+            and (expired := self.archive.timed_out_tool(owner, req, prefix))
+            and (identity is None or expired == identity)
+        ):
+            # Once a follow-up consumed this handoff it is a duplicate,
+            # even if the original row is still marked tool_timeout.
+            self.archive.check_input(
+                owner, digest(["alma-timeout-v1", expired]), req.affinity
+            )
+            raise Failure(
+                410,
+                "Tool handoff expired. Check the existing tool result before continuing. Do not run the tool again.",
+            )
 
     def _find(self, owner, req, identity, now, prefix, public, latest):
         if identity and req.joined_last_user:
@@ -607,6 +643,7 @@ class Gateway(ThreadingHTTPServer):
                     req.import_history = True
                     return None, None
                 if req.results:
+                    self._check_expired_tool(owner, req, prefix)
                     raise Failure(
                         409,
                         "No matching pending tool. Use the original session and tool IDs.",
@@ -647,6 +684,7 @@ class Gateway(ThreadingHTTPServer):
             latest_signed = prev.latest_signed_prefix
             row = None
         elif self.archive:
+            self._check_expired_tool(owner, req, prefix, identity)
             row = self.archive.lookup(owner, identity)
             head, profile, path = row["prefix"], row["profile"], row["route"]
             visible = row["visible_prefix"]
@@ -681,6 +719,7 @@ class Gateway(ThreadingHTTPServer):
         *,
         preparing=False,
         standby=False,
+        standby_epoch=None,
         request_id=None,
     ):
         # A replaced installation must not turn an intact conversation into
@@ -737,127 +776,201 @@ class Gateway(ThreadingHTTPServer):
             and (identity or prefix)
         ):
             latest = history_key(req.messages[-1:])
-        with self.lock:
-            if self.closing:
-                raise Failure(503, "Stopping")
-            now = time.monotonic()
-            expired = followup and self.archive.timed_out_tool(owner, req, prefix)
-            recovery = None
-            if expired:
-                # Reserve one continuation per expired handoff. An automatic
-                # retry must never deliver results or start a second import.
-                recovery = digest(["alma-timeout-v1", expired])
-                self.archive.check_input(owner, recovery, req.affinity)
-                validate_import(req.messages, include_last=True)
-                req.import_history = True
-                req.prompt = req.timeout_prompt
-                prev = row = None
-            else:
-                prev, row = self._find(
-                    owner, req, identity, now, prefix, public, latest
-                )
-            if (
-                not prev
-                and row is None
-                and not preparing
-                and not req.results
-                and not req.import_history
-            ):
-                # Match only blank, opted-in workers. A named blank wins over
-                # a standby regardless of the order of their handshakes.
-                prev = min(
-                    (
-                        v
-                        for v in reversed(self.saved.values())
-                        if v.owner == owner
-                        and not v.prefix
-                        and v.profile == req.profile
-                        and v.tokens == req.tokens
-                        and v.deadline > now
-                        and v.auto_claim
-                    ),
-                    default=None,
-                    key=lambda v: v.standby,
-                )
-            delivery = req.live_results
-            if delivery.keys() != (prev.pending.keys() if prev else set()):
-                raise Failure(409, "Missing or mismatched tool results")
-            if delivery and req.tokens != prev.tokens:
-                raise Failure(409, "Keep the same token budget for a pending tool")
-            if not delivery and not standby:
-                busy = [
-                    s.owner
-                    for s in [*self.running, *self.saved.values()]
-                    if not s.standby and (s.pending or s in self.running)
-                ]
-                if len(busy) >= 8 or busy.count(owner) >= 4:
+        original_prompt = req.prompt
+        deadline = time.monotonic() + resident.DRAIN_TIMEOUT
+        waiting_epoch = None
+        while True:
+            with self.lock:
+                if self.closing:
+                    raise Failure(503, "Stopping")
+                if waiting_epoch is not None and waiting_epoch != self.login_epoch:
                     raise Failure(
-                        429, "No free terminal. Finish or cancel pending calls."
+                        409, "Login changed while waiting. Check the account."
                     )
-            if prev:
-                slot = self.saved.pop(prev.id)
-                if slot.standby:
-                    slot.name = ""
-                    slot.reserved = slot.standby = False
-            else:
-                self._make_room(owner, standby)
-                slot = Slot(
-                    owner, archive=self.archive, row=row, official=self.official
-                )
-                slot.cooling = self.retiring.pop(slot.id, None)
-                slot.reserved = preparing
-                slot.standby = standby
-                slot.login_epoch = self.login_epoch
-            slot.started = now
-            slot.timing = {}
-            slot.history_mode = None
-            slot.first_block_kind = None
-            slot.pending_echo = None
-            slot.pending_client = None
-            if not slot.prefix:
-                slot.affinity = req.affinity
-            slot.scope_digest = req.scope_digest
-            if req.import_history:
-                slot.prefix, slot.visible_prefix = prefix, public
-            slot.input_digest = (
-                input_digest(req, slot.visible_prefix or slot.prefix, latest)
-                if latest and slot.prefix
-                else recovery
-            )
-            slot.tokens = req.tokens
-            slot.model = req.model
-            slot.profile = req.profile
-            slot.path = req.path
-            slot.warming = preparing
-            slot.auto_claim = False
-            slot.can_chat = plain_conversation(req.path, req.model, req.profile)
-            slot.first_ms = None
-            slot.elapsed_ms = None
-            slot.meter_usage = {}
-            slot.reused = bool(delivery)
-            slot.last_request_id = request_id
-            if self.archive and not preparing:
-                # Durable intent precedes stdin / first tool reply. A crash
-                # after this point is never treated as permission to retry.
-                try:
-                    if expired:
-                        self.archive.write(slot, "running", timeout_source=expired)
-                    else:
-                        phase = "delivering" if delivery else "running"
-                        # Reserve every accepted client presentation against
-                        # retries, even when the original response was echoed.
-                        alternatives = ()
-                        if latest and slot.version:
-                            alternatives = tuple(
-                                input_digest(req, view, latest)
-                                for view in self.archive.echo_inputs(slot.id)
-                            )
-                        self.archive.write(slot, phase, alternates=alternatives)
-                except BaseException:
-                    self._retire(slot)
-                    raise
-            self.running.add(slot)
-            return slot
+                if standby_epoch is not None and (
+                    standby_epoch != self.login_epoch or not self._standby_needed()
+                ):
+                    # Demand, privacy or the account changed while parsing the preset.
+                    return None
+                now = time.monotonic()
+                req.import_history = False
+                req.prompt = original_prompt
+                req.echo_prefix = req.client_prefix = req.settled_prefix = None
+                if followup:
+                    # Observe the same expiration boundary as _find, even
+                    # between two background service_actions ticks.
+                    for handoff in tuple(self.saved.values()):
+                        if (
+                            handoff.owner == owner
+                            and handoff.pending
+                            and handoff.deadline <= now
+                        ):
+                            self._retire(handoff, "tool_timeout")
+                expired = followup and self.archive.timed_out_tool(owner, req, prefix)
+                recovery = None
+                if expired:
+                    # Reserve one continuation per expired handoff. An automatic
+                    # retry must never deliver results or start a second import.
+                    recovery = digest(["alma-timeout-v1", expired])
+                    self.archive.check_input(owner, recovery, req.affinity)
+                    validate_import(req.messages, include_last=True)
+                    req.import_history = True
+                    req.prompt = req.timeout_prompt
+                    prev = row = None
+                else:
+                    prev, row = self._find(
+                        owner, req, identity, now, prefix, public, latest
+                    )
+                if (
+                    not prev
+                    and row is None
+                    and not preparing
+                    and not req.results
+                    and not req.import_history
+                ):
+                    # Match only blank, opted-in workers. A named blank wins over
+                    # a standby regardless of the order of their handshakes.
+                    prev = min(
+                        (
+                            v
+                            for v in reversed(self.saved.values())
+                            if v.owner == owner
+                            and not v.prefix
+                            and v.profile == req.profile
+                            and v.tokens == req.tokens
+                            and v.deadline > now
+                            and v.auto_claim
+                        ),
+                        default=None,
+                        key=lambda v: v.standby,
+                    )
+                delivery = req.live_results
+                if delivery.keys() != (prev.pending.keys() if prev else set()):
+                    raise Failure(409, "Missing or mismatched tool results")
+                if delivery and req.tokens != prev.tokens:
+                    raise Failure(409, "Keep the same token budget for a pending tool")
+                if not delivery and not standby:
+                    busy = [
+                        s.owner
+                        for s in [*self.running, *self.saved.values()]
+                        if not s.standby and (s.pending or s in self.running)
+                    ]
+                    if len(busy) >= 8 or busy.count(owner) >= resident.TURNS:
+                        raise Failure(
+                            429, "No free terminal. Finish or cancel pending calls."
+                        )
+                if self.pool is None or self.pool.has_room(self.running, prev):
+                    return self._reserve(
+                        owner,
+                        req,
+                        now,
+                        prev,
+                        row,
+                        preparing,
+                        standby,
+                        prefix,
+                        public,
+                        latest,
+                        expired,
+                        recovery,
+                        request_id,
+                    )
+                if standby:
+                    return None
+                # No row or input has been claimed yet. Wait only for a CLI
+                # to drain, then repeat all identity, tool and replay checks.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Failure(503, "A previous terminal is still stopping")
+                waiting_epoch = self.login_epoch
+                self.trim_warm(reserve=1)
+            # Periodically recheck even if another waiter consumed the signal.
+            self.pool.changed.wait(min(remaining, 0.1))
+
+    def _reserve(
+        self,
+        owner,
+        req,
+        now,
+        prev,
+        row,
+        preparing,
+        standby,
+        prefix,
+        public,
+        latest,
+        expired,
+        recovery,
+        request_id,
+    ):
+        # Called with the registry locked, immediately after admission.
+        delivery = req.live_results
+        if prev:
+            slot = self.saved.pop(prev.id)
+            if slot.standby:
+                slot.name = ""
+                slot.reserved = slot.standby = False
+        else:
+            self._make_room(owner, standby)
+            slot = Slot(owner, archive=self.archive, row=row, official=self.official)
+            slot.cooling = self.retiring.pop(slot.id, None)
+            slot.reserved = preparing
+            slot.standby = standby
+            slot.login_epoch = self.login_epoch
+        slot.started = now
+        slot.timing = {}
+        slot.history_mode = None
+        slot.first_block_kind = None
+        slot.pending_echo = None
+        slot.pending_client = None
+        if not slot.prefix:
+            slot.affinity = req.affinity
+        slot.scope_digest = req.scope_digest
+        if req.import_history:
+            slot.prefix, slot.visible_prefix = prefix, public
+        slot.input_digest = (
+            input_digest(req, slot.visible_prefix or slot.prefix, latest)
+            if latest and slot.prefix
+            else recovery
+        )
+        slot.tokens = req.tokens
+        slot.model = req.model
+        slot.profile = req.profile
+        slot.path = req.path
+        slot.warming = preparing
+        slot.auto_claim = False
+        slot.can_chat = plain_conversation(req.path, req.model, req.profile)
+        slot.first_ms = None
+        slot.elapsed_ms = None
+        slot.meter_usage = {}
+        slot.reused = bool(delivery)
+        slot.last_request_id = request_id
+        if self.archive and not preparing:
+            # Durable intent precedes stdin / first tool reply. A crash
+            # after this point is never treated as permission to retry.
+            try:
+                if expired:
+                    self.archive.write(slot, "running", timeout_source=expired)
+                else:
+                    phase = "delivering" if delivery else "running"
+                    # Reserve every accepted client presentation against
+                    # retries, even when the original response was echoed.
+                    alternatives = ()
+                    if latest and slot.version:
+                        alternatives = tuple(
+                            input_digest(req, view, latest)
+                            for view in self.archive.echo_inputs(slot.id)
+                        )
+                    self.archive.write(slot, phase, alternates=alternatives)
+            except BaseException:
+                self._retire(slot)
+                raise
+        self.running.add(slot)
+        if self.pool:
+            self.pool.members.add(slot)
+            if not standby:
+                self.trim_warm()
+        return slot
 
     def keep(self, slot, req, msg=None):
         if msg:
@@ -913,15 +1026,32 @@ class Gateway(ThreadingHTTPServer):
                         slot, "waiting_tool" if slot.pending else "ready", echoes=echoes
                     )
             self.running.discard(slot)
-            if slot.login_epoch != self.login_epoch:
+            current_epoch = slot.login_epoch == self.login_epoch
+            if not current_epoch:
                 if slot.standby:
                     # A blank process was still initializing during sign-in.
                     self._retire(slot)
                     self._schedule_standby()
                     return
                 self._cool_idle(slot)
+            elif slot.discard_cli:
+                # A non-tool stop suppressed the CLI's draft. Never feed a
+                # subsequent turn into that process or a stale MCP bridge.
+                self._cool_idle(slot)
             if slot.standby and self.mode == "live" and slot.discovered_models:
                 self.discovered_models = slot.discovered_models
+            if self.pool and current_epoch:
+                if slot.standby:
+                    self.pool.discover(slot.discovered_models)
+                elif (
+                    msg
+                    and slot.turns == 1
+                    and not req.import_history
+                    and not slot.discard_cli
+                ):
+                    spare = self.pool.observe(req, self.saved.values())
+                    if spare:
+                        self._retire(spare)
             slot.warming = False
             slot.deadline = time.monotonic() + (
                 self.timeout_tools if slot.pending else 1800
@@ -931,30 +1061,39 @@ class Gateway(ThreadingHTTPServer):
             if msg:
                 self._schedule_standby()
 
-    def record(self, slot, request_id, status):
+    @staticmethod
+    def receipt(slot, request_id, status):
+        # A new turn may claim the worker as soon as keep releases the lock.
+        # Freeze this turn before then, without doing meter I/O under the lock.
         slot.elapsed_ms = round((time.monotonic() - slot.started) * 1000, 2)
+        return {
+            "owner": slot.owner,
+            "session": slot.id,
+            "model": slot.model,
+            "route": slot.path,
+            "request_id": request_id,
+            "status": status,
+            "usage": slot.meter_usage.copy(),
+            "first_ms": slot.first_ms,
+            "elapsed_ms": slot.elapsed_ms,
+            "reused": slot.reused,
+            "history_mode": slot.history_mode,
+            "first_block_kind": slot.first_block_kind,
+            "timing": slot.timing.copy(),
+        }
+
+    def record(self, slot, request_id, status):
+        self.save_receipt(self.receipt(slot, request_id, status))
+
+    def save_receipt(self, receipt):
         try:
-            self.meter.record(
-                owner=slot.owner,
-                session=slot.id,
-                model=slot.model,
-                route=slot.path,
-                request_id=request_id,
-                status=status,
-                usage=slot.meter_usage,
-                first_ms=slot.first_ms,
-                elapsed_ms=slot.elapsed_ms,
-                reused=slot.reused,
-                history_mode=slot.history_mode,
-                first_block_kind=slot.first_block_kind,
-                timing=slot.timing,
-            )
+            self.meter.record(**receipt)
         except Exception:  # noqa: BLE001 - never repeat inference to repair accounting
             # A statistics failure must never cause a second paid inference.
             with self.lock:
                 self.meter_errors += 1
 
-    def prepare_session(self, owner, body, *, standby=False):
+    def prepare_session(self, owner, body, *, standby=False, standby_epoch=None):
         check(
             set(body)
             <= OPTIONS | {"name", "model", "max_tokens", "system", "auto_claim"},
@@ -979,7 +1118,11 @@ class Gateway(ThreadingHTTPServer):
         )
         req.path = "/v1/messages"
         req.previous_id = None
-        slot = self.claim(owner, req, preparing=True, standby=standby)
+        slot = self.claim(
+            owner, req, preparing=True, standby=standby, standby_epoch=standby_epoch
+        )
+        if slot is None:
+            return None
         try:
             slot.name = "预热终端 " + slot.id[:6] if standby else name
             slot.auto_claim = body.get("auto_claim", False)
@@ -995,7 +1138,7 @@ class Gateway(ThreadingHTTPServer):
         # session ID stay intact when the process is replaced after the turn.
         if not slot.pending:
             if slot.terminal and not slot.cooling:
-                slot.cooling = self.reaper.submit(slot.end_process)
+                slot.cooling = self._reap(slot.end_process)
             slot.login_epoch = self.login_epoch
 
     def _refresh_signed_in_standby(self):
@@ -1006,6 +1149,8 @@ class Gateway(ThreadingHTTPServer):
                 return
             self.login_epoch += 1
             self.discovered_models = ()
+            if self.pool:
+                self.pool.reset()
             for slot in list(self.saved.values()):
                 if slot.standby and not slot.turns and not slot.pending:
                     self._retire(slot)
@@ -1050,32 +1195,41 @@ class Gateway(ThreadingHTTPServer):
     def enable_resident(self, owner):
         if self.users != {owner}:
             raise ValueError("A managed VM must have a single owner")
+        if self.mode == "live" or (self.mode == "demo" and self.archive):
+            self.pool = resident.ResidentPool()
         self._prepare_standby(owner)
         with self.lock:
             self.resident = owner
             self._schedule_standby()
 
-    def _prepare_standby(self, owner):
-        # Keep a blank process for each way of selecting the default model.
-        # Existing transcripts and explicit reservations must keep their
-        # exact model/profile, even when the alias currently resolves to it.
-        model = self.models[0]
+    def _prepare_standby(self, owner, *, refill=False):
+        # The first initialize discovers aliases before serving. Every later
+        # claim revalidates demand under the lock, including the login epoch.
         with self.lock:
-            if any(s.standby and s.model == model for s in self.saved.values()):
-                model = next(
-                    (m for m, _, alias in self.discovered_models if alias == model),
-                    model,
-                )
-        self.prepare_session(owner, {"auto_claim": True, "model": model}, standby=True)
+            epoch = self.login_epoch if refill else None
+            preset = (
+                self.pool.next_blank(self.saved.values())
+                if self.pool
+                else resident.Preset(self.models[0])
+            )
+        if preset:
+            self.prepare_session(
+                owner, preset.options(), standby=True, standby_epoch=epoch
+            )
 
     def _standby_needed(self):
+        target = STANDBY_TARGET
+        if self.pool:
+            # One discovery handshake per account, even when memory pressure
+            # prevents keeping an idle worker. Discard it after initialization.
+            target = max(self.pool.blanks, int(self.pool.discovery_needed))
         return (
             self.resident is not None
             and not self.closing
             and self.refresh_after <= time.monotonic()
             and len(self.running) + len(self.saved) < MAX_SESSIONS
-            and sum(s.standby for s in (*self.saved.values(), *self.running))
-            < STANDBY_TARGET
+            and (not self.pool or not self.running)
+            and sum(s.standby for s in (*self.saved.values(), *self.running)) < target
         )
 
     def _schedule_standby(self):
@@ -1087,25 +1241,37 @@ class Gateway(ThreadingHTTPServer):
         # This only performs the CLI initialization handshake. No user messages,
         # model calls, or automatic retries of failed requests are allowed here.
         try:
-            for _ in range(STANDBY_TARGET):
+            for _ in range(resident.TURNS if self.pool else STANDBY_TARGET):
                 with self.lock:
                     if not self._standby_needed():
                         return
-                self._prepare_standby(self.resident)
+                self._prepare_standby(self.resident, refill=True)
         except (Failure, OSError, ValueError, StopIteration):
             with self.lock:
                 self.refresh_after = time.monotonic() + 60
 
-    def trim_warm(self):
+    def trim_warm(self, *, reserve=0):
         # Run under the gateway lock. A returning session waits for its own
         # retirement only. Slow process shutdown cannot block other requests.
         now = time.monotonic()
         warm = {}
+        spares = 0
+        if self.pool:
+            # Reserve room for every foreground launch before it leaves the
+            # lock. Never evict an in-flight process or a pending tool.
+            busy = sum(not s.standby for s in self.running)
+            busy += sum(bool(s.pending) for s in self.saved.values())
+            per_owner = max(0, self.pool.chats - busy - reserve)
+        else:
+            per_owner = 2
         for s in reversed(list(self.saved.values())):
             if s.pending or not s.terminal or s.cooling:
                 continue
             if s.standby:
-                if s.terminal.process.poll() is None:
+                if self.pool and spares >= self.pool.blanks:
+                    self._retire(s)
+                elif s.terminal.process.poll() is None:
+                    spares += 1
                     s.warm_until = now + 120
                     s.deadline = now + 1800
                 else:
@@ -1116,21 +1282,21 @@ class Gateway(ThreadingHTTPServer):
             count = warm.get(s.owner, 0)
             if (
                 s.owner == self.resident
-                and (count == 0 or (count < 2 and s.prefix))
+                and count < per_owner
+                and (count == 0 or s.prefix)
                 and sum(warm.values()) < 4
                 and s.deadline > now
                 and s.terminal.process.poll() is None
             ):
-                # Keep both sides of an alternating conversation hot within
-                # the existing two-worker limit. Never extend a chat's lease.
+                # Renew the process without extending a chat's own lease.
                 if s.auto_claim and not s.prefix:
                     s.deadline = now + 1800
                 s.warm_until = min(now + 120, s.deadline)
-            if s.warm_until <= now or count >= 2 or sum(warm.values()) >= 4:
+            if s.warm_until <= now or count >= per_owner or sum(warm.values()) >= 4:
                 if self.archive and s.version:
                     self._retire(s)
                 else:
-                    s.cooling = self.reaper.submit(s.end_process)
+                    s.cooling = self._reap(s.end_process)
             else:
                 warm[s.owner] = count + 1
 
@@ -1144,6 +1310,8 @@ class Gateway(ThreadingHTTPServer):
                 with contextlib.suppress(Failure):
                     self.archive.interrupt(slot, slot.interruption)
         slot.close()
+        if self.pool:
+            self.pool.changed.set()
 
     def describe(self, s):
         t = s.terminal
@@ -1255,7 +1423,18 @@ class Gateway(ThreadingHTTPServer):
                 errors=self.archive.errors if self.archive else 0,
                 enabled=bool(self.archive),
             )
-            return {"sessions": list(rows.values()), "history": totals}
+            result = {"sessions": list(rows.values()), "history": totals}
+            if self.pool and owner == self.resident:
+                result["process_pool"] = {
+                    "standby_target": self.pool.blanks,
+                    "standby_ready": sum(s["warm"] and s["standby"] for s in live),
+                    "warm_chats": sum(
+                        s["warm"] and s["state"] == "idle" and bool(s["turns"])
+                        for s in live
+                    ),
+                    "pressure": self.pool.pressure,
+                }
+            return result
 
     def release(self, owner, identity):
         with self.lock:
@@ -1276,13 +1455,21 @@ class Gateway(ThreadingHTTPServer):
             retirement.result()
         if slot:
             slot.close()
+            if self.pool:
+                self.pool.changed.set()
         if forgotten:
             self.archive.remove_workspace(owner, identity)
 
     def service_actions(self):
+        memory = resident.available_mib() if self.pool else None
         with self.lock:
             if self.closing:
                 return
+            if self.pool:
+                self.pool.collect(self.running)
+                self.pool.check_memory(
+                    memory, sum(s.standby for s in self.saved.values())
+                )
             now = time.monotonic()
             self.retiring = {k: v for k, v in self.retiring.items() if not v.done()}
             stale = []
@@ -1350,6 +1537,8 @@ class Gateway(ThreadingHTTPServer):
                 # Blank workers already inside initialize retire on keep().
                 # Never discard session history just to replace the CLI.
                 self.login_epoch += 1
+                if self.pool:
+                    self.pool.reset()
                 for slot in list(self.saved.values()):
                     if slot.standby:
                         self._retire(slot)
@@ -1426,6 +1615,8 @@ class Gateway(ThreadingHTTPServer):
     def server_close(self):
         with self.lock:
             self.closing = True
+            if self.pool:
+                self.pool.changed.set()
             slots = list(self.saved.values()) + list(self.running)
             self.saved.clear()
         for s in slots:
@@ -1526,7 +1717,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        if status == 409:
+        if status in (409, 410):
             self.send_header("X-Should-Retry", "false")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1569,6 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
             401: "authentication_error",
             404: "not_found_error",
             409: "invalid_request_error",
+            410: "invalid_request_error",
             429: "rate_limit_error",
         }.get(status, "api_error")
         payload = {
@@ -1686,6 +1878,13 @@ class Handler(BaseHTTPRequestHandler):
         slot = None
         request_id = "req_" + secrets.token_hex(16)
         recorded = False
+
+        def record_failure(status="error"):
+            nonlocal recorded
+            if slot and not recorded:
+                self.server.record(slot, request_id, status)
+                recorded = True
+
         try:
             owner = self.auth()
             path = self.path.partition("?")[0]
@@ -1825,11 +2024,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.history_mode = "new"
             slot.history_mode = self.history_mode
             msg = slot.turn(req, emit)
-            self.server.record(slot, request_id, "tool" if slot.pending else "ok")
-            recorded = True
+            receipt = self.server.receipt(
+                slot, request_id, "tool" if slot.pending else "ok"
+            )
             self.server.keep(slot, req, msg)
             # A broken client after a complete response cannot revoke a new turn.
             slot = None
+            self.server.save_receipt(receipt)
             if req.stream:
                 for event in held:
                     emit(event, committed=True)
@@ -1858,14 +2059,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.finish_stream()
             else:
                 self.send_data(adapter.response(msg) if adapter else msg)
-            slot = None
         except Failure as e:
+            record_failure()
             self.error(e.code, str(e))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-            if slot and not recorded:
-                self.server.record(slot, request_id, "cancelled")
-                recorded = True
+            record_failure("cancelled")
         except (
             ValueError,
             TypeError,
@@ -1874,6 +2073,7 @@ class Handler(BaseHTTPRequestHandler):
             IndexError,
             RecursionError,
         ) as e:
+            record_failure()
             if slot is None:
                 self.error(
                     400, str(e)[:180] if type(e) is ValueError else "Malformed request"
@@ -1881,11 +2081,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.error(502, "Unexpected CLI or adapter response")
         except Exception as e:  # noqa: BLE001 - keep private CLI errors out of HTTP replies
+            record_failure()
             self.error(500, "Gateway failure: " + type(e).__name__)
         finally:
             if slot:
-                if not recorded:
-                    self.server.record(slot, request_id, "error")
+                record_failure()
                 self.server.drop(slot)
 
 

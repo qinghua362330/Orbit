@@ -220,6 +220,7 @@ test -x {remote}
         "proxyenv",
         "privacy",
         "quota",
+        "resident",
         "contracts",
         "media",
         "openai_input",

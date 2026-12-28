@@ -1,12 +1,17 @@
 """本机集成测试：真实 Claude Code CLI + 模拟上游，不需要真实凭据。"""
 
 import json
+import time
 import unittest
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from gateway import start_gateway
 from mock_model import start_mock
+from runtime import Failure, Slot
+from schema import Request as ModelRequest
+from turn_options import PREFIX
 
 A = "user-a-test-key-123456789"
 B = "user-b-test-key-123456789"
@@ -49,6 +54,229 @@ def result(call_id, content):
 
 def text_of(reply):
     return "".join(b["text"] for b in reply["content"] if b["type"] == "text")
+
+
+class ToolStopTests(unittest.TestCase):
+    """Synthetic CLI frames and in-memory MCP receipts, without a subprocess."""
+
+    def setUp(self):
+        with patch("runtime.tempfile.TemporaryDirectory") as temp:
+            temp.return_value.name = "/unused"
+            self.slot = Slot("fixture")
+        self.addCleanup(self.slot.close)
+        self.slot.folder = Mock()
+        self.slot.folder.iterdir.return_value = ()
+        self.req = ModelRequest(
+            {
+                "model": "sonnet",
+                "messages": [user("check")],
+                "tools": [
+                    TOOL,
+                    {"type": "web_search_20250305", "name": "web_search"},
+                ],
+            },
+            native_cache=True,
+        )
+        self.req.path = "/v1/messages"
+        self.stream = []
+
+    @staticmethod
+    def draft(args, identity="private"):
+        return (
+            {"type": "tool_use", "id": identity, "name": PREFIX + TOOL["name"]},
+            {"type": "input_json_delta", "partial_json": args},
+        )
+
+    @staticmethod
+    def receipt(identity, value):
+        path = Mock(suffix=".call")
+        path.read_text.return_value = json.dumps(
+            {"id": identity, "name": TOOL["name"], "input": {"id": value}}
+        )
+        return path
+
+    def turn(self, reason, *blocks, open_last=False, prior=None, tail="cli_end"):
+        frames = [{"type": "message_start", "message": {"usage": {"input_tokens": 4}}}]
+        for i, (block, delta) in enumerate(blocks):
+            frames.append({"type": "content_block_start", "content_block": block})
+            frames.append({"type": "content_block_delta", "delta": delta})
+            if not open_last or i + 1 < len(blocks):
+                frames.append({"type": "content_block_stop"})
+        if prior:
+            frames.append({"type": "message_delta", "delta": {"stop_reason": prior}})
+        frames.extend(
+            [
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": reason, "stop_details": {"type": "test"}},
+                    "usage": {"output_tokens": 37, "cache_read_input_tokens": 11},
+                },
+                {"type": "message_stop"},
+                {"type": tail},
+            ]
+        )
+        self.slot.events = iter(frames)
+        self.stream.clear()
+        return self.slot.turn(self.req, self.stream.append)
+
+    def test_non_tool_stops_keep_text_hosted_blocks_indices_and_final_usage(self):
+        before = ({"type": "text"}, {"type": "text_delta", "text": "before"})
+        hosted = (
+            {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {}},
+            {"type": "input_json_delta", "partial_json": '{"query":"public"}'},
+        )
+        after = ({"type": "text"}, {"type": "text_delta", "text": "after"})
+        for reason in ("refusal", "max_tokens"):
+            with self.subTest(reason=reason):
+                msg = self.turn(
+                    reason,
+                    before,
+                    self.draft('{"id":"private"}'),
+                    hosted,
+                    self.draft('{"id":', "private2"),
+                    after,
+                )
+                self.assertEqual(msg["stop_reason"], reason)
+                self.assertEqual(msg["stop_details"], {"type": "test"})
+                self.assertEqual(text_of(msg), "beforeafter")
+                self.assertEqual(len(msg["content"]), 3)
+                self.assertEqual(msg["content"][1]["type"], "server_tool_use")
+                self.assertEqual(msg["content"][1]["input"], {"query": "public"})
+                self.assertNotIn("private", json.dumps([msg, self.stream]))
+                self.assertEqual(
+                    [e["index"] for e in self.stream if "index" in e],
+                    [0, 0, 0, 1, 1, 1, 2, 2, 2],
+                )
+                usage = {
+                    "input_tokens": 4,
+                    "output_tokens": 37,
+                    "cache_read_input_tokens": 11,
+                }
+                self.assertEqual(msg["usage"], usage)
+                self.assertEqual(self.slot.meter_usage, usage)
+                self.assertFalse(self.slot.pending)
+                self.assertTrue(self.slot.discard_cli)
+                self.assertEqual(self.slot.warm_until, 0)
+        self.slot.folder.glob.assert_not_called()
+
+    def test_truncated_last_draft_has_no_handoff_even_without_a_block_stop(self):
+        msg = self.turn("max_tokens", self.draft('{"id":'), open_last=True)
+        self.assertEqual(msg["content"], [])
+        self.assertEqual([e["type"] for e in self.stream], ["message_start"])
+        self.assertEqual(msg["stop_reason"], "max_tokens")
+        self.assertFalse(self.slot.pending)
+
+    def test_declined_draft_with_live_callback_fails_closed_even_at_cli_end(self):
+        path = self.receipt("private", "secret")
+        for reads in ([[path]], [[], [path]]):
+            self.slot.folder.iterdir.side_effect = reads
+            with self.assertRaisesRegex(Failure, "Unexpected MCP callback"):
+                self.turn("refusal", self.draft('{"id":"secret"}'))
+            self.assertEqual(self.slot.interruption, "tool_interrupted")
+            self.assertTrue(self.slot.discard_cli)
+            self.assertFalse(self.slot.pending)
+            self.assertEqual(self.slot.meter_usage["output_tokens"], 37)
+            self.assertEqual(len(self.stream), 1)
+        path.rename.assert_not_called()
+
+    def test_late_callback_cannot_stall_the_cli_result_wait(self):
+        self.slot.deadline = time.monotonic() + 30
+        self.slot.discard_cli = True
+        self.slot.folder.iterdir.side_effect = [(), [self.receipt("a", "42")]]
+        with patch("runtime.selectors.DefaultSelector") as selector:
+            wait = selector.return_value.__enter__.return_value.select
+            wait.return_value = []
+            with self.assertRaisesRegex(Failure, "Unexpected MCP callback"):
+                next(self.slot.read_cli(Mock()))
+            wait.assert_called_once_with(0.1)
+
+    def test_refusal_with_no_draft_checks_for_orphans_but_keeps_a_clean_cli(self):
+        msg = self.turn("refusal")
+        self.assertEqual(msg["stop_reason"], "refusal")
+        self.assertFalse(self.slot.discard_cli)
+        self.slot.folder.iterdir.return_value = [self.receipt("a", "42")]
+        with self.assertRaisesRegex(Failure, "Unexpected MCP callback"):
+            self.turn("refusal")
+        self.assertTrue(self.slot.discard_cli)
+
+    def test_no_success_for_unproven_stops_or_invalid_real_tool_arguments(self):
+        for reason, args, error, extra in (
+            ("tool_use", '{"id":', "Invalid tool input JSON", {}),
+            ("tool_use", "[]", "JSON object", {}),
+            ("end_turn", "{}", "Incomplete model response", {}),
+            (None, "{}", "Incomplete model response", {}),
+            ("refusal", "{}", "Conflicting model stop", {"prior": "tool_use"}),
+            ("max_tokens", "{}", "Unexpected follow-up", {"tail": "message_start"}),
+        ):
+            with self.subTest(reason=reason, error=error):
+                with self.assertRaisesRegex(Failure, error) as failure:
+                    self.turn(reason, self.draft(args), **extra)
+                self.assertEqual(failure.exception.code, 502)
+                self.assertEqual(self.slot.meter_usage["output_tokens"], 37)
+                self.assertEqual([e["type"] for e in self.stream], ["message_start"])
+                self.assertFalse(self.slot.pending)
+        self.slot.folder.glob.assert_not_called()
+
+    def test_real_tool_still_requires_strict_schema_before_receipt(self):
+        contract = object()
+        self.req.strict = {TOOL["name"]: contract}
+        with (
+            patch("runtime.contracts.matches", return_value=False) as validate,
+            self.assertRaisesRegex(Failure, "strict schema"),
+        ):
+            self.turn("tool_use", self.draft('{"id":3}'))
+        validate.assert_called_once_with(contract, {"id": 3})
+        self.slot.folder.glob.assert_not_called()
+        self.assertEqual(self.slot.meter_usage["output_tokens"], 37)
+
+    def test_bad_second_callback_cannot_publish_the_first_call(self):
+        first = self.receipt("a", "1")
+        self.slot.folder.glob.return_value = [first, self.receipt("b", "wrong")]
+        with self.assertRaisesRegex(Failure, "MCP arguments changed"):
+            self.turn(
+                "tool_use", self.draft('{"id":"1"}', "a"), self.draft('{"id":"2"}', "b")
+            )
+        first.rename.assert_not_called()
+        self.assertEqual([e["type"] for e in self.stream], ["message_start"])
+        self.assertFalse(self.slot.pending)
+        self.assertTrue(self.slot.discard_cli)
+
+    def test_serial_mcp_callbacks_are_still_checked_on_delivery(self):
+        a, b = self.receipt("a", "1"), self.receipt("b", "2")
+        self.slot.folder.glob.side_effect = [[a], [b]]
+        msg = self.turn(
+            "tool_use", self.draft('{"id":"1"}', "a"), self.draft('{"id":"2"}', "b")
+        )
+        first, second = msg["content"]
+        results = {second["id"]: "two", first["id"]: "one"}
+        with patch("runtime.publish") as send:
+            with self.assertRaises(Failure) as partial:
+                self.slot.deliver({first["id"]: "one"})
+            self.assertEqual(partial.exception.code, 409)
+            send.assert_not_called()
+            self.slot.deliver(results)
+            with self.assertRaises(Failure) as replay:
+                self.slot.deliver(results)
+            self.assertEqual(replay.exception.code, 409)
+            self.assertEqual(
+                [call.args[1] for call in send.call_args_list], ["one", "two"]
+            )
+        self.assertFalse(self.slot.pending)
+        self.assertFalse(self.slot.outstanding)
+
+    def test_real_tool_requires_matching_receipt_before_public_events(self):
+        path = self.receipt("private", "42")
+        self.slot.folder.glob.return_value = [path]
+        path.rename.side_effect = lambda _: self.assertEqual(len(self.stream), 1)
+        msg = self.turn("tool_use", self.draft('{"id":"42"}'))
+        path.rename.assert_called_once()
+        (block,) = msg["content"]
+        self.assertEqual(block["input"], {"id": "42"})
+        self.assertEqual(set(self.slot.pending), {block["id"]})
+        self.assertNotIn("private", json.dumps([msg, self.stream]))
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertEqual(self.stream[1]["content_block"]["id"], block["id"])
+        self.assertFalse(self.slot.discard_cli)
 
 
 class GatewayTests(unittest.TestCase):

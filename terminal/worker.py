@@ -454,7 +454,21 @@ class Handler(BaseHTTPRequestHandler):
                     else "未能完成槽内控制操作。"
                 )
                 raise Invalid(response.status, message)
+            # A close-delimited SSE response cannot distinguish guest failure
+            # from success at EOF. Decode the authenticated guest framing, then
+            # frame each available block anew for the Rust HTTP/1.1 client.
+            chunked = (
+                path in INFERENCE_PATHS
+                and self.request_version == "HTTP/1.1"
+                and response.chunked
+            )
+            if chunked:
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = True
             self.send_response(response.status)
+            if chunked:
+                self.send_header("Connection", "close")
+                self.send_header("Transfer-Encoding", "chunked")
             sessions = response.headers.get_all("X-Session-ID", [])
             if not control and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
                 self.send_header("X-Session-ID", sessions[0])
@@ -468,7 +482,7 @@ class Handler(BaseHTTPRequestHandler):
                     "tool",
                 ):
                     self.send_header("X-Orbit-History", modes[0])
-                if response.status == 409:
+                if response.status in (409, 410):
                     self.send_header("X-Should-Retry", "false")
             for k in (
                 "Content-Type",
@@ -482,5 +496,12 @@ class Handler(BaseHTTPRequestHandler):
             # read1 returns the first available bytes, even for a single
             # partial text delta. Do not wait to fill a buffer or for EOF.
             while chunk := response.read1(65536):
+                if chunked:
+                    chunk = b"%x\r\n" % len(chunk) + chunk + b"\r\n"
                 self.wfile.write(chunk)
+                self.wfile.flush()
+            # On a read error or premature EOF, close without a zero chunk.
+            # An interrupted stream must reach the gateway as a read error.
+            if chunked and response.isclosed() and response.chunk_left is None:
+                self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
