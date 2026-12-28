@@ -8,7 +8,7 @@ from email.message import Message
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import mock_model
 import resident
@@ -19,6 +19,21 @@ from runtime import Failure
 from schema import Request, digest
 from test_gateway import ALMA_BASH, TOOL, A, assistant, result, text_of, user
 from test_media import IMAGE, block
+
+
+SEARCH = {
+    "name": "ToolSearch",
+    "input_schema": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+}
+DISCOVERED = {**TOOL, "name": "mcp__client__lookup", "defer_loading": True}
+
+
+def reference(name):
+    return {"type": "tool_reference", "tool_name": name}
 
 
 class OfflineHistoryCase(unittest.TestCase):
@@ -66,6 +81,174 @@ class OfflineHistoryCase(unittest.TestCase):
         req.chat = False
         req.previous_id = req.response_id = None
         return req
+
+
+class SearchHandoffTests(OfflineHistoryCase):
+    def waiting(self, *, name="ToolSearch", extra=()):
+        self.tools = [SEARCH, TOOL, *extra]
+        first = self.messages_request([user("discover")], tools=self.tools)
+        slot = self.g.claim(self.owner, first)
+        slot.pending = {"toolu_search": None}
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        answer = self.reply(1)
+        answer["content"].append(
+            {
+                "type": "tool_use",
+                "name": name,
+                "id": "toolu_search",
+                "input": {"query": "select:" + DISCOVERED["name"]},
+            }
+        )
+        self.history = [user("discover"), assistant(answer)]
+        self.g.keep(slot, first, answer)
+        self.slot = slot
+        self.data = result("toolu_search", [reference(DISCOVERED["name"])])
+
+    def continuation(self, **options):
+        options.setdefault("tools", [*self.tools, DISCOVERED])
+        return self.messages_request([*self.history, self.data], **options)
+
+    def rejected(self, req, sid=None, *, owner=None):
+        version = self.slot.version
+        with self.assertRaises(Failure) as failure:
+            self.g.claim(owner or self.owner, req, sid)
+        self.assertEqual(failure.exception.code, 409)
+        self.assertEqual(self.slot.version, version)
+        self.assertEqual(self.slot.phase, "waiting_tool")
+        self.assertIn("toolu_search", self.slot.pending)
+
+    def test_only_exact_live_search_can_expand_a_catalog(self):
+        self.waiting()
+        slot = self.slot
+        prior = slot.profile
+        self.rejected(self.continuation(), owner=digest("other user"))
+        self.rejected(self.continuation(), slot.id, owner=digest("other user"))
+        self.rejected(self.continuation(model="sonnet"))
+        self.rejected(self.continuation(system="changed"))
+        self.rejected(self.continuation(output_config={"effort": "low"}))
+        self.rejected(self.continuation(max_tokens=2048))
+        other_thread = self.continuation()
+        other_thread.affinity = "other"
+        self.rejected(other_thread)
+        other_route = self.continuation()
+        other_route.path = "/v1/responses"
+        self.rejected(other_route)
+        for tools in (
+            [SEARCH, DISCOVERED],
+            [SEARCH, {**TOOL, "description": "changed"}, DISCOVERED],
+            [SEARCH, {**TOOL, "strict": True}, DISCOVERED],
+            [*self.tools, {**DISCOVERED, "defer_loading": False}],
+            [*self.tools, DISCOVERED, {**DISCOVERED, "name": "another"}],
+        ):
+            with self.subTest(names=[t["name"] for t in tools]):
+                self.rejected(self.continuation(tools=tools))
+        thought, call = self.history[1]["content"][::2]
+        for obj, change in (
+            (thought, {"signature": "modified"}),
+            (thought, {"thinking": "modified"}),
+            (call, {"input": {"query": "other"}}),
+        ):
+            with patch.dict(obj, change):
+                self.rejected(self.continuation())
+                self.rejected(self.continuation(), slot.id)
+        self.assertEqual(slot.profile, prior)
+        # A client need not send an empty thinking delta alongside a signature.
+        del thought["thinking"]
+        reply = self.continuation(stream=True)
+        self.assertIs(self.g.claim(self.owner, reply), slot)
+        self.assertTrue(reply.refresh_tools)
+        self.assertNotEqual(slot.profile, prior)
+        self.assertEqual(slot.phase, "delivering")
+        self.assertNotIn("defer_loading", slot.turn_extra(reply))
+        self.assertEqual(slot.loaded_tools, {DISCOVERED["name"]})
+        self.assertTrue(reply.definitions[DISCOVERED["name"]]["defer_loading"])
+        slot.pending.clear()
+        self.g.keep(slot, reply, self.reply(2))
+        for sid in (None, slot.id):
+            with self.assertRaises(Failure) as consumed:
+                self.g.claim(self.owner, self.continuation(), sid)
+            self.assertEqual(consumed.exception.code, 409)
+        history = [*self.history, self.data, assistant(self.reply(2)), user("next")]
+        again = self.messages_request(history, tools=[*self.tools, DISCOVERED])
+        restored = self.g.claim(self.owner, again)
+        self.assertEqual(restored.id, slot.id)
+        self.assertFalse(again.refresh_tools)
+        self.g.keep(restored, again, self.reply(3))
+        self.restart()
+        by_id = self.messages_request([user("again")], tools=[DISCOVERED, *self.tools])
+        cold = self.g.claim(self.owner, by_id, slot.id)
+        self.assertEqual(cold.loaded_tools, {DISCOVERED["name"]})
+        self.assertNotIn("defer_loading", cold.turn_extra(by_id))
+        self.g.keep(cold, by_id, self.reply(4))
+
+    def test_declared_default_and_new_definition_can_arrive_together(self):
+        props = SEARCH["input_schema"]["properties"]
+        with patch.dict(props, max_results={"type": "integer", "default": 5}):
+            self.waiting()
+            args = self.history[-1]["content"][-1]["input"]
+            args["max_results"] = 6
+            self.rejected(self.continuation())
+            args["max_results"] = 5
+            req = self.continuation()
+            self.assertIs(self.g.claim(self.owner, req), self.slot)
+            self.assertTrue(req.echo_prefix)
+            self.slot.pending.clear()
+            self.g.keep(self.slot, req, self.reply(2))
+            follow = self.messages_request(
+                [*self.history, self.data, assistant(self.reply(2)), user("again")],
+                tools=[*self.tools, DISCOVERED],
+            )
+            self.assertEqual(self.g.claim(self.owner, follow).id, self.slot.id)
+
+    def test_reference_with_text_must_still_match_a_pending_search(self):
+        self.waiting(name=TOOL["name"], extra=[DISCOVERED])
+        for name in (DISCOVERED["name"], "not_listed"):
+            content = [reference(name), {"type": "text", "text": "answer"}]
+            data = result("toolu_search", content)
+            with self.assertRaisesRegex(ValueError, "ToolSearch"):
+                self.messages_request([*self.history, data], tools=self.tools)
+            req = self.messages_request([data], tools=self.tools)
+            self.rejected(req, self.slot.id)
+
+    def test_only_declared_names_are_exposed_on_an_explicit_continuation(self):
+        self.waiting(extra=[{**DISCOVERED, "name": "unrelated"}])
+        tools = [*self.tools, DISCOVERED]
+        content = self.data["content"][0]
+        with patch.dict(content, is_error=True), self.assertRaises(ValueError):
+            self.continuation()
+        for name in ("unknown", "a.*", "", 17):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.messages_request(
+                    [result("toolu_search", [reference(name)])], tools=tools
+                )
+        content["content"].extend([reference("unknown"), reference(DISCOVERED["name"])])
+        req = self.messages_request([self.data], tools=tools)
+        self.assertIs(self.g.claim(self.owner, req, self.slot.id), self.slot)
+        self.assertEqual(req.references, {"toolu_search": {DISCOVERED["name"]}})
+        self.assertEqual(len(req.results["toolu_search"]["content"]), 1)
+        for turn in (req, self.messages_request([user("again")], tools=tools)):
+            api = json.loads(self.slot.turn_extra(turn))
+            flags = {t["name"]: t.get("defer_loading") for t in api["tools"]}
+            self.assertTrue(flags["mcp__slot__unrelated"])
+            self.assertIsNone(flags["mcp__slot__" + DISCOVERED["name"]])
+        self.slot.pending.clear()
+        self.g.keep(self.slot, req, self.reply(2))
+
+    def test_bad_search_id_expiry_and_interrupted_cli_cannot_be_replayed(self):
+        self.waiting()
+        with patch.dict(self.data["content"][0], tool_use_id="different"):
+            req = self.messages_request([self.data], tools=[*self.tools, DISCOVERED])
+            self.rejected(req, self.slot.id)
+        self.slot.deadline = 0
+        with self.assertRaises(Failure) as expired:
+            self.g.claim(self.owner, self.continuation())
+        self.assertIn(expired.exception.code, (409, 410))
+        self.assertNotIn(self.slot.id, self.g.saved)
+        self.restart()
+        with self.assertRaises(Failure):
+            self.g.claim(self.owner, self.continuation(), self.slot.id)
 
 
 class PoolAdmissionTests(OfflineHistoryCase):
@@ -582,6 +765,172 @@ class RecoveryTests(unittest.TestCase):
                     [marker],
                 )
         self.assertEqual(self.calls.call_count, 8)
+
+    def test_parallel_tool_return_with_late_system_context_reuses_the_cli(self):
+        self.g.mode = self.g.archive.mode = "live"
+        first = {
+            "role": "system",
+            "content": [{"type": "text", "text": "opening context"}],
+            "output_config": {"effort": "xhigh"},
+        }
+        note = "Current model context for this turn only."
+        marker = {"role": "system", "content": [{"type": "text", "text": note}]}
+        messages = [user("lookup batch"), first]
+        body = {
+            "model": "claude-opus-5-5",
+            "tools": [TOOL],
+            "output_config": first["output_config"],
+            "messages": messages,
+        }
+        reply = self.call("messages", body)
+        original = self.sid
+        calls = [b for b in reply["content"] if b["type"] == "tool_use"]
+        self.assertEqual(len(calls), 2)
+        first["content"] = "opening context"
+        messages.extend(
+            [
+                assistant(reply),
+                result(calls[1]["id"], "second"),
+                marker,
+                result(calls[0]["id"], "first"),
+            ]
+        )
+        answer = self.call("messages", body)
+        self.assertEqual(self.sid, original)
+        self.assertEqual(self.history_mode, "tool")
+        self.assertEqual(text_of(answer), "result: first\nsecond")
+        self.assertEqual(self.calls.call_count, 2)
+        wire = self.native_dialog()
+        tail = wire[-1]["content"]
+        self.assertEqual([b["type"] for b in tail[:2]], ["tool_result"] * 2)
+        self.assertNotIn(note, json.dumps(tail[:2]))
+        outbound = self.calls.call_args.args[0]
+        self.assertNotIn(note, json.dumps(outbound["system"]))
+        self.assertEqual(json.dumps(outbound["messages"]).count(note), 1)
+        # The official CLI can lift reminders out of the trailing user block
+        # into a separate per-turn system block. Both forms follow the results.
+        index = outbound["messages"].index(wire[-1])
+        after = [*tail[2:], *outbound["messages"][index + 1 :]]
+        self.assertIn(note, json.dumps(after))
+
+        # The same directive is now historical and can be encoded as a string.
+        marker["content"] = note
+        messages.extend([assistant(answer), user("next")])
+        again = self.call("messages", body)
+        self.assertEqual((self.sid, self.history_mode), (original, "warm"))
+        self.assertEqual(self.calls.call_count, 3)
+        self.assertEqual(json.dumps(self.calls.call_args.args[0]).count(note), 1)
+        self.g.saved[original].warm_until = 0
+        messages.extend([assistant(again), user("last")])
+        self.call("messages", body)
+        self.assertEqual(self.sid, original)
+        self.assertTrue(self.g.saved[original].resuming)
+        self.assertEqual(self.calls.call_count, 4)
+        self.assertEqual(json.dumps(self.calls.call_args.args[0]).count(note), 1)
+
+    def test_incremental_markers_do_not_overwrite_launch_settings(self):
+        self.g.mode = self.g.archive.mode = "live"
+        settings = {"model": "sonnet", "system": "fixed global", "tools": [TOOL]}
+        first = self.call("messages", {**settings, "messages": [user("lookup")]})
+        sid = self.sid
+        link = first["content"][-1]
+        self.assertEqual(link["type"], "tool_use")
+        note = {"role": "system", "content": "local tool reminder"}
+        incremental = {**settings, "messages": [note, result(link["id"], "answer")]}
+        self.call("messages", {**incremental, "system": "changed"}, sid=sid, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        self.call("messages", incremental, sid=sid)
+        self.assertEqual((self.sid, self.history_mode), (sid, "tool"))
+        self.assertEqual(self.calls.call_count, 2)
+        wire = self.calls.call_args.args[0]
+        self.assertNotIn(note["content"], json.dumps(wire["system"]))
+        self.assertEqual(json.dumps(wire["messages"]).count(note["content"]), 1)
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        latest = {"role": "system", "content": "another reminder"}
+        self.call("messages", {**settings, "messages": [user("next"), latest]}, sid=sid)
+        self.assertEqual(self.sid, sid)
+        wire = self.calls.call_args.args[0]
+        self.assertIn("fixed global", json.dumps(wire["system"]))
+        self.assertNotIn(latest["content"], json.dumps(wire["system"]))
+        self.assertEqual(json.dumps(wire["messages"]).count(latest["content"]), 1)
+
+    def test_search_then_mcp_and_resume_with_only_a_session_selector(self):
+        self.g.mode = self.g.archive.mode = "live"
+        name = DISCOVERED["name"]
+        hidden = {**DISCOVERED, "name": "another_deferred_tool"}
+        steps = iter(
+            [
+                ("ToolSearch", {"query": "select:" + name}, "toolu_lookup"),
+                (name, {"id": "42"}, "toolu_call"),
+            ]
+        )
+
+        def simulate(body):
+            step = next(steps, None)
+            if step is None:
+                return self.calls._mock_wraps(body)
+            tool, args, key = step
+            return (
+                {
+                    "type": "tool_use",
+                    "id": key,
+                    "name": "mcp__slot__" + tool,
+                    "input": {},
+                },
+                [{"type": "input_json_delta", "partial_json": json.dumps(args)}],
+                "tool_use",
+            )
+
+        self.calls.side_effect = simulate
+        tools = [SEARCH, hidden]
+        messages = [user("discover")]
+        body = {"model": "opus", "tools": tools, "messages": messages}
+        find = self.call("messages", body)
+        original = self.sid
+        link = find["content"][-1]
+        self.assertEqual(link["name"], "ToolSearch")
+        tools.append(DISCOVERED)
+        messages.extend(
+            [
+                assistant(find),
+                result(link["id"], [reference(name)]),
+                {"role": "system", "content": "test turn only"},
+            ]
+        )
+        call = self.call("messages", body)
+        self.assertEqual((self.sid, self.history_mode), (original, "tool"))
+        lookup = call["content"][-1]
+        self.assertEqual((lookup["name"], lookup["input"]), (name, {"id": "42"}))
+        messages.extend([assistant(call), result(lookup["id"], "ok")])
+        answer = self.call("messages", body)
+        self.assertEqual((self.sid, self.history_mode), (original, "tool"))
+        self.assertEqual(text_of(answer), "result: ok")
+        self.assertEqual(self.calls.call_count, 3)
+        for attempt in self.calls.call_args_list[1:]:
+            outgoing = attempt.args[0]
+            flags = {t["name"]: t.get("defer_loading") for t in outgoing["tools"]}
+            self.assertTrue(flags["mcp__slot__" + hidden["name"]])
+            self.assertIsNone(flags["mcp__slot__" + name])
+            self.assertEqual(
+                json.dumps(outgoing["messages"]).count("test turn only"), 1
+            )
+            self.assertNotIn("test turn only", json.dumps(outgoing["system"]))
+        self.call("messages", body, status=409)
+        self.assertEqual(self.calls.call_count, 3)
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        body["messages"] = [user("continue")]
+        self.call("messages", body, sid=original)
+        self.assertEqual(self.sid, original)
+        self.assertTrue(self.g.saved[original].resuming)
+        self.assertEqual(self.calls.call_count, 4)
+        flags = {
+            t["name"]: t.get("defer_loading")
+            for t in self.calls.call_args.args[0]["tools"]
+        }
+        self.assertTrue(flags["mcp__slot__" + hidden["name"]])
+        self.assertIsNone(flags["mcp__slot__" + name])
 
     def test_native_tool_echo_can_add_declared_defaults_then_resume(self):
         # Alma expands optional defaults in its echoed tool_use, even when

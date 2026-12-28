@@ -107,6 +107,41 @@ class Registry(unittest.TestCase):
         self.assertNotIn("proxy_url", cleared.spec)
         self.assertIsNone(cleared.public()["proxy_id"])
 
+    def test_rebinding_same_pool_entry_and_unbinding_survive_reload(self):
+        vm = self.registry.add("中继", "native", start=False)
+        other = self.registry.add("另一台", "native", start=False)
+        identity = vm.spec["id"]
+        original = vm.spec.copy()
+        for entry, url, expect in [
+            ("px-7", URL, ""),
+            ("px-7", URL.replace("203.0.113.9", "192.0.2.8"), "203.0.113.9"),
+            ("px-local", "", ""),
+            (None, None, None),
+        ]:
+            with self.subTest(entry=entry, expect=expect):
+                self.registry.set_proxy(identity, entry, url, expect)
+                reopened = fleet.Fleet(self.root / "control")
+                self.addCleanup(reopened.close)
+                self.assertEqual(list(reopened.machines), [identity, other.spec["id"]])
+                self.assertEqual(reopened.select(other.spec["id"]).spec, other.spec)
+                spec = reopened.select(identity).spec
+                self.assertEqual(spec, vm.spec)
+                self.assertEqual(fleet.runtime_proxy(spec), url or None)
+                self.assertEqual(spec.get("proxy_expect"), expect)
+        self.assertEqual(vm.spec, original)
+
+    def test_failed_rebind_leaves_previous_proxy_in_memory_and_on_disk(self):
+        vm = self.registry.add("中继", "native", start=False, proxy_id="px-7", proxy_url=URL)
+        original = vm.spec.copy()
+        saved = self.registry.file.read_bytes()
+        with patch.object(fleet, "write_private", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.registry.set_proxy(vm.spec["id"], "px-7", CLEAN, "192.0.2.1")
+        self.assertEqual(vm.spec, original)
+        self.assertEqual(self.registry.file.read_bytes(), saved)
+        with self.assertRaises(Invalid):
+            fleet.runtime_proxy({"proxy_id": "px-7", "proxy_url": ""})
+
     def test_malformed_bindings_are_rejected_before_any_state_changes(self):
         machine = self.registry.add("出口", "native", start=False)
         identity = machine.spec["id"]

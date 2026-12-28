@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-const MAX_REPLY: usize = 4096;
+pub(super) const MAX_REPLY: usize = 4096;
 
 /// Use the same control list for routing, request checks and reply filtering.
 pub(super) fn handles(action: &str) -> bool {
@@ -28,7 +28,7 @@ struct Policy {
     disable_feedback_command: bool,
 }
 
-fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(super) fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
         return None;
     }
@@ -189,7 +189,7 @@ impl Quota {
     }
 }
 
-fn sanitized(action: &str, buf: &[u8]) -> Option<Value> {
+pub(super) fn sanitized(action: &str, buf: &[u8]) -> Option<Value> {
     if buf.len() > MAX_REPLY {
         return None;
     }
@@ -483,6 +483,8 @@ mod tests {
             b"[]",
             b"[true]",
             br#"{"refresh":false}"#,
+            br#"{"refresh":true,"scheduled":true}"#,
+            br#"{"refresh":true,"if_since":1,"if_proxy_id":null}"#,
             br#"{"refresh":1}"#,
             br#"{"refresh":"true"}"#,
             br#"{"refresh":true,"refresh":true}"#,

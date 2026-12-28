@@ -1,4 +1,5 @@
 import {
+  focusManager,
   onlineManager,
   queryOptions,
   type QueryClient,
@@ -10,6 +11,9 @@ import type { WindowReadout } from './vm-rack-model'
 
 export const quotaProbeNotice =
   '查询时用独立的原版 Claude Code 进程请求官方订阅额度，不发送模型请求。该进程禁用遥测、错误报告和反馈，日常运行的总开关不变。'
+export const quotaCacheNotice =
+  '打开时只读缓存，页面可见时每分钟同步槽内快照，不触发官方查询。'
+const cacheInterval = 60_000
 
 const quotaLabels = {
   ok: '已更新',
@@ -25,7 +29,7 @@ export const quotaLife = 5 * 60_000
 
 type QuotaWindow = { used_percentage: number; resets_at: number | null }
 export type TerminalQuota = {
-  /** Local only. A cached guest GET cannot validate a possibly changed login. */
+  /** Local only. Ignore stale readings until the guest confirms this login. */
   needsIdentityCheck?: true
   status: keyof typeof quotaLabels
   checked_at_ms: number | null
@@ -73,9 +77,19 @@ function validSample(window: QuotaWindow | null) {
   )
 }
 
-export function parseQuota(q: TerminalQuota) {
+function readWindow(sample?: QuotaWindow | null) {
+  return (
+    sample && {
+      used_percentage: sample.used_percentage,
+      resets_at: sample.resets_at,
+    }
+  )
+}
+
+export function parseQuota(q: TerminalQuota): TerminalQuota {
   if (
     !q ||
+    typeof q.status !== 'string' ||
     !Object.prototype.hasOwnProperty.call(quotaLabels, q.status) ||
     typeof q.stale !== 'boolean' ||
     !(
@@ -98,7 +112,8 @@ export function parseQuota(q: TerminalQuota) {
     q.status === 'unsupported'
   ) {
     return {
-      ...q,
+      status: q.status,
+      stale: q.stale,
       checked_at_ms: null,
       five_hour: null,
       seven_day: null,
@@ -117,7 +132,15 @@ export function parseQuota(q: TerminalQuota) {
     (q.status === 'ok' ? !any : any && !q.stale)
   )
     throw new Error('无效的额度回执')
-  return q
+  return {
+    status: q.status,
+    stale: q.stale,
+    checked_at_ms: q.checked_at_ms,
+    five_hour: readWindow(q.five_hour) ?? null,
+    seven_day: readWindow(q.seven_day) ?? null,
+    seven_day_sonnet: readWindow(q.seven_day_sonnet) ?? null,
+    seven_day_opus: readWindow(q.seven_day_opus),
+  }
 }
 
 export function quotaExpired(q: TerminalQuota, now: number) {
@@ -186,7 +209,7 @@ export function probeKey(slot: TerminalSlot) {
 export function discardTerminalQuota(client: QueryClient, slot: TerminalSlot) {
   if (slot.mode !== 'native') return
   // Both login transitions and a manual PTY visit can replace the account.
-  // Re-read the local subscription only. Quota probes still require consent.
+  // Re-read local state. Never issue a refresh POST on a login change.
   refreshTerminalSubscription(client, slot)
   const queryKey = quotaKey(slot)
   void client.cancelQueries({ queryKey })
@@ -200,6 +223,7 @@ export function discardTerminalQuota(client: QueryClient, slot: TerminalSlot) {
     seven_day_sonnet: null,
     seven_day_opus: null,
   })
+  void client.invalidateQueries({ queryKey, exact: true })
 }
 
 // The shell can change accounts without notifying the page. Drop its readings
@@ -235,7 +259,7 @@ export function failedQuota(
       ? 'busy'
       : code === 429
         ? 'limited'
-        : code === 404 || code === 501
+        : code === 404 || code === 405 || code === 501
           ? 'unsupported'
           : code === 504 ||
               (error instanceof Error && error.name === 'TimeoutError')
@@ -260,8 +284,95 @@ const options = {
   redirect: 'error',
 } as const
 
-// A list visit may read the slot's local cache. This route never starts
-// an upstream probe or polls every visible guest.
+// The guest checks the current login before both GET and POST. An error
+// response may still carry a previous observation; don't restore it here.
+function afterIdentityCheck(
+  known: TerminalQuota | undefined,
+  result: TerminalQuota
+) {
+  if (
+    known?.needsIdentityCheck &&
+    result.status !== 'signed_out' &&
+    (result.status !== 'ok' || result.stale)
+  )
+    return {
+      ...known,
+      status: result.status === 'ok' ? ('empty' as const) : result.status,
+      stale: result.stale,
+    }
+  return result
+}
+
+function canSyncQuota({
+  state,
+}: {
+  state: { data?: TerminalQuota; error: unknown }
+}) {
+  // Missing endpoints and denied access need a deliberate retry, not a timer.
+  return (
+    state.data?.status !== 'unsupported' &&
+    !(
+      state.error instanceof ApiError &&
+      [401, 403, 404, 405, 501].includes(state.error.status)
+    )
+  )
+}
+
+// Both overview variants expose counters, never the admin-only quota. Keep
+// just one watermark per mounted quota query, scoped to this boot. The 5 s
+// detail poll and 15 s list poll can share it without scheduling extra timers.
+const activity = new WeakMap<object, { successes: number; next: number }>()
+export function syncQuotaAfterActivity(
+  client: QueryClient,
+  slot: TerminalSlot,
+  today?: { requests: number; errors?: number; cancelled?: number }
+) {
+  if (
+    !canCheckQuota(slot) ||
+    !today ||
+    !focusManager.isFocused() ||
+    !quotaOnline()
+  )
+    return
+  const { requests, errors, cancelled } = today
+  if (
+    errors == null ||
+    cancelled == null ||
+    ![requests, errors, cancelled].every(
+      (n) => Number.isSafeInteger(n) && n >= 0
+    ) ||
+    errors + cancelled > requests
+  )
+    return
+  const queryKey = quotaKey(slot)
+  const query = client
+    .getQueryCache()
+    .find<TerminalQuota>({ queryKey, exact: true })
+  if (!query?.isActive() || !canSyncQuota(query)) return
+  const successes = requests - errors - cancelled
+  const previous = activity.get(query)
+  if (!previous || successes < previous.successes) {
+    activity.set(query, { successes, next: 0 })
+    return
+  }
+  if (
+    successes === previous.successes ||
+    Date.now() < previous.next ||
+    query.state.fetchStatus !== 'idle' ||
+    client.isFetching({ queryKey: probeKey(slot), exact: true })
+  )
+    return
+  // A success during this cooldown is picked up from the next overview,
+  // even if no new requests finish in that interval.
+  activity.set(query, { successes, next: Date.now() + 15_000 })
+  void client.invalidateQueries(
+    { queryKey, exact: true },
+    { cancelRefetch: false }
+  )
+}
+
+// Foreground reads only retrieve the guest's local snapshot. A refresh POST
+// always goes through the independent manual/opt-in probe key below.
 export function terminalQuotaOptions(slot: TerminalSlot, enabled: boolean) {
   return queryOptions({
     queryKey: quotaKey(slot),
@@ -269,19 +380,23 @@ export function terminalQuotaOptions(slot: TerminalSlot, enabled: boolean) {
     queryFn: async ({ signal, client }) => {
       if (!canCheckQuota(slot)) throw new Error('请先启动原生槽。')
       const known = client.getQueryData<TerminalQuota>(quotaKey(slot))
-      if (known?.needsIdentityCheck) return known
-      return parseQuota(
+      if (!quotaOnline()) throw new Error('已离线，请联网后重试')
+      if (known && client.isFetching({ queryKey: probeKey(slot), exact: true }))
+        return known
+      const result = parseQuota(
         await api<TerminalQuota>(terminalPath(slot.id) + '/quota', {
           ...options,
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
         })
       )
+      return afterIdentityCheck(known, result)
     },
     retry: false,
-    staleTime: 60_000,
-    refetchInterval: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    staleTime: cacheInterval,
+    refetchInterval: (query) => (canSyncQuota(query) ? cacheInterval : false),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: canSyncQuota,
+    refetchOnReconnect: canSyncQuota,
     meta: { silent: true },
   })
 }
@@ -323,13 +438,7 @@ export function probeTerminalQuota(client: QueryClient, slot: TerminalSlot) {
       if (!signal.aborted) {
         // A busy response can carry the guest's earlier cached reading.
         const known = client.getQueryData<TerminalQuota>(queryKey)
-        if (
-          known?.needsIdentityCheck &&
-          result.status !== 'ok' &&
-          result.status !== 'signed_out'
-        ) {
-          result = { ...known, status: result.status, stale: true }
-        }
+        result = afterIdentityCheck(known, result)
         await client.cancelQueries({ queryKey, exact: true })
         if (!signal.aborted) client.setQueryData(queryKey, result)
       }

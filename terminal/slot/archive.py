@@ -56,20 +56,23 @@ COMMIT;
 _INSERT = """
 INSERT INTO conversations
 (id, owner, version, phase, created, last_use, name, model, tokens, route, profile, affinity,
-prefix, visible_prefix, latest_signed_prefix, scope_digest, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
+prefix, visible_prefix, latest_signed_prefix, scope_digest, loaded_mask, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
 VALUES (:id,:owner,:version+1,:phase,:created,:last_use,:name,:model,:tokens,
-:route,:profile,:affinity,:prefix,:visible_prefix,:latest_signed_prefix,:scope_digest,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
+:route,:profile,:affinity,:prefix,:visible_prefix,:latest_signed_prefix,:scope_digest,:loaded_mask,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
 ON CONFLICT(id) DO NOTHING
 """
 _UPDATE = """
 UPDATE conversations SET
-    version=version+1, phase=:phase, last_use=:last_use,
+    version=version+1, phase=:phase, last_use=:last_use, profile=:profile,
     tokens=:tokens, prefix=:prefix, visible_prefix=:visible_prefix, scope_digest=:scope_digest,
-    latest_signed_prefix=:latest_signed_prefix,
+    latest_signed_prefix=:latest_signed_prefix, loaded_mask=:loaded_mask,
     response_id=:response_id, turns=:turns, can_chat=:can_chat,
     resumes=:resumes, receipt=:receipt, first_ms=:first_ms, elapsed_ms=:elapsed_ms
 WHERE id=:id AND owner=:owner AND version=:version AND phase=:before
-    AND profile=:profile AND route=:route AND model=:model
+    AND profile=:expected_profile AND route=:route AND model=:model
+    AND (:expected_profile=:profile OR (
+        phase='waiting_tool' AND :phase='delivering' AND route='/v1/messages'
+        AND affinity IS :affinity AND scope_digest IS :scope_digest))
 """
 _BROKEN = (
     "history_unavailable",
@@ -135,6 +138,10 @@ def _verified(row):
         and isinstance(row["model"], str)
         and (MODEL_PATTERN.fullmatch(row["model"]) or row["model"] == DEEPSEEK_MODEL)
         and re.fullmatch("[a-f0-9]{64}", row["profile"])
+        and (
+            row["loaded_mask"] is None
+            or (isinstance(row["loaded_mask"], bytes) and len(row["loaded_mask"]) == 32)
+        )
         and (row["affinity"] is None or re.fullmatch("[a-f0-9]{64}", row["affinity"]))
         and (row["prefix"] == "" or re.fullmatch("[a-f0-9]{64}", row["prefix"]))
         and (
@@ -270,6 +277,9 @@ class Archive:
                 )
             if "scope_digest" not in columns:
                 db.execute("ALTER TABLE conversations ADD COLUMN scope_digest TEXT")
+            if "loaded_mask" not in columns:
+                # Up to 256 declared tools. No tool names or results at rest.
+                db.execute("ALTER TABLE conversations ADD COLUMN loaded_mask BLOB")
             # Additive v1 extensions. If an older gateway advances a transcript,
             # its old public digest must no longer select that conversation.
             db.executescript("""
@@ -543,6 +553,7 @@ class Archive:
         slot.visible_prefix = row["visible_prefix"]
         slot.latest_signed_prefix = row["latest_signed_prefix"]
         slot.scope_digest = row["scope_digest"]
+        slot.loaded_mask = row["loaded_mask"]
         slot.profile = row["profile"]
         slot.affinity = row["affinity"]
         slot.path = row["route"]
@@ -557,7 +568,16 @@ class Archive:
         slot.last_request_id = row["receipt"]
 
     @_storage
-    def write(self, slot, phase, *, timeout_source=None, alternates=(), echoes=()):
+    def write(
+        self,
+        slot,
+        phase,
+        *,
+        timeout_source=None,
+        alternates=(),
+        echoes=(),
+        search_from=None,
+    ):
         # Only the transition writing a new user turn may insert a row.
         expected = {
             "running": ("ready", "new"),
@@ -582,11 +602,15 @@ class Archive:
             "tokens": slot.tokens,
             "route": slot.path,
             "profile": slot.profile,
+            "expected_profile": search_from
+            if search_from is not None
+            else slot.profile,
             "affinity": slot.affinity,
             "prefix": slot.prefix,
             "visible_prefix": slot.visible_prefix,
             "latest_signed_prefix": slot.latest_signed_prefix,
             "scope_digest": slot.scope_digest,
+            "loaded_mask": slot.loaded_mask,
             "response_id": slot.response_id,
             "turns": slot.turns,
             "can_chat": int(slot.can_chat),

@@ -101,6 +101,9 @@ class ClusterMachine(fleet.Machine):
             if self.closed or self.state not in ("stopped", "error"):
                 raise Invalid(409, "请先结束槽位当前操作。")
             fleet.key_for(self.spec["mode"], upstream)
+            # A stopped machine can be rebound to a different relay under the
+            # same proxy ID. Use the same current spec as the guest control pipe.
+            self.container.proxy_url = fleet.runtime_proxy(self.spec)
             self.container.unpublish()
             self.generation += 1
             write_private(

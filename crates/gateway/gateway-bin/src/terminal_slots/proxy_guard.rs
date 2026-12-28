@@ -65,6 +65,14 @@ struct Slot {
     visible: bool,
 }
 
+impl Slot {
+    fn usable_for_quota(&self, now: Instant) -> bool {
+        self.visible
+            && self.target.since.is_some_and(|since| since > 0)
+            && self.entry.is_some_and(|entry| entry.ok && entry.fresh(now))
+    }
+}
+
 /// Keep late inventory replies fenced to their controller. A mutation of
 /// a local slot must not prevent the cluster inventory from ever publishing.
 #[derive(Clone, Copy, Default)]
@@ -155,6 +163,54 @@ impl Drop for Change<'_> {
 }
 
 impl ProxyGuard {
+    /// Pin the visible generation before the panel reads the controller and
+    /// pool. This is a snapshot, never a request to start or await a check.
+    pub(super) fn egress_target(&self, owner: Worker, id: &str) -> Option<Arc<ReadySlot>> {
+        let registry = self.registry.try_lock()?;
+        let slot = registry.slots.get(id)?;
+        (registry.active
+            && slot.visible
+            && slot.target.worker == owner
+            && slot.target.since.is_some_and(|n| n > 0))
+        .then(|| Arc::clone(&slot.target))
+    }
+
+    pub(super) fn egress_result(
+        &self,
+        target: &Arc<ReadySlot>,
+        binding_id: Option<&str>,
+    ) -> Option<bool> {
+        let registry = self.registry.try_lock()?;
+        let slot = registry.slots.get(&target.id)?;
+        let result = slot.entry?;
+        (registry.active
+            && slot.visible
+            && Arc::ptr_eq(target, &slot.target)
+            && target.proxy_id.as_deref() == binding_id
+            && result.fresh(Instant::now()))
+        .then_some(result.ok)
+    }
+
+    /// Only observe completed checks. Never wake the scanner or wait for an exit.
+    pub(super) fn quota_targets(&self) -> Vec<Arc<ReadySlot>> {
+        let registry = self.registry.lock();
+        let now = Instant::now();
+        registry
+            .slots
+            .values()
+            .filter(|slot| slot.usable_for_quota(now))
+            .map(|slot| Arc::clone(&slot.target))
+            .collect()
+    }
+
+    pub(super) fn quota_permitted(&self, target: &Arc<ReadySlot>) -> bool {
+        let registry = self.registry.lock();
+        registry.active
+            && registry.slots.get(&target.id).is_some_and(|slot| {
+                Arc::ptr_eq(&slot.target, target) && slot.usable_for_quota(Instant::now())
+            })
+    }
+
     pub(super) fn changing<'a>(&'a self, id: &'a str) -> Change<'a> {
         let owner = Worker::for_id(id).ok();
         let mut registry = self.registry.lock();
@@ -491,6 +547,49 @@ mod tests {
             .read(id, Instant::now() + FIRST_CHECK_WAIT)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn egress_diagnostic_only_reads_the_same_live_visible_binding_without_a_wakeup() {
+        let guard = ProxyGuard::default();
+        let leader = guard.activate();
+        inventory(&leader, &["slot"]);
+        assert!(guard.egress_target(Worker::Cluster, "slot").is_none());
+        let current = || guard.egress_target(Worker::Local, "slot");
+        let first = current().unwrap();
+        let check = || guard.egress_result(&first, Some("px-1"));
+        assert_eq!(check(), None);
+        leader.claim().unwrap().run(ready(entry(true))).await;
+        assert_eq!(check(), Some(true));
+        assert_eq!(guard.egress_result(&first, None), None);
+        assert_eq!(guard.egress_result(&first, Some("px-2")), None);
+        {
+            let _busy = guard.registry.lock();
+            assert!(current().is_none());
+            assert_eq!(check(), None);
+        }
+        leader.reconcile(leader.revision().unwrap(), Worker::Local, None);
+        assert_eq!(check(), None);
+        assert!(current().is_none());
+        inventory(&leader, &["slot"]);
+        assert_eq!(check(), Some(true));
+        advance(TTL).await;
+        assert_eq!(check(), None);
+        leader.claim().unwrap().run(ready(entry(false))).await;
+        assert_eq!(check(), Some(false));
+        advance(NEGATIVE_TTL).await;
+        assert_eq!(check(), None);
+        assert!(poll!(Box::pin(guard.wake.notified())).is_pending());
+        let mut newer = rows(&["slot"]);
+        newer.get_mut("slot").unwrap().since = Some(2);
+        leader.reconcile(leader.revision().unwrap(), Worker::Local, Some(newer));
+        leader.claim().unwrap().run(ready(entry(true))).await;
+        assert_eq!(check(), None);
+        let second = current().unwrap();
+        assert_eq!(guard.egress_result(&second, Some("px-1")), Some(true));
+        drop(leader);
+        assert!(current().is_none());
+        assert_eq!(guard.egress_result(&second, Some("px-1")), None);
     }
 
     #[tokio::test(start_paused = true)]

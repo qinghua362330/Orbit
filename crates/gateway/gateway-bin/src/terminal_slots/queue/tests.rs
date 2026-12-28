@@ -8,6 +8,33 @@ const FIRST: &str = "22222222-2211-47b1-8aaa-000000000001";
 const OTHER: &str = "22222222-2211-47b1-8aaa-000000000002";
 const PROTO: WireProtocol = WireProtocol::OpenAiChat;
 
+#[test]
+fn scheduled_usage_checks_do_not_allocate_or_edit_queue_settings() {
+    let slot = "slot4679";
+    assert!(!QUEUES.lock().contains_key(slot));
+    assert!(!has_traffic(slot));
+    assert!(!QUEUES.lock().contains_key(slot));
+    let q = for_slot(slot);
+    {
+        let mut s = q.state.lock();
+        s.key_limit = 3;
+        assert!(has_traffic(slot));
+        s.waiting.push_back((1, None));
+    }
+    assert!(has_traffic(slot));
+    let permit = {
+        let mut s = q.state.lock();
+        assert_eq!(s.waiting.len(), 1);
+        s.waiting.clear();
+        s.claim(&q, None)
+    };
+    assert!(has_traffic(slot));
+    drop(permit);
+    assert!(!has_traffic(slot));
+    let s = q.state.lock();
+    assert_eq!((s.key_limit, s.limit_revision, s.rejected), (3, 0, 0));
+}
+
 fn parts(session: Option<&str>) -> Parts {
     let mut builder = Request::post("/v1/messages")
         .header("host", "127.0.0.1:8080")

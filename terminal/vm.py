@@ -264,6 +264,7 @@ test -x {remote}
         "test_guest_controls",
         "test_privacy",
         "test_quota",
+        "test_passive_quota",
         "test_subscription",
     )
     with tarfile.open(fileobj=data, mode="w:gz") as tar:

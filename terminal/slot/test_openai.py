@@ -297,7 +297,205 @@ def _stream(path, body, blocks, stop="end_turn"):
     ]
 
 
+def _tool_results(path):
+    return [
+        {"role": "tool", "tool_call_id": name, "content": name}
+        if path == CHAT
+        else {"type": "function_call_output", "call_id": name, "output": name}
+        for name in ("toolu_x", "toolu_y")
+    ]
+
+
 class ExtendedProtocolTests(unittest.TestCase):
+    def test_adjacent_user_messages_reach_the_shared_explicit_session_guard(self):
+        for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
+            with self.subTest(path=path):
+                turns = [USER, {"role": "user", "content": "separate message"}]
+                body = Adapter(path, {key: turns}).body
+                self.assertEqual(
+                    [m["role"] for m in body["messages"]], ["user", "user"]
+                )
+                self.assertTrue(MessagesRequest(body).joined_last_user)
+                parts = [{"type": "text", "text": s} for s in ("one", "two")]
+                body = Adapter(path, {key: [{"role": "user", "content": parts}]}).body
+                self.assertFalse(MessagesRequest(body).joined_last_user)
+        flat = [{"type": "input_text", "text": s} for s in ("one", "two")]
+        request = MessagesRequest(Adapter(RESPONSES, {"input": flat}).body)
+        self.assertFalse(request.joined_last_user)
+        self.assertEqual(request.prompt, "onetwo")
+
+    def test_tool_results_do_not_count_as_or_hide_user_turns(self):
+        for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
+            results = _tool_results(path)
+            for index in range(3):
+                batch = [*results[:index], USER, *results[index:]]
+                for second in (False, True):
+                    with self.subTest(path=path, index=index, second=second):
+                        items = [*batch, USER] if second else batch
+                        body = Adapter(path, {key: items}).body
+                        groups = [
+                            [b["type"] for b in message["content"]]
+                            for message in body["messages"]
+                        ]
+                        self.assertEqual(groups.count(["text"]), 2 if second else 1)
+                        if index != 1:
+                            self.assertIn(["tool_result", "tool_result"], groups)
+                        req = MessagesRequest(body, per_turn_system=True)
+                        self.assertIs(req.joined_last_user, second)
+                        self.assertEqual(list(req.results), ["toolu_x", "toolu_y"])
+                        if not second:
+                            self.assertEqual(
+                                req.prompt, [{"type": "text", "text": USER["content"]}]
+                            )
+
+    def test_late_developer_and_system_text_remain_ordered_turn_context(self):
+        for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
+            tool = (
+                {"role": "tool", "tool_call_id": "toolu_x", "content": "ok"}
+                if path == CHAT
+                else {
+                    "type": "function_call_output",
+                    "call_id": "toolu_x",
+                    "output": "ok",
+                }
+            )
+            for first in (USER, tool):
+                with self.subTest(path=path, first=first):
+                    prefix = [
+                        {"role": "system", "content": "first"},
+                        {"role": "developer", "content": "second"},
+                    ]
+                    suffix = [
+                        {
+                            "role": "developer",
+                            "content": [
+                                {"type": "text", "text": "late"},
+                                {"type": "text", "text": " instruction"},
+                            ],
+                        },
+                        {"role": "system", "content": "last"},
+                    ]
+                    body = Adapter(path, {key: [*prefix, first, *suffix]}).body
+                    self.assertEqual(body["system"], "first\n\nsecond")
+                    self.assertEqual(body["messages"][0]["role"], "user")
+                    self.assertEqual(
+                        body["messages"][1:],
+                        [
+                            {"role": "system", "content": text, "output_config": {}}
+                            for text in ("late instruction", "last")
+                        ],
+                    )
+                    for native in (False, True):
+                        req = MessagesRequest(
+                            body, native_cache=native, per_turn_system=True
+                        )
+                        self.assertEqual(req.system, "first\n\nsecond")
+                        self.assertEqual(
+                            [part["text"] for part in req.messages[-1]["content"][-2:]],
+                            [
+                                f"<system-reminder>\n{text}\n</system-reminder>"
+                                for text in ("late instruction", "last")
+                            ],
+                        )
+            for invalid in (
+                "",
+                "  ",
+                [],
+                [{"type": "input_image", "image_url": "invalid"}],
+            ):
+                with (
+                    self.subTest(path=path, invalid=invalid),
+                    self.assertRaises(ValueError),
+                ):
+                    Adapter(
+                        path, {key: [USER, {"role": "developer", "content": invalid}]}
+                    )
+
+    def test_empty_response_text_with_sibling_calls_replays_json_and_sse(self):
+        calls = [
+            {
+                "type": "tool_use",
+                "id": f"toolu_{n}",
+                "name": "get_order",
+                "input": {"id": str(n)},
+            }
+            for n in (1, 2)
+        ]
+        body = {"input": [USER], "tools": TOOLS_RESPONSES}
+        empty = {"type": "text", "text": ""}
+        results = [
+            {"type": "function_call_output", "call_id": call["id"], "output": "ok"}
+            for call in reversed(calls)
+        ]
+        for index in (0, 1, 2):
+            blocks = [*calls[:index], empty, *calls[index:]]
+            message = {"content": blocks, "stop_reason": "tool_use"}
+            direct = Adapter(RESPONSES, body).response(message)
+            stream = _stream(RESPONSES, body, blocks, "tool_use")[-1]["response"]
+            for response in (direct, stream):
+                with self.subTest(index=index, stream=response is stream):
+                    history = [USER, *response["output"], *results]
+                    adapted = Adapter(RESPONSES, {**body, "input": history})
+                    request = MessagesRequest(adapted.body)
+                    self.assertEqual(request.messages[1]["content"], calls)
+                    self.assertEqual(set(request.results), {"toolu_1", "toolu_2"})
+                    self.assertFalse(request.joined_last_user)
+
+    def test_tool_batch_preserves_user_and_developer_text_outside_results(self):
+        calls = [
+            {
+                "type": "tool_use",
+                "id": name,
+                "name": "get_order",
+                "input": {"id": name},
+            }
+            for name in ("toolu_x", "toolu_y")
+        ]
+        for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
+            tools = TOOLS_CHAT if path == CHAT else TOOLS_RESPONSES
+            message = {"content": calls, "stop_reason": "tool_use"}
+            reply = Adapter(path, {key: [USER], "tools": tools}).response(message)
+            echo = [reply["choices"][0]["message"]] if path == CHAT else reply["output"]
+            history = [USER, *echo]
+            results = _tool_results(path)
+            messages = [
+                results[0],
+                {"role": "developer", "content": "context"},
+                {"role": "user", "content": "next"},
+                results[1],
+            ]
+            cases = ((True, []), (False, []), (True, history), (False, history))
+            for native, prior in cases:
+                with self.subTest(path=path, native=native, full=bool(prior)):
+                    body = Adapter(
+                        path, {key: [*prior, *messages], "tools": tools}
+                    ).body
+                    req = MessagesRequest(
+                        body, native_cache=native, per_turn_system=True
+                    )
+                    self.assertFalse(req.joined_last_user)
+                    self.assertFalse(req.system)
+                    self.assertEqual(list(req.results), ["toolu_x", "toolu_y"])
+                    for name, result in req.results.items():
+                        self.assertEqual(
+                            result["content"], [{"type": "text", "text": name}]
+                        )
+                    self.assertEqual(
+                        [b["text"] for b in req.prompt],
+                        ["next", "<system-reminder>\ncontext\n</system-reminder>"],
+                    )
+
+    def test_empty_echo_cannot_join_turns_or_create_a_user_message(self):
+        empty = {"role": "assistant", "content": [{"type": "output_text", "text": ""}]}
+        for items in ([USER, empty, USER], [USER, empty], [{**empty, "role": "user"}]):
+            with (
+                self.subTest(items=items),
+                self.assertRaisesRegex(ValueError, "Missing message content"),
+            ):
+                Adapter(RESPONSES, {"input": items})
+        with self.assertRaisesRegex(ValueError, "Missing message content"):
+            Adapter(CHAT, {"messages": [USER, empty, USER]})
+
     def test_mixed_content_preserves_order_across_all_input_shapes(self):
         image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
         file = {
@@ -700,6 +898,175 @@ class ExtendedProtocolTests(unittest.TestCase):
             self.assertEqual(
                 _stream(RESPONSES, req, [])[-1]["response"]["tool_choice"], public
             )
+
+    def test_openai_functions_are_immediate_without_toolsearch(self):
+        for path, key, entry in (
+            (CHAT, "messages", TOOLS_CHAT[0]),
+            (RESPONSES, "input", TOOLS_RESPONSES[0]),
+        ):
+            base = {key: [USER], "tools": [entry]}
+            ordinary = Adapter(path, base).body
+            declarations = [{**entry, "defer_loading": flag} for flag in (True, False)]
+            if path == CHAT:
+                declarations.append(
+                    {**entry, "function": {**FUNCTION, "defer_loading": True}}
+                )
+            for tool in declarations:
+                with self.subTest(path=path, tool=tool):
+                    body = Adapter(path, {**base, "tools": [tool]}).body
+                    self.assertEqual(body, ordinary)
+                    self.assertEqual(MessagesRequest(body).allowed_tools, {"get_order"})
+            with self.assertRaisesRegex(ValueError, "defer_loading"):
+                Adapter(path, {**base, "tools": [{**entry, "defer_loading": 1}]})
+        with self.assertRaisesRegex(ValueError, "Conflicting tool defer_loading"):
+            Adapter(
+                CHAT,
+                {
+                    "messages": [USER],
+                    "tools": [
+                        {
+                            **TOOLS_CHAT[0],
+                            "defer_loading": False,
+                            "function": {**FUNCTION, "defer_loading": True},
+                        }
+                    ],
+                },
+            )
+
+    def test_responses_client_search_is_a_function_in_json_and_sse(self):
+        search = {"type": "tool_search", "execution": "client"}
+        body = {"input": [USER], "tools": [search]}
+        adapter = Adapter(RESPONSES, body)
+        query = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+        self.assertEqual(
+            adapter.body["tools"],
+            [{"name": "tool_search", "description": "", "input_schema": query}],
+        )
+        call = {
+            "type": "tool_use",
+            "id": "toolu_search",
+            "name": "tool_search",
+            "input": {"query": "orders"},
+        }
+        direct = adapter.response({"content": [call], "stop_reason": "tool_use"})
+        stream = _stream(RESPONSES, body, [call], "tool_use")[-1]["response"]
+        for response in (direct, stream):
+            (item,) = response["output"]
+            self.assertEqual(item["type"], "function_call")
+            self.assertEqual(item["name"], "tool_search")
+            self.assertEqual(json.loads(item["arguments"]), call["input"])
+            result = {
+                "type": "function_call_output",
+                "call_id": item["call_id"],
+                "output": "get_order",
+            }
+            replay = Adapter(RESPONSES, {**body, "input": [USER, item, result]})
+            req = MessagesRequest(replay.body)
+            self.assertEqual(list(req.results), ["toolu_search"])
+            self.assertEqual(list(req.tools), ["tool_search"])
+            self.assertFalse(req.loaded_tools)
+        for field in ("input_schema", "parameters"):
+            tool = {**search, "name": "find", field: FUNCTION["parameters"]}
+            custom = Adapter(RESPONSES, {**body, "tools": [tool]}).body["tools"][0]
+            self.assertEqual(custom["name"], "find")
+            self.assertEqual(custom["input_schema"], FUNCTION["parameters"])
+
+    def test_additional_tools_merge_without_replacing_or_selecting_a_function(self):
+        original = {**TOOLS_RESPONSES[0], "strict": True}
+        duplicate = {**original, "description": "replacement", "strict": False}
+        extra = {"type": "tool_search", "execution": "client"}
+        first = {"type": "additional_tools", "tool": extra}
+        repeated = {"type": "additional_tools", "tools": [duplicate, extra]}
+        choice = {
+            "type": "allowed_tools",
+            "tools": [{"type": "function", "name": "tool_search"}],
+        }
+        body = {
+            "input": [first, USER, repeated],
+            "tools": [original],
+            "tool_choice": choice,
+        }
+        before = json.dumps(body)
+        adapter = Adapter(RESPONSES, body)
+        direct = Adapter(
+            RESPONSES, {**body, "input": [USER], "tools": [original, extra]}
+        )
+        self.assertEqual(adapter.body, direct.body)
+        self.assertEqual(adapter.declared_tools, direct.declared_tools)
+        self.assertEqual(json.dumps(body), before)
+        self.assertNotIn("get_order", json.dumps(adapter.body))
+        request = MessagesRequest(adapter.body, declared_tools=adapter.declared_tools)
+        self.assertEqual(request.allowed_tools, {"tool_search"})
+        self.assertIn("get_order", request.strict)
+        self.assertNotIn("replacement", json.dumps(request.tools))
+        self.assertTrue(
+            MessagesRequest(
+                Adapter(RESPONSES, {"input": [USER, first, USER]}).body
+            ).joined_last_user
+        )
+
+    def test_additional_tools_reject_conflicts_invalid_shapes_and_excess(self):
+        tool = {
+            "type": "function",
+            "name": "read",
+            "parameters": {"type": "object", "x": True},
+        }
+        conflict = {**tool, "parameters": {"x": 1, "type": "object"}}
+        for fields in (
+            {"tools": [conflict]},
+            {"tool": tool, "tools": [tool]},
+            {"tools": []},
+            {"tool": None},
+            {"tool": {"type": "web_search"}},
+            {"tool": {"type": "tool_search", "execution": "server"}},
+            {"tool": tool, "content": "must not disappear"},
+        ):
+            item = {"type": "additional_tools", **fields}
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                Adapter(RESPONSES, {"input": [USER, item], "tools": [tool]})
+        catalog = [{**tool, "name": f"read_{i}"} for i in range(64)]
+        item = {"type": "additional_tools", "tool": tool}
+        with self.assertRaisesRegex(ValueError, "limit 64"):
+            Adapter(RESPONSES, {"input": [USER, item], "tools": catalog})
+        with self.assertRaisesRegex(ValueError, "additional_tools"):
+            Adapter(CHAT, {"messages": [USER, item]})
+        with self.assertRaisesRegex(ValueError, "Duplicate function"):
+            Adapter(RESPONSES, {"input": [USER], "tools": [tool, tool]})
+
+    def test_unsupported_search_events_do_not_turn_into_text_or_permissions(self):
+        marker = "private-fixture-name"
+        ref = {"type": "tool_reference", "tool_name": marker}
+        chat, response = _tool_results(CHAT)[0], _tool_results(RESPONSES)[0]
+        for path, key, item in (
+            (CHAT, "messages", {**chat, "content": [ref]}),
+            (RESPONSES, "input", {**response, "output": [ref]}),
+            (
+                RESPONSES,
+                "input",
+                {**response, "output": [{"type": "text", "text": "found"}, ref]},
+            ),
+            (RESPONSES, "input", {"type": "tool_search_call", "call_id": marker}),
+            (RESPONSES, "input", {"type": "tool_search_output", "tools": [ref]}),
+        ):
+            with (
+                self.subTest(path=path, item=item),
+                self.assertRaisesRegex(ValueError, "tool_reference|tool_search") as exc,
+            ):
+                Adapter(path, {key: [USER, item]})
+            self.assertNotIn(marker, str(exc.exception))
+        for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
+            with self.assertRaisesRegex(ValueError, "tool_search"):
+                Adapter(
+                    path,
+                    {
+                        key: [USER],
+                        "tools": [{"type": "tool_search", "execution": "server"}],
+                    },
+                )
 
     def test_allowed_tools_only_publish_requested_subset(self):
         keep = {"type": "function", "name": "get_order"}
@@ -1243,6 +1610,14 @@ class OpenAIIntegrationTests(unittest.TestCase):
             RESPONSES, input="effort-check", reasoning={"effort": "medium"}
         )
         follow = {"previous_response_id": first["id"], "input": "history?"}
+        error = self.post(
+            RESPONSES,
+            expected=400,
+            previous_response_id=first["id"],
+            input=[USER, {"role": "user", "content": "second independent turn"}],
+            reasoning={"effort": "medium"},
+        )
+        self.assertIn("one new turn", error["message"])
         self.post(RESPONSES, expected=409, **follow, reasoning={"effort": "low"})
         self.post(RESPONSES, expected=409, **follow)
         reply = self.post(RESPONSES, **follow, reasoning={"effort": "medium"})

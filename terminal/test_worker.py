@@ -732,7 +732,7 @@ class WorkerTest(unittest.TestCase):
             b'{"status":"ok","subscription_type":"pro","rate_limit_tier":"default_claude_max_20x"}',
             b'{"status":"unknown","status":"unknown"}',
             b'{"status":"busy","seat_tier":null,"seat_tier":null}',
-            b'{"status":"busy"}' + b" " * worker.SUBSCRIPTION_LIMIT,
+            b'{"status":"busy"}' + b" " * worker.SNAPSHOT_LIMIT,
             b'{"status":"busy"}{}',
             b'{"status":"\xff"}',
         ):
@@ -764,10 +764,118 @@ class WorkerTest(unittest.TestCase):
         with patch.object(Guest, "do_GET", truncated):
             self.expect(502, "GET", route)
         with patch.object(Guest, "do_GET", chunked):
-            padding = b" " * (worker.SUBSCRIPTION_LIMIT - len(raw))
+            padding = b" " * (worker.SNAPSHOT_LIMIT - len(raw))
             self.assertEqual(self.expect(200, "GET", route), {"status": "unknown"})
             padding += b" "
             self.expect(502, "GET", route)
+
+    def test_cached_quota_releases_read_lease_before_scheduled_refresh(self):
+        m = self.registry.add("native", "native")
+        route = ROOT + "/slot/v1/quota"
+        original = m.connection
+        arrived, release = threading.Event(), threading.Event()
+
+        @contextmanager
+        def delayed(*, http=False):
+            with original(http=http) as pool:
+                yield pool
+                arrived.set()
+                if not release.wait(2):
+                    raise AssertionError("read lease hung")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with patch.object(m, "connection", delayed):
+                    pending = executor.submit(self.request, "GET", route)
+                    self.assertTrue(arrived.wait(1))
+                    with self.assertRaises(TimeoutError):
+                        pending.result(timeout=0.05)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2)[0], 200)
+        self.assertEqual(m.active, 0)
+        self.expect(
+            200,
+            "POST",
+            route,
+            {"refresh": True, "if_since": m.since, "if_proxy_id": None},
+        )
+        self.assertEqual([call[0] for call in self.guest.calls], ["GET", "POST"])
+
+    def test_scheduled_quota_requires_the_same_idle_generation_and_native_mode(self):
+        m = self.registry.add(
+            "native",
+            "native",
+            proxy_id="fixture-proxy",
+            proxy_url="socks5h://example.invalid:1080",
+            proxy_expect="192.0.2.7",
+        )
+        route = ROOT + "/slot/v1/quota"
+        scheduled = {
+            "refresh": True,
+            "if_since": m.since,
+            "if_proxy_id": m.spec["proxy_id"],
+        }
+        self.expect(401, "POST", route, scheduled, admin=False)
+        self.expect(409, "POST", route, scheduled | {"if_since": m.since + 1})
+        self.expect(409, "POST", route, scheduled | {"if_proxy_id": None})
+        self.expect(409, "POST", route, scheduled | {"if_proxy_id": "other"})
+        with m.connection():
+            self.expect(409, "POST", route, scheduled)
+        for mode, key in (("demo", None), ("deepseek", UPSTREAM)):
+            other = self.registry.add(mode, mode, key)
+            self.expect(
+                409,
+                "POST",
+                f"{ROOT}/{other.spec['id']}/v1/quota",
+                {"refresh": True, "if_since": other.since, "if_proxy_id": None},
+            )
+        self.assertEqual(self.guest.calls, [])
+        self.expect(200, "POST", route, scheduled)
+        self.assertEqual(len(self.guest.calls), 1)
+        verb, path, headers, body = self.guest.calls[0]
+        self.assertEqual((verb, path), ("POST", "/v1/quota"))
+        self.assertEqual(json.loads(body), {"refresh": True, "scheduled": True})
+        self.assertEqual(headers.get_all("x-api-key"), [m.spec["key"]])
+        self.assertNotIn("X-Slot-Admin", headers)
+        self.assertNotIn("fixture-proxy", str(headers))
+        # A manual refresh is unchanged, even with an active terminal lease.
+        with m.connection():
+            self.expect(
+                200,
+                "POST",
+                route,
+                {"refresh": True},
+                headers=[("X-Orbit-Quota-Mode", "scheduled")],
+            )
+        self.assertEqual(json.loads(self.guest.calls[-1][3]), {"refresh": True})
+        self.assertNotIn("X-Orbit-Quota-Mode", self.guest.calls[-1][2])
+
+    def test_controller_rejects_ambiguous_or_guest_only_scheduled_flags(self):
+        m = self.registry.add("native", "native")
+        route = ROOT + "/slot/v1/quota"
+        scheduled = {"refresh": True, "if_since": m.since, "if_proxy_id": None}
+        for bad in (
+            {"refresh": True, "scheduled": True},
+            {"refresh": True, "if_since": m.since},
+            {"refresh": True, "if_proxy_id": None},
+            scheduled | {"if_proxy_id": ""},
+            scheduled | {"if_proxy_id": False},
+            scheduled | {"if_since": True},
+            scheduled | {"if_since": 0},
+            scheduled | {"if_since": 2**53},
+            scheduled | {"refresh": 1},
+            scheduled | {"scheduled": True},
+            b'{"refresh":true,"if_since":1,"if_since":1,"if_proxy_id":null}',
+        ):
+            self.expect(400, "POST", route, bad)
+        self.expect(400, "POST", route + "?scheduled=true", scheduled)
+        self.expect(400, "POST", route, scheduled, headers=[("X-Session-ID", SESSION)])
+        self.assertEqual(self.guest.calls, [])
+        self.expect(200, "POST", route, scheduled)
+        self.assertEqual(
+            json.loads(self.guest.calls[-1][3]), {"refresh": True, "scheduled": True}
+        )
 
     def test_quota_and_telemetry_use_only_selected_guest_credentials(self):
         self.finish(self.reserve())

@@ -401,6 +401,40 @@ def tool_echo(messages, tools, previous="", public=None):
     return keys, explicit
 
 
+def matches_search_expansion(slot, owner, req, prefix, *, explicit=False):
+    """Accept only newly discovered definitions from this exact live handoff."""
+    if not (
+        slot.pending_search
+        and req.references
+        and req.path == slot.path == "/v1/messages"
+        and slot.owner == owner
+        and slot.phase == "waiting_tool"
+        and (slot.affinity == req.affinity or (explicit and not req.affinity))
+        and slot.pending.keys() == req.results.keys()
+        and (prefix or explicit)
+    ):
+        return False
+    ids, scope, known = slot.pending_search
+    if req.search_scope != scope or not req.references.keys() <= ids:
+        return False
+    incoming = req.search_catalog_keys
+    added = incoming.keys() - known.keys()
+    return bool(
+        added
+        and known.items() <= incoming.items()
+        and added <= set().union(*req.references.values())
+        and all(
+            (req.definitions or {}).get(n, {}).get("defer_loading") is True
+            for n in added
+        )
+        and (
+            not prefix
+            or prefix in (slot.prefix, slot.visible_prefix, slot.latest_signed_prefix)
+            or (req.tool_echo and _matches_echo_digest(slot, req))
+        )
+    )
+
+
 def matches_tool_echo(slot, owner, req, *, client=False):
     """The alternate digest is usable only by the original waiting process."""
     if not (
@@ -415,6 +449,11 @@ def matches_tool_echo(slot, owner, req, *, client=False):
         and (not req.affinity or req.affinity == slot.affinity)
     ):
         return False
+    return _matches_echo_digest(slot, req, client=client)
+
+
+def _matches_echo_digest(slot, req, *, client=False):
+    """Call only after checking ownership, route, settings and the full batch."""
     keys, supplied = req.tool_echo
     if client:
         if not slot.pending_client or slot.pending_client[0] != req.echo_binding:
@@ -481,6 +520,15 @@ class Gateway(ThreadingHTTPServer):
         )
         self.mode = "demo" if base_url else "deepseek" if deepseek_key else "live"
         self.quota = quota.Cache(self.login.home if self.mode == "live" else None)
+        # Only a managed, pinned native CLI may contribute passive observations.
+        # A direct egress (expected_proxy=None) is still a managed launch.
+        self.passive_quota = (
+            self.quota
+            if self.mode == "live"
+            and official is not None
+            and expected_proxy is not UNMANAGED
+            else None
+        )
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
         self.discovered_models = ()
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
@@ -581,7 +629,21 @@ class Gateway(ThreadingHTTPServer):
                 "Tool handoff expired. Check the existing tool result before continuing. Do not run the tool again.",
             )
 
+    def known_launch(self, owner, identity):
+        """A hint for parsing an incremental marker. Claim rechecks all state."""
+        with self.lock:
+            slot = self.saved.get(identity)
+            if slot and slot.owner == owner:
+                return slot.profile, slot.pending_search[
+                    1
+                ] if slot.pending_search else None
+            if self.archive:
+                with contextlib.suppress(Failure):
+                    return self.archive.lookup(owner, identity)["profile"], None
+        return None
+
     def _find(self, owner, req, identity, now, prefix, public, latest):
+        explicit = identity is not None
         if identity and req.joined_last_user:
             raise Failure(
                 409,
@@ -590,7 +652,8 @@ class Gateway(ThreadingHTTPServer):
         if req.previous_id:
             check(not identity, "Use one session selector")
             check(
-                len(req.messages) == 1, "Use only new input with previous_response_id"
+                len(req.messages) == 1 and not req.joined_last_user,
+                "Use only one new turn with previous_response_id",
             )
         if not identity and (req.previous_id or prefix):
             if self.archive:
@@ -630,6 +693,14 @@ class Gateway(ThreadingHTTPServer):
                         "Multiple sessions match this history. Supply X-Session-ID.",
                     )
                 identity = matches[0] if matches else None
+            if not identity and prefix and req.references:
+                matches = [
+                    s.id
+                    for s in self.saved.values()
+                    if matches_search_expansion(s, owner, req, prefix)
+                ]
+                if len(matches) == 1:
+                    identity = matches[0]
             if not identity:
                 if (
                     self.mode == "live"
@@ -693,8 +764,12 @@ class Gateway(ThreadingHTTPServer):
             raise Failure(409, "Session expired, busy or unknown")
         # The CLI receives only the newest input. A matching ID alone must
         # never import missing messages, change tools or switch protocols.
-        if head and (profile != req.profile or path != req.path):
-            raise Failure(409, "History or settings do not match this session")
+        expanded = head and (profile != req.profile or path != req.path)
+        if expanded:
+            if not prev or not matches_search_expansion(
+                prev, owner, req, prefix, explicit=explicit
+            ):
+                raise Failure(409, "History or settings do not match this session")
         if prefix and prefix not in (head, visible, latest_signed):
             if req.echo_binding:
                 req.client_prefix, req.settled_prefix = self.archive.echo_view(
@@ -704,7 +779,7 @@ class Gateway(ThreadingHTTPServer):
                 return prev, row
             if prev and matches_tool_echo(prev, owner, req, client=True):
                 req.client_prefix = (prefix, public, None)
-            elif prev and matches_tool_echo(prev, owner, req):
+            elif prev and (expanded or matches_tool_echo(prev, owner, req)):
                 # Only a verified schema default can amend a native handoff.
                 req.echo_prefix = (prefix, public, None)
             else:
@@ -847,6 +922,17 @@ class Gateway(ThreadingHTTPServer):
                 delivery = req.live_results
                 if delivery.keys() != (prev.pending.keys() if prev else set()):
                     raise Failure(409, "Missing or mismatched tool results")
+                if (
+                    delivery
+                    and req.references
+                    and not (
+                        prev.pending_search
+                        and req.references.keys() <= prev.pending_search[0]
+                    )
+                ):
+                    raise Failure(
+                        409, "Tool reference does not match the pending search"
+                    )
                 if delivery and req.tokens != prev.tokens:
                     raise Failure(409, "Keep the same token budget for a pending tool")
                 if not delivery and not standby:
@@ -912,7 +998,13 @@ class Gateway(ThreadingHTTPServer):
                 slot.reserved = slot.standby = False
         else:
             self._make_room(owner, standby)
-            slot = Slot(owner, archive=self.archive, row=row, official=self.official)
+            slot = Slot(
+                owner,
+                archive=self.archive,
+                row=row,
+                official=self.official,
+                quota_cache=self.passive_quota,
+            )
             slot.cooling = self.retiring.pop(slot.id, None)
             slot.reserved = preparing
             slot.standby = standby
@@ -923,6 +1015,10 @@ class Gateway(ThreadingHTTPServer):
         slot.first_block_kind = None
         slot.pending_echo = None
         slot.pending_client = None
+        slot.pending_search = None
+        req.refresh_tools = bool(delivery and req.profile != slot.profile)
+        search_from = slot.profile if req.refresh_tools else None
+        slot.bind_catalog(req)
         if not slot.prefix:
             slot.affinity = req.affinity
         slot.scope_digest = req.scope_digest
@@ -961,7 +1057,9 @@ class Gateway(ThreadingHTTPServer):
                             input_digest(req, view, latest)
                             for view in self.archive.echo_inputs(slot.id)
                         )
-                    self.archive.write(slot, phase, alternates=alternatives)
+                    self.archive.write(
+                        slot, phase, alternates=alternatives, search_from=search_from
+                    )
             except BaseException:
                 self._retire(slot)
                 raise
@@ -1007,6 +1105,15 @@ class Gateway(ThreadingHTTPServer):
             if slot.pending and self.mode == "live" and req.path == "/v1/messages":
                 echo = tool_echo(history, req.tools, *previous[:2])
             echoes, handoff = _alma_echoes(req, history, previous, slot.pending)
+            search = None
+            if slot.pending and req.search_scope and req.path == "/v1/messages":
+                ids = frozenset(
+                    b["id"]
+                    for b in blocks
+                    if b["type"] == "tool_use" and b["name"] == "ToolSearch"
+                )
+                if ids:
+                    search = (ids, req.search_scope, req.search_catalog())
         with self.lock:
             if self.closing:
                 raise Failure(503, "Stopping")
@@ -1018,6 +1125,7 @@ class Gateway(ThreadingHTTPServer):
                 slot.latest_signed_prefix = latest_signed
                 slot.pending_echo = echo
                 slot.pending_client = handoff
+                slot.pending_search = search
                 slot.response_id = req.response_id
                 slot.turns += 1
                 slot.last_use = int(time.time() * 1000)
@@ -1492,12 +1600,61 @@ class Gateway(ThreadingHTTPServer):
         for s in stale:
             s.close()
 
-    def _fetch_quota(self):
+    def _quota_idle_stamp(self):
+        # Use login -> session lock order, and never hold either across a CLI.
+        # A reserved blank worker has not accepted a user turn yet.
+        with self.login.lock, self.lock:
+            if (
+                self.closing
+                or self.login.current is not None
+                or any(not slot.standby for slot in self.running)
+                or any(slot.pending for slot in self.saved.values())
+            ):
+                return None
+            self.login.check_ready()
+            epoch = self.login_epoch
+        return epoch, quota.subscription_version(self.login.home)
+
+    def _scheduled_quota(self):
+        """Authenticate once locally. Abandon the background read if a turn wins."""
+        try:
+            stamp = self._quota_idle_stamp()
+            if stamp is None:
+                return self.quota.read("busy")
+
+            def still_idle():
+                return self._quota_idle_stamp() == stamp
+
+            report = self.login._status_report(self.login._proxy(), subscription=True)
+            if not still_idle():
+                return self.quota.read("busy")
+            status = quota.login_status(report)
+            if status != "ok":
+                return self.quota.clear(status)
+            _, version = stamp
+            if version[-1] is None:
+                return self.quota.clear("unavailable")
+            env = self.login._base_env(self.login._proxy())
+
+            def fetch():
+                if not still_idle():
+                    return quota._empty("busy")
+                return quota.probe(
+                    self.official, self.login.home, env, still_idle=still_idle
+                )
+
+            return self.quota.refresh(fetch)
+        except (OSError, ValueError):
+            return self.quota.clear("unavailable")
+
+    def _fetch_quota(self, *, scheduled=False):
         # A nonblocking lease keeps an account switch and a privacy update
         # from racing the read. The inference lock is never held for a probe.
         if not self.control_lock.acquire(blocking=False):
             return self.quota.read("busy")
         try:
+            if scheduled:
+                return self._scheduled_quota()
             with self.login.lock:
                 if self.login.current is not None:
                     return self.quota.read("busy")
@@ -1556,7 +1713,13 @@ class Gateway(ThreadingHTTPServer):
         if path == "/v1/subscription":
             if raw is not None:
                 raise Failure(405, "Read-only control")
-            return self.login.subscription()
+            plan = self.login.subscription()
+            if self.passive_quota is not None and plan["status"] in (
+                "signed_out",
+                "unsupported",
+            ):
+                self.quota.clear(plan["status"])
+            return plan
         if raw is None:
             if path == "/v1/telemetry":
                 return privacy.read_policy(self.login.home)
@@ -1571,6 +1734,14 @@ class Gateway(ThreadingHTTPServer):
             raise Failure(400, "Invalid control request") from None
         if path == "/v1/telemetry":
             return self._update_privacy(data)
+        if (
+            self.passive_quota is not None
+            and isinstance(data, dict)
+            and data.keys() == {"refresh", "scheduled"}
+            and data["refresh"] is True
+            and data["scheduled"] is True
+        ):
+            return self._fetch_quota(scheduled=True)
         if (
             not isinstance(data, dict)
             or data.keys() != {"refresh"}
@@ -1709,9 +1880,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Keep-Alive", f"timeout={self.relay_idle}")
         if self.session_id:
             self.send_header("X-Session-ID", self.session_id)
-            self.send_header("X-Request-ID", self.request_id)
             if self.history_mode:
                 self.send_header("X-Orbit-History", self.history_mode)
+        if self.request_id:
+            self.send_header("X-Request-ID", self.request_id)
         super().end_headers()
 
     def send_data(self, p, status=200):
@@ -1755,10 +1927,16 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
 
-    def error(self, status, msg):
+    def error(self, status, msg, *, preclaim=False):
         # Authentication, framing or parsing may fail before the complete body
         # is consumed. Never interpret its remaining bytes as another request.
-        self.close_connection = True
+        if (
+            not preclaim
+            or status not in (409, 410)
+            or self.streaming
+            or self.headers.get_all("Connection", []) not in ([], ["keep-alive"])
+        ):
+            self.close_connection = True
         kind = {
             400: "invalid_request_error",
             401: "authentication_error",
@@ -1782,7 +1960,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_data(payload, status)
         except OSError:
-            pass
+            self.close_connection = True
 
     def do_GET(self):
         try:
@@ -1937,7 +2115,9 @@ class Handler(BaseHTTPRequestHandler):
             if size > limit * 1024 * 1024:
                 raise Failure(413, f"Request exceeds {limit} MiB")
             check(size > 0, "Missing body")
-            body = json.loads(self.rfile.read(size), parse_constant=_invalid_number)
+            body = self.rfile.read(size)
+            check(len(body) == size, "Incomplete request")
+            body = json.loads(body, parse_constant=_invalid_number)
             check(isinstance(body, dict), "Expected object")
             if path in ("/v1/sessions", "/v1/slots"):
                 check(not affinity, "A conversation label is only valid for inference")
@@ -1954,11 +2134,25 @@ class Handler(BaseHTTPRequestHandler):
                 )
             adapter = Adapter(path, body) if path != "/v1/messages" else None
             self.adapter = adapter
+            known_launch = None
+            messages = body.get("messages")
+            if (
+                identity
+                and not adapter
+                and isinstance(messages, list)
+                and any(
+                    isinstance(m, dict) and m.get("role") == "system" for m in messages
+                )
+            ):
+                known_launch = self.server.known_launch(owner, identity)
             req = Request(
                 adapter.body if adapter else body,
                 deepseek=bool(self.server.deepseek_key),
                 declared_tools=adapter.declared_tools if adapter else None,
                 native_cache=self.server.mode == "live",
+                per_turn_system=adapter is not None,
+                allow_interleaved_results=True,
+                known_launch=known_launch,
             )
             if adapter:
                 adapter.model = req.model
@@ -2005,9 +2199,19 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.sse(evt["type"], evt)
 
-            slot = current = self.server.claim(
-                owner, req, identity, request_id=request_id
-            )
+            try:
+                slot = current = self.server.claim(
+                    owner, req, identity, request_id=request_id
+                )
+            except Failure as conflict:
+                if conflict.code not in (409, 410):
+                    raise
+                # The authenticated, framed input was consumed completely.
+                # No model turn was dispatched. Use a diagnostic namespace
+                # distinct from req_ so no usage receipt lookup is scheduled.
+                self.request_id = "pre_" + request_id.removeprefix("req_")
+                self.error(conflict.code, str(conflict), preclaim=True)
+                return
             slot.timing["intake_ms"] = round((slot.started - received) * 1000, 2)
             self.session_id = slot.id
             self.request_id = request_id

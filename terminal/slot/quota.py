@@ -1,4 +1,4 @@
-"""Guest-local plan information and explicit Claude Code quota checks.
+"""Guest-local plan information, CLI rate-limit events and explicit quota checks.
 
 The plan lookup is independent of the SDK quota pipe. Never send a prompt,
 read a transcript or expose identity or diagnostic fields in either reply.
@@ -23,6 +23,7 @@ from terminal import Terminal
 TIMEOUT = 12
 MAX_OUTPUT = 2 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus")
+_FRESH_MS = 300_000
 _PLANS = ("free", "pro", "max", "team", "enterprise")
 _MAX_TIERS = ("default_claude_max_5x", "default_claude_max_20x")
 _PROFILE_LIMIT = 256 * 1024
@@ -133,20 +134,28 @@ def _local_plan(home, version, report):
     return oauth.get("subscriptionType"), oauth.get("rateLimitTier")
 
 
-def subscription(report, home, version):
-    """Project the CLI report onto the public plan vocabulary, never a default."""
+def login_status(report):
+    """Classify only an explicit first-party subscription login as eligible."""
     if report is None:
-        return {"status": "unavailable"}
+        return "unavailable"
     if report.get("loggedIn") is False:
-        return {"status": "signed_out"}
+        return "signed_out"
     if report.get("loggedIn") is not True:
-        return {"status": "unavailable"}
+        return "unavailable"
     if (
         report.get("authMethod") != "claude.ai"
         or report.get("apiProvider") != "firstParty"
         or report.get("apiKeySource") not in (None, "none")
     ):
-        return {"status": "unsupported"}
+        return "unsupported"
+    return "ok"
+
+
+def subscription(report, home, version):
+    """Project the CLI report onto the public plan vocabulary, never a default."""
+    status = login_status(report)
+    if status != "ok":
+        return {"status": status}
     plan = report.get("subscriptionType")
     tier = report.get("rateLimitTier")
     if version[-1] and (plan is None or (plan == "max" and tier is None)):
@@ -190,6 +199,66 @@ def _empty(status):
     return {"status": status, **dict.fromkeys(WINDOWS)}
 
 
+class _Observer:
+    """One pinned CLI process. Its stdin and nested payloads are never parsed."""
+
+    def __init__(self, cache, generation, session_id):
+        self.cache = cache
+        self.generation = generation
+        self.session = session_id
+        self.native = False
+
+    def __call__(self, line, started):
+        # Re-parse only the bounded candidate line, rejecting duplicate keys
+        # without changing the CLI decoder used by the inference stream.
+        if len(line) > 65536:
+            self.native = False
+            return
+        try:
+            frame = status_json(line)
+        except (ValueError, RecursionError):
+            self.native = False
+            return
+        if (
+            frame.get("session_id") != self.session
+            or frame.get("parent_tool_use_id") is not None
+        ):
+            return
+        if frame.get("type") == "system" and frame.get("subtype") == "init":
+            self.native = (
+                frame.get("apiKeySource") == "none"
+                and ("apiProvider" not in frame or frame["apiProvider"] == "firstParty")
+                and ("authMethod" not in frame or frame["authMethod"] == "claude.ai")
+            )
+            return
+        if not self.native or frame.get("type") != "rate_limit_event":
+            return
+        info = frame.get("rate_limit_info")
+        windows = info.get("unifiedWindows") if isinstance(info, dict) else None
+        written = _timestamp(frame.get("written_at"))
+        if not isinstance(windows, dict) or written is None:
+            return
+        # In CLI 2.1.357 the outer limit describes a decision. Only the
+        # named subwindows report measured fractions, unlike get_usage (%).
+        readings = {}
+        for name in WINDOWS:
+            window = windows.get(name)
+            if not isinstance(window, dict):
+                continue
+            used, reset = window.get("utilization"), window.get("resetsAt")
+            if (
+                type(used) in (int, float)
+                and 0 <= used <= 1
+                and type(reset) is int
+                and 0 < reset < 10_000_000_000
+            ):
+                readings[name] = (used * 100, reset)
+        if readings:
+            self.cache._observe(
+                self.generation, started, round(written * 1000), readings
+            )
+
+
 class Cache:
     """One in-memory snapshot per guest. Never retain an account identifier."""
 
@@ -198,12 +267,14 @@ class Cache:
         self._refresh = threading.Lock()
         self._profile = home / ".claude" / ".credentials.json" if home else None
         self._version = None
-        self.clear()
+        self._reset()
 
     def _reset(self, status="empty"):
         self._generation = object()
         self._last = _empty(status)
-        self._checked = None
+        self._bound = None
+        self._active_at = None
+        self._observations = {}
         self._next = 0
 
     def _sync_profile(self):
@@ -212,6 +283,14 @@ class Cache:
         # credential file. A concurrent replacement also invalidates probes.
         if self._profile is None:
             return
+        if self._bound is not None:
+            try:
+                if subscription_version(self._profile.parent.parent) == self._bound:
+                    return
+            except (OSError, ValueError):
+                self._reset("unavailable")
+                return
+            self._reset()
         try:
             st = self._profile.lstat()
             version = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns)
@@ -231,18 +310,30 @@ class Cache:
             return self._view()
 
     def _view(self, status=None):
-        value = self._last.copy()
+        value = {
+            key: entry.copy() if isinstance(entry, dict) else entry
+            for key, entry in self._last.items()
+        }
         if status:
             value["status"] = status
-        value["checked_at_ms"] = self._checked
         now = time.time()
-        value["stale"] = self._checked is not None and (
-            value["status"] != "ok"
-            or not 0 <= now * 1000 - self._checked < 300_000
-            or any(
-                value[k] and value[k]["resets_at"] and value[k]["resets_at"] <= now
-                for k in WINDOWS
-            )
+        observed = self._observations
+        fresh = {
+            k: sample
+            for k, sample in observed.items()
+            if 0 <= now * 1000 - sample[1] < _FRESH_MS
+            and (value[k]["resets_at"] is None or value[k]["resets_at"] > now)
+        }
+        # An explicit snapshot is one unit. Independent CLI updates must not
+        # extend a different window's TTL or hide another, still-fresh window.
+        mixed = any(at != self._active_at for at, _ in observed.values())
+        if mixed and fresh:
+            for k in observed.keys() - fresh.keys():
+                value[k] = None
+            observed = fresh
+        value["checked_at_ms"] = min((t for _, t in observed.values()), default=None)
+        value["stale"] = bool(observed) and (
+            value["status"] != "ok" or len(fresh) != len(observed)
         )
         return value
 
@@ -250,6 +341,63 @@ class Cache:
         with self._lock:
             self._sync_profile()
             return self._view(status)
+
+    def passive(self, home, session_id):
+        """Pin this process before launch. No CLI call or credential read."""
+        if (
+            not session_id
+            or self._profile is None
+            or home != self._profile.parent.parent
+        ):
+            return None
+        with self._lock:
+            self._sync_profile()
+            try:
+                version = subscription_version(home)
+            except (OSError, ValueError):
+                return None
+            if not version[-1] or version[-1][:4] != self._version:
+                return None
+            self._bound = version
+            return _Observer(self, self._generation, session_id)
+
+    def _observe(self, generation, started, written_ms, readings):
+        with self._lock:
+            self._sync_profile()
+            if generation is not self._generation or (
+                self._active_at is not None and started <= self._active_at
+            ):
+                return
+            now = time.time()
+            # A frame buffered on an idle CLI pipe can be read on the next
+            # turn. Its age starts at the CLI's timestamp, never on receipt.
+            if not 0 <= now * 1000 - written_ms < _FRESH_MS:
+                return
+            for name, (used, reset) in readings.items():
+                if reset <= now:
+                    continue
+                previous = self._observations.get(name)
+                if previous:
+                    prior = self._last[name]
+                    old_reset = prior["resets_at"]
+                    if (
+                        previous[0] > started
+                        or previous[1] > written_ms
+                        or (old_reset and reset < old_reset)
+                    ):
+                        continue
+                    current = (
+                        old_reset > now
+                        if old_reset is not None
+                        else now * 1000 - previous[1] < _FRESH_MS
+                    )
+                    if current and used < prior["used_percentage"]:
+                        continue
+                    if previous[0] == started and used == prior["used_percentage"]:
+                        continue
+                self._last["status"] = "ok"
+                self._last[name] = {"used_percentage": used, "resets_at": reset}
+                self._observations[name] = (started, written_ms)
 
     def refresh(self, fetch):
         # GET never waits for CLI startup. Do not queue duplicate probes when
@@ -259,7 +407,8 @@ class Cache:
         try:
             with self._lock:
                 self._sync_profile()
-                if time.monotonic() < self._next:
+                started = time.monotonic()
+                if started < self._next:
                     return self._view()
                 generation = self._generation
             result = fetch()
@@ -271,12 +420,21 @@ class Cache:
                 if status == "busy":
                     return self._view(status)
                 if status == "ok":
-                    self._last = result
-                    self._checked = int(time.time() * 1000)
+                    self._active_at = started
+                    self._last["status"] = status
+                    checked = int(time.time() * 1000)
+                    for name in WINDOWS:
+                        observed = self._observations.get(name)
+                        if observed and observed[0] > started:
+                            continue
+                        self._last[name] = result.get(name)
+                        if self._last[name] is None:
+                            self._observations.pop(name, None)
+                        else:
+                            self._observations[name] = (started, checked)
                 elif status in ("signed_out", "unsupported"):
-                    self._last = _empty(status)
-                    self._checked = None
-                else:
+                    self._reset(status)
+                elif not any(at > started for at, _ in self._observations.values()):
                     self._last["status"] = status
                 self._next = time.monotonic() + (30 if status == "ok" else 10)
                 return self._view()
@@ -284,18 +442,23 @@ class Cache:
             self._refresh.release()
 
 
-def _reset(value):
+def _timestamp(value):
     if not isinstance(value, str) or len(value) > 64:
         return None
     try:
         when = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if when.tzinfo is not None:
-            seconds = int(when.timestamp())
-            if 0 < seconds < 10_000_000_000:
+            seconds = when.timestamp()
+            if 1 <= seconds < 10_000_000_000:
                 return seconds
     except (ValueError, OverflowError, OSError):
         pass
     return None
+
+
+def _reset(value):
+    when = _timestamp(value)
+    return int(when) if when is not None else None
 
 
 def _windows(data):
@@ -374,8 +537,8 @@ def _request(proc, events, request):
     return payload
 
 
-def probe(official, home, env):
-    """One explicit subscription read in a disposable, tool-free CLI."""
+def probe(official, home, env, *, still_idle=None):
+    """One subscription read in a disposable, tool-free CLI."""
     if official is None:
         return _empty("unsupported")
     deadline = time.monotonic() + TIMEOUT
@@ -404,6 +567,9 @@ def probe(official, home, env):
                 proc = term.process
                 with contextlib.closing(_events(proc.stdout, deadline)) as events:
                     _request(proc, events, {"subtype": "initialize"})
+                    if still_idle is not None and not still_idle():
+                        idle = True
+                        return _empty("busy")
                     data = _request(
                         proc, events, {"subtype": "get_usage", "skip_behaviors": True}
                     )

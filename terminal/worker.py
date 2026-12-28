@@ -12,14 +12,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from fleet import MANAGEMENT_LIMIT, Fleet, Invalid, unique_fields
+from fleet import MANAGEMENT_LIMIT, PROXY_ID, Fleet, Invalid, unique_fields
 
 LIMIT = 4 * 1024 * 1024
 INFERENCE_LIMIT = 32 * 1024 * 1024
 INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
 LOGIN_PATHS = frozenset({"/v1/login", "/v1/login/code", "/v1/login/cancel"})
 ADMIN_PATHS = LOGIN_PATHS | {"/v1/telemetry", "/v1/quota", "/v1/subscription"}
-SUBSCRIPTION_LIMIT = 4096
+SNAPSHOT_LIMIT = 4096
 PRIVACY_FLAGS = {
     "disable_nonessential_traffic",
     "disable_telemetry",
@@ -42,18 +42,23 @@ ROUTES = {
 }
 
 
-def subscription_reply(response):
-    """Limit account metadata before it leaves the private controller."""
+def read_snapshot(response):
+    """Read only a small, complete, successful control response."""
     if response.status != 200:
         # A legacy guest may not implement this endpoint. Keep an explicit
         # 404, never forward guest diagnostics, redirects or response headers.
         code = response.status if 400 <= response.status < 600 else 502
-        raise Invalid(code, "未能读取槽内套餐。")
-    if response.length is not None and response.length > SUBSCRIPTION_LIMIT:
-        raise Invalid(502, "槽内套餐响应无效。")
-    raw = response.read(SUBSCRIPTION_LIMIT + 1)
-    if len(raw) > SUBSCRIPTION_LIMIT or response.length not in (0, None):
-        raise Invalid(502, "槽内套餐响应无效。")
+        raise Invalid(code, "未能完成槽内控制操作。")
+    if response.length is not None and response.length > SNAPSHOT_LIMIT:
+        raise Invalid(502, "槽内控制响应无效。")
+    raw = response.read(SNAPSHOT_LIMIT + 1)
+    if len(raw) > SNAPSHOT_LIMIT or response.length not in (0, None):
+        raise Invalid(502, "槽内控制响应无效。")
+    return raw
+
+
+def subscription_reply(raw):
+    """Limit account metadata before it leaves the private controller."""
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError, Invalid):
@@ -98,6 +103,20 @@ def check_control_body(path, raw):
     if not isinstance(data, dict):
         raise Invalid(400, "控制请求格式无效。")
     if path == "/v1/quota":
+        # The private leader must supply both generation checks. A legacy
+        # controller rejects the extra fields rather than doing a manual read.
+        if (
+            data.keys() == {"refresh", "if_since", "if_proxy_id"}
+            and data["refresh"] is True
+            and type(data["if_since"]) is int
+            and 0 < data["if_since"] < 2**53
+            and (
+                data["if_proxy_id"] is None
+                or isinstance(data["if_proxy_id"], str)
+                and PROXY_ID.fullmatch(data["if_proxy_id"])
+            )
+        ):
+            return data["if_since"], data["if_proxy_id"]
         if data.keys() != {"refresh"} or data["refresh"] is not True:
             raise Invalid(400, "请刷新面板后手动查询额度。")
         return
@@ -455,6 +474,22 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid(404, "找不到这项操作。")
         return self.reply(m.public(), 202)
 
+    @contextlib.contextmanager
+    def scheduled_connection(self, machine, expected):
+        with machine.connection(http=True) as pool:
+            # This lease pins the worker generation. Don't keep the
+            # machine lock across the relay or wait for any other client.
+            with machine.lock:
+                if (
+                    machine.active != 1
+                    or machine.state != "ready"
+                    or machine.spec["mode"] != "native"
+                    or self.path != f"/control/slots/{machine.spec['id']}/v1/quota"
+                    or expected != (machine.since, machine.spec.get("proxy_id"))
+                ):
+                    raise Invalid(409, "槽位正在使用或状态已变更。")
+            yield pool
+
     def forward(self, m, path, query, selector):
         if not ROUTES[self.command].fullmatch(path):
             raise Invalid(404, "找不到接口。")
@@ -484,6 +519,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             return self.reply(info)
         control = path in ADMIN_PATHS
+        expected = None
         if control:
             if self.headers.get_all("Sec-Fetch-Site", []) not in (
                 [],
@@ -495,7 +531,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise Invalid(400, "控制请求不能携带查询参数或路由选择器。")
             if self.command == "POST":
                 data = self.body(LOGIN_CODE_BODY if path == "/v1/login/code" else 4096)
-                check_control_body(path, data)
+                expected = check_control_body(path, data)
+                if expected is not None:
+                    # Fail closed on older guests. No host metadata leaves
+                    # the controller, and no untrusted headers select this mode.
+                    data = b'{"refresh":true,"scheduled":true}'
             else:
                 self.body(0)
                 data = None
@@ -508,12 +548,23 @@ class Handler(BaseHTTPRequestHandler):
             **selector,
         }
         target = path + ("?" + query if query else "")
+        lease = (
+            m.connection(http=True)
+            if expected is None
+            else self.scheduled_connection(m, expected)
+        )
+        if self.command == "GET" and path in ("/v1/quota", "/v1/subscription"):
+            # Release the read lease *before* replying. A leader may request
+            # an idle-only refresh as soon as the last cached byte arrives.
+            with lease as pool, pool.response("GET", target, data, headers) as response:
+                raw = read_snapshot(response)
+            return self.reply(
+                subscription_reply(raw) if path == "/v1/subscription" else raw
+            )
         with (
-            m.connection(http=True) as pool,
+            lease as pool,
             pool.response(self.command, target, data, headers) as response,
         ):
-            if path == "/v1/subscription":
-                return self.reply(subscription_reply(response))
             if control and not 200 <= response.status < 300:
                 # Never reflect diagnostics from the signed-in environment.
                 message = (

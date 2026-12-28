@@ -289,6 +289,28 @@ class Placement(Case):
                 ce.Engine(self.cfg, "node-a").image(image, "kvm", lambda _: None)
         self.run.assert_not_called()
 
+    def test_container_and_control_pipe_use_current_binding_after_rebind(self):
+        for runtime in ("docker", "kvm"):
+            machine = self.saved(name=runtime, runtime_type=runtime)
+            identity = machine.spec["id"]
+            for entry, url in [
+                ("px-7", "http://192.0.2.1:8080"),
+                ("px-7", "http://192.0.2.2:8080"),
+                ("px-7", "socks5h://192.0.2.3:1080"),
+                ("px-local", ""),
+                (None, None),
+            ]:
+                with self.subTest(runtime=runtime, entry=entry, url=url):
+                    self.registry.set_proxy(identity, entry, url)
+                    with patch.object(fleet.Machine, "start"):
+                        machine.start()
+                    self.assertEqual(machine.container.proxy_url, url or None)
+                    args = machine.container.run_args(IMAGE, "native")
+                    env = dict(arg.split("=", 1) for arg in option(args, "--env"))
+                    expected = url if url and url.startswith("http:") else None
+                    self.assertEqual(env.get("HTTPS_PROXY"), expected)
+                    self.assertEqual(fleet.runtime_proxy(machine.spec), url or None)
+
     def test_launch_options_are_private_and_constrained(self):
         for kind in ("kvm", "docker"):
             guest = self.reserve(name=kind, runtime_type=kind).container

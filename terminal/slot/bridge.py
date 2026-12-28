@@ -27,7 +27,22 @@ def respond(req, result=None, error=None):
         print(json.dumps(reply), flush=True)
 
 
-def relay(root, req, timeout):
+def refresh_catalog(root):
+    update = root / "catalog.next"
+    if not update.exists():
+        return
+    with lock:
+        if update.exists():
+            os.replace(update, root / "catalog.json")
+            print(
+                json.dumps(
+                    {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+                ),
+                flush=True,
+            )
+
+
+def relay(root, req, timeout, dynamic=False):
     try:
         token = uuid.uuid4().hex
         p = req["params"]
@@ -42,6 +57,8 @@ def relay(root, req, timeout):
         end = time.monotonic() + timeout
         answer = root / (token + ".reply")
         while time.monotonic() < end:
+            if dynamic:
+                refresh_catalog(root)
             if answer.exists():
                 respond(req, json.loads(answer.read_text(encoding="utf-8")))
                 return
@@ -53,6 +70,7 @@ def relay(root, req, timeout):
 
 def serve(root):
     settings = json.loads((root / "tools.json").read_text(encoding="utf-8"))
+    dynamic = settings.get("dynamic", False)
     for line in sys.stdin:
         req = json.loads(line)
         if "id" not in req:
@@ -63,15 +81,23 @@ def serve(root):
                 req,
                 {
                     "protocolVersion": req["params"]["protocolVersion"],
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": True} if dynamic else {}},
                     "serverInfo": {"name": "slot", "version": "1.0"},
                 },
             )
         elif method == "tools/list":
-            respond(req, {"tools": settings["tools"]})
+            updated = root / "catalog.json"
+            if dynamic and updated.exists():
+                catalog = json.loads(updated.read_text(encoding="utf-8"))
+                respond(req, {"tools": catalog["tools"]})
+                publish(root / "tools.ready", catalog["revision"])
+            else:
+                respond(req, {"tools": settings["tools"]})
         elif method == "tools/call":
             threading.Thread(
-                target=relay, args=(root, req, settings["timeout"]), daemon=True
+                target=relay,
+                args=(root, req, settings["timeout"], dynamic),
+                daemon=True,
             ).start()
         elif method == "ping":
             respond(req, {})

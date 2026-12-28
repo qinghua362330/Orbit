@@ -1,6 +1,7 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { terminalManagement } from './terminal-management'
+import { syncQuotaAfterActivity } from './terminal-quota'
 import {
   terminalModes,
   terminalPath,
@@ -10,6 +11,8 @@ import {
 
 type TerminalCounters = {
   requests: number
+  errors?: number
+  cancelled?: number
   unknown_usage: number
   total_tokens: number
   cache_hit_rate?: number | null
@@ -110,6 +113,11 @@ export function matchesTerminal(vm: TerminalSlot, text: string) {
   ].some((field) => field?.toLowerCase().includes(q))
 }
 
+// Do not compare activity counters across reboots or replacement guests.
+export function terminalUsageScope(vm: TerminalSlot) {
+  return vm.mode === 'native' ? [vm.platform, vm.node_id, vm.since] : []
+}
+
 // 列表只取本页汇总。抽屉请求明细；离线快照、手动刷新和测试后的失效通知共用原用量键。
 export function terminalSummaryOptions(
   vm: TerminalSlot,
@@ -126,15 +134,19 @@ export function terminalSummaryOptions(
       online,
       since,
       ...(online ? ['summary'] : []),
+      ...terminalUsageScope(vm),
     ] as const,
     enabled:
       !paused && (online || vm.state === 'stopped' || vm.state === 'error'),
-    queryFn: async ({ signal }) => {
-      if (online)
-        return api<TerminalSummary>(
+    queryFn: async ({ signal, client }) => {
+      if (online) {
+        const report = await api<TerminalSummary>(
           root + '/v1/overview?limit=0&since_ms=' + since,
           { signal }
         )
+        if (!signal.aborted) syncQuotaAfterActivity(client, vm, report?.today)
+        return report
+      }
       const data = await api<{ report: TerminalSummary | null }>(
         root + '/snapshot',
         { signal }

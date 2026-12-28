@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { probeTerminal } from './terminal-probe'
 import { TerminalProbeCard } from './terminal-probe-card'
+import { ProbeFailure } from './terminal-probe-errors'
 import type { TerminalSlot } from './terminal-slots'
 import { TestChatResultCard } from './test-chat-result-card'
 
@@ -71,6 +72,269 @@ function fixture() {
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+describe('本槽临时 Key 校验', () => {
+  const key = 'synthetic-temporary-key'
+  const run = (signal = new AbortController().signal, supplied = key) =>
+    probeTerminal(
+      { ...vm, mode: 'native' },
+      '测试草稿',
+      session,
+      signal,
+      vi.fn(),
+      'messages',
+      [],
+      supplied
+    )
+
+  it('只向同源运行时提交临时 Key，匹配后才发送本轮消息和会话 ID', async () => {
+    local(linux ? 'https://panel.example' : undefined)
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ id: vm.id, state: 'ready', extra: 'untrusted' })
+      )
+      .mockResolvedValueOnce(response(session))
+    vi.stubGlobal('fetch', fetch)
+    const value = await run()
+    expect(value.result.text).toBe('你好！')
+    expect(JSON.stringify(value)).not.toMatch(
+      /synthetic-temporary-key|untrusted/
+    )
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      mount + '/v1/runtime',
+      mount + '/v1/messages',
+    ])
+    const [, check] = fetch.mock.calls[0]
+    const [, sent] = fetch.mock.calls[1]
+    for (const init of [check, sent]) {
+      expect(init).toMatchObject({
+        mode: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      })
+      expect(new Headers(init?.headers).get('x-api-key')).toBe(key)
+      expect(new Headers(init?.headers).get('Authorization')).toBeNull()
+    }
+    expect(check?.method).toBe('GET')
+    expect(check?.body).toBeUndefined()
+    expect(new Headers(check?.headers).get('X-Session-ID')).toBeNull()
+    expect(sent?.method).toBe('POST')
+    expect(new Headers(sent?.headers).get('X-Session-ID')).toBe(session)
+    expect(String(sent?.body)).toContain('测试草稿')
+    expect(String(sent?.body)).not.toContain(key)
+  })
+  it.each([
+    { id: 'slot3', state: 'ready' },
+    { id: vm.id, state: 'booting' },
+    { id: vm.id, state: 'stopped' },
+    { id: vm.id },
+    { state: 'empty' },
+    { data: { id: vm.id, state: 'ready' } },
+    { id: vm.id, state: 'ready', oversized: 'x'.repeat(32_768) },
+  ])('运行时无法确认当前槽时只预检，不发消息（第 %# 项）', async (info) => {
+    local()
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(Response.json(info))
+    vi.stubGlobal('fetch', fetch)
+    await expect(run()).rejects.toMatchObject({
+      stage: 'runtime',
+      uncertain: false,
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0][0]).toBe(mount + '/v1/runtime')
+    expect(fetch.mock.calls[0][1]?.body).toBeUndefined()
+  })
+  it('拒绝异源、远程 HTTP、损坏的 Key 和预检期间的来源变更', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    vi.stubGlobal('fetch', fetch)
+    local('http://panel.example')
+    await expect(run()).rejects.toThrow('同源')
+    local()
+    for (const bad of ['x\r\ny', 'abc def', 'x'.repeat(513)])
+      await expect(run(undefined, bad)).rejects.toThrow('格式无效')
+    expect(fetch).not.toHaveBeenCalled()
+    fetch.mockImplementationOnce(async () => {
+      local('http://localhost:7777')
+      return Response.json({ id: vm.id, state: 'ready' })
+    })
+    await expect(run()).rejects.toThrow('面板连接已变更')
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+  it('校验期间离开页面，即使迟到响应匹配也不再发送', async () => {
+    local()
+    const controller = new AbortController()
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(async () => {
+        controller.abort()
+        return Response.json({ id: vm.id, state: 'ready' })
+      })
+    vi.stubGlobal('fetch', fetch)
+    await expect(run(controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+  it('临时 Key 授权失败不退回面板会话，不重试', async () => {
+    local()
+    const fetch = vi.fn().mockResolvedValueOnce(
+      Response.json(
+        {
+          error: { code: 'api_key_expired', message: key },
+        },
+        { status: 403 }
+      )
+    )
+    vi.stubGlobal('fetch', fetch)
+    await expect(run()).rejects.toMatchObject({
+      stage: 'runtime',
+      status: 403,
+      code: 'api_key_expired',
+      uncertain: false,
+      message: expect.stringContaining('已过期'),
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('测试失败只返回固定诊断和受信请求 ID', () => {
+  const run = () =>
+    probeTerminal(vm, '一', '', new AbortController().signal, vi.fn())
+  const receipt = 'req_' + 'b'.repeat(32)
+  it.each([
+    ['409', '会话冲突'],
+    ['terminal_proxy_unavailable', '同步出口'],
+    ['raw-private-code', '模型未正常完成'],
+  ])(
+    'HTTP 200 之后的流内失败 %s 保留回执和阶段，不伪造 HTTP 状态',
+    async (code, hint) => {
+      local()
+      const data = JSON.stringify({
+        type: 'error',
+        error: { code, message: 'private-text' },
+      })
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(fixture())
+        .mockResolvedValueOnce(
+          new Response('event: error\ndata: ' + data + '\n\n', {
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'X-Request-ID': receipt,
+              'X-Session-ID': session,
+            },
+          })
+        )
+      vi.stubGlobal('fetch', fetch)
+      const error = await run().catch((e: unknown) => e)
+      expect(error).toMatchObject({
+        session,
+        receipt,
+        diagnostic: { message: expect.stringContaining(hint) },
+      })
+      expect(error).not.toHaveProperty('status')
+      expect(JSON.stringify(error)).not.toMatch(/private-text|raw-private-code/)
+      expect(fetch).toHaveBeenCalledTimes(2)
+    }
+  )
+  it.each([
+    [503, 'terminal_proxy_unavailable', '同步出口'],
+    [403, 'api_key_expired', '已过期'],
+    [403, 'api_key_disabled', '已停用'],
+    [401, 'authentication_error', '身份验证失败'],
+    [429, 'terminal_queue_timeout', '排队超时'],
+    [429, 'concurrency_limit_exceeded', '并发已满'],
+    [400, 'invalid_request_error', '未通过校验'],
+    [409, '409', '会话冲突'],
+  ] as const)(
+    'HTTP %i 报错 %s 有明确处理建议，不重试',
+    async (status, code, hint) => {
+      local()
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(fixture())
+        .mockResolvedValueOnce(
+          Response.json(
+            { error: { code, message: 'secret-value' } },
+            { status, headers: { 'X-Request-ID': receipt } }
+          )
+        )
+      vi.stubGlobal('fetch', fetch)
+      const error = await run().catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(ProbeFailure)
+      expect(error).toMatchObject({
+        stage: 'message',
+        status,
+        receipt,
+        uncertain: false,
+        code: status === 409 ? undefined : code,
+        message: expect.stringContaining(hint),
+      })
+      expect(String(error) + JSON.stringify(error)).not.toMatch(
+        /secret-value|offline-fixture/
+      )
+      expect(fetch).toHaveBeenCalledTimes(2)
+    }
+  )
+  it.each([
+    ['private-error', receipt + 'x'],
+    ['__proto__', receipt.toUpperCase()],
+    ['api_key_expired', 'req_short'],
+    ['toString', receipt + ', ' + receipt],
+  ])(
+    '禁止展示未知、伪造或状态不符的错误码与回执（第 %# 项）',
+    async (code, id) => {
+      local()
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(fixture())
+        .mockResolvedValueOnce(
+          Response.json(
+            { request_id: receipt, error: { message: 'secret', code } },
+            { status: 502, headers: { 'X-Request-ID': id } }
+          )
+        )
+      vi.stubGlobal('fetch', fetch)
+      const error = await run().catch((e: unknown) => e)
+      expect(error).toMatchObject({
+        stage: 'message',
+        status: 502,
+        uncertain: true,
+        code: undefined,
+        receipt: undefined,
+      })
+      expect(String(error) + JSON.stringify(error)).not.toMatch(
+        /secret|private-error|api_key_expired|req_|__proto__/
+      )
+      expect(fetch).toHaveBeenCalledTimes(2)
+    }
+  )
+  it('面板 404 只提示归属和临时输入，不调用模型，不泄露原错误', async () => {
+    local()
+    const fetch = vi.fn().mockResolvedValueOnce(
+      Response.json(
+        {
+          error: { message: 'secret', code: 'key_not_found' },
+        },
+        { status: 404 }
+      )
+    )
+    vi.stubGlobal('fetch', fetch)
+    const error = await run().catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      stage: 'key',
+      status: 404,
+      uncertain: false,
+      message: expect.stringContaining('可临时输入本槽 Key'),
+    })
+    expect(String(error) + JSON.stringify(error)).not.toContain('secret')
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('测试对话', () => {
   it('流式结果只展示有效回执，没有阶段日志时不推断请求被拒', async () => {

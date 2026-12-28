@@ -12,6 +12,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import type { ProbeTarget } from './terminal-history'
+import { syncQuotaAfterActivity } from './terminal-quota'
 import {
   isReceipt,
   receiptOptions,
@@ -21,15 +22,17 @@ import {
 } from './terminal-receipt'
 import { TerminalSessionList } from './terminal-session-list'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
-import type {
-  TerminalHistory,
-  TerminalQueue,
-  TerminalSession,
+import {
+  terminalUsageScope,
+  type TerminalHistory,
+  type TerminalQueue,
+  type TerminalSession,
 } from './terminal-summary'
 
 type Totals = UsageCounters & {
   requests: number
   errors: number
+  cancelled?: number
   reused: number
   unknown_usage: number
   p50_first_ms: number | null
@@ -88,13 +91,26 @@ export function TerminalSlotUsage({
   const since = new Date().setHours(0, 0, 0, 0)
   const root = terminalPath(vm.id)
   const query = useQuery({
-    queryKey: ['panel', 'terminal-usage', root, online, since],
+    queryKey: [
+      'panel',
+      'terminal-usage',
+      root,
+      online,
+      since,
+      ...terminalUsageScope(vm),
+    ],
     enabled: active,
-    queryFn: async ({ signal }) => {
-      if (online)
-        return api<Report>(root + '/v1/overview?limit=50&since_ms=' + since, {
-          signal,
-        })
+    queryFn: async ({ signal, client }) => {
+      if (online) {
+        const report = await api<Report>(
+          root + '/v1/overview?limit=50&since_ms=' + since,
+          {
+            signal,
+          }
+        )
+        if (!signal.aborted) syncQuotaAfterActivity(client, vm, report?.today)
+        return report
+      }
       const snapshot = await api<{ report: Report | null }>(
         root + '/snapshot',
         { signal }

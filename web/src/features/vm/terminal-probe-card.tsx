@@ -3,12 +3,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { panelPrefix } from '@/lib/deployment'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton } from '@/components/copy-chip'
 import type { ProbeSelections, ProbeTarget } from './terminal-history'
 import { ProbeStreamFailure, probeTerminal } from './terminal-probe'
 import { ProbeAttachments } from './terminal-probe-attachments'
+import { ProbeFailure } from './terminal-probe-errors'
 import {
   maxProbeCharacters,
   planProbeFiles,
@@ -20,6 +22,7 @@ import {
   protocolByPath,
   type ProbeProtocol,
 } from './terminal-probe-protocol'
+import { canCheckQuota, quotaKey } from './terminal-quota'
 import { receiptOptions } from './terminal-receipt'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
 import { TestChatResultCard } from './test-chat-result-card'
@@ -108,8 +111,33 @@ function ProbeConversation({
   const [live, setLive] = useState('')
   const [result, setResult] = useState<TestChatResult | null>(null)
   const [running, setRunning] = useState(false)
+  const [allowTemporary, setAllowTemporary] = useState(false)
   const controller = useRef<AbortController | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const keyInput = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const field = keyInput.current
+    if (!field) return
+    if (
+      typeof CSS === 'undefined' ||
+      !CSS.supports?.('-webkit-text-security', 'disc')
+    ) {
+      field.type = 'password'
+    }
+    const clear = () => {
+      field.value = ''
+    }
+    const hide = () => {
+      if (document.visibilityState === 'hidden') clear()
+    }
+    window.addEventListener('pagehide', clear)
+    document.addEventListener('visibilitychange', hide)
+    return () => {
+      clear()
+      window.removeEventListener('pagehide', clear)
+      document.removeEventListener('visibilitychange', hide)
+    }
+  }, [allowTemporary, selected, vm.since])
   useEffect(() => {
     if (selected && resume) input.current?.focus()
   }, [selected, resume])
@@ -136,6 +164,7 @@ function ProbeConversation({
   function newChat() {
     if (controller.current || !vm.model) return
     setConfirmReset(false)
+    if (keyInput.current) keyInput.current.value = ''
     onDraft?.(protocol, false)
     setConversation(null)
     setUncertain(false)
@@ -151,7 +180,11 @@ function ProbeConversation({
 
   async function send() {
     if (controller.current || uncertain || empty || !vm.model) return
+    // Never copy this field into React state, a mutation cache or a draft.
+    const temporaryKey = keyInput.current?.value || undefined
+    if (keyInput.current) keyInput.current.value = ''
     const request = new AbortController()
+    let refreshUsage = true
     const start = performance.now()
     controller.current = request
     setRunning(true)
@@ -178,7 +211,8 @@ function ProbeConversation({
           setLive(text)
         },
         protocol,
-        files
+        files,
+        temporaryKey
       )
       if (request.signal.aborted) return
       setConversation({ id: reply.session, model })
@@ -187,34 +221,56 @@ function ProbeConversation({
       setPrompt('')
       setFiles([])
       onDraft?.(protocol, false)
+      if (reply.result.ok && canCheckQuota(vm)) {
+        void client.invalidateQueries(
+          { queryKey: quotaKey(vm), exact: true },
+          { cancelRefetch: false }
+        )
+      }
     } catch (error) {
       if (request.signal.aborted) return
       if (error instanceof ProbeInputError) {
+        refreshUsage = false
         setInputError(error.message)
         return
       }
+      const failure = error instanceof ProbeFailure ? error : null
+      if (failure && failure.stage !== 'message') refreshUsage = false
+      if (failure?.stage === 'key' && failure.status === 404)
+        setAllowTemporary(true)
       const interrupted = error instanceof ProbeStreamFailure ? error : null
       if (interrupted) setConversation({ id: interrupted.session, model })
-      setUncertain(!!session || !!interrupted)
+      const unknown = failure?.uncertain ?? true
+      setUncertain(unknown)
       setResult({
         ok: false,
         log: [],
+        status: failure?.status || undefined,
         duration_ms: Math.round(performance.now() - start),
         error: {
-          request_id: interrupted?.receipt,
+          code: failure?.code ?? interrupted?.diagnostic?.code,
+          request_id: interrupted?.receipt ?? failure?.receipt,
           message:
-            session || interrupted
+            (failure?.message ??
+              interrupted?.diagnostic?.message ??
+              '发送消息 · 响应中断。') +
+            (unknown
               ? '本轮结果未确认，请先在用量页核对，勿重复发送。'
-              : '测试未完成。请检查槽位状态、授权和密钥。未自动重试。',
+              : refreshUsage
+                ? ''
+                : '消息未发送。') +
+            (failure?.status === 413 ? '' : '草稿已保留。') +
+            '未自动重试。',
         },
       })
     } finally {
       setRunning(false)
       onSending?.(false)
       controller.current = null
-      void client.invalidateQueries({
-        queryKey: ['panel', 'terminal-usage', terminalPath(vm.id)],
-      })
+      if (refreshUsage)
+        void client.invalidateQueries({
+          queryKey: ['panel', 'terminal-usage', terminalPath(vm.id)],
+        })
     }
   }
 
@@ -254,6 +310,28 @@ function ProbeConversation({
           ) : null}
         </CardHeader>
         <CardContent className='space-y-3'>
+          {allowTemporary ? (
+            <label className='block space-y-1 text-xs'>
+              <span>本槽临时 API Key（可选）</span>
+              <Input
+                ref={keyInput}
+                type='password'
+                aria-label='本槽临时 API Key'
+                autoComplete='off'
+                autoCapitalize='none'
+                autoCorrect='off'
+                spellCheck={false}
+                data-1p-ignore='true'
+                data-lpignore='true'
+                data-bwignore='true'
+                disabled={running}
+                placeholder='留空时尝试从当前面板账号读取'
+              />
+              <span className='block text-muted-foreground'>
+                仅用于本次测试，点击发送即清空。先核对槽号，匹配且就绪后才会发送消息。
+              </span>
+            </label>
+          ) : null}
           <Textarea
             ref={input}
             aria-label='测试消息'
@@ -323,6 +401,16 @@ function ProbeConversation({
         </CardContent>
       </Card>
       {result ? <TestChatResultCard result={result} running={false} /> : null}
+      {uncertain ? (
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => setUncertain(false)}
+        >
+          已核对用量，恢复手动发送
+        </Button>
+      ) : null}
       {result?.ok ? (
         <ProbeReceipt vm={vm} protocol={protocol} result={result} />
       ) : null}

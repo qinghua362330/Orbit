@@ -16,6 +16,7 @@ import {
   failedQuota,
   probeKey,
   probeTerminalQuota,
+  quotaCacheNotice,
   quotaExpired,
   quotaLabel,
   quotaLife,
@@ -212,7 +213,10 @@ export function TerminalQuotaCard({
       ) : null}
       {!compact ? (
         <div className='space-y-2 text-xs text-muted-foreground'>
-          <p>打开时只读缓存，与下方 API Token 统计分开。{quotaProbeNotice}</p>
+          <p>
+            {quotaCacheNotice}成功对话后会提前同步。额度与下方 API Token
+            统计分开。{quotaProbeNotice}
+          </p>
           {enabled && <QuotaTimer key={slot.id} probe={probe} />}
         </div>
       ) : null}

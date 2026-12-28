@@ -8,11 +8,17 @@ import {
 } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import type { TerminalCommand } from './terminal-commands'
-import { quotaLife, type TerminalQuota } from './terminal-quota'
+import {
+  discardTerminalQuota,
+  quotaKey,
+  quotaLife,
+  type TerminalQuota,
+} from './terminal-quota'
 import { TerminalQuotaCard } from './terminal-quota-card'
 import { useTerminalInventory } from './terminal-slot-list'
+import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
   terminalListKey,
   terminalPath,
@@ -285,7 +291,166 @@ describe('列表中的套餐查询不触发额度探测', () => {
   )
 })
 
-describe('原生额度必须由用户明确触发', () => {
+describe('前台同步原生槽额度快照', () => {
+  const reads = () => vi.mocked(api).mock.calls.filter(([url]) => url === path)
+  const snapshot = (used_percentage: number): TerminalQuota => ({
+    ...empty,
+    status: 'ok',
+    stale: false,
+    checked_at_ms: Date.now(),
+    five_hour: { used_percentage, resets_at: null },
+  })
+  const current = () => client.getQueryData<TerminalQuota>(quotaKey(slot))
+
+  it('共享一次读取，前台每分钟更新，隐藏、离线和离开用量页均停止', async () => {
+    vi.mocked(api)
+      .mockResolvedValueOnce(snapshot(15))
+      .mockResolvedValue(snapshot(45))
+    await render(
+      <>
+        <TerminalQuotaCard slot={slot} />
+        <TerminalQuotaCard slot={slot} compact />
+      </>
+    )
+    expect(reads()).toHaveLength(1)
+    expect(current()?.five_hour?.used_percentage).toBe(15)
+    await tick(59_900)
+    expect(reads()).toHaveLength(1)
+    await tick(200)
+    expect(reads()).toHaveLength(2)
+    expect(current()?.five_hour?.used_percentage).toBe(45)
+    Object.assign(document, { visibilityState: 'hidden' })
+    await tick(125_000)
+    expect(reads()).toHaveLength(2)
+    await tick(0, () => onlineManager.setOnline(false))
+    Object.assign(document, { visibilityState: 'visible' })
+    await tick(125_000)
+    expect(reads()).toHaveLength(2)
+    await tick(0, () => onlineManager.setOnline(true))
+    expect(reads()).toHaveLength(3)
+    await render(<TerminalQuotaCard slot={slot} active={false} />)
+    await tick(125_000)
+    expect(reads()).toHaveLength(3)
+    expect(posts()).toHaveLength(0)
+  })
+  it.each([401, 403, 404, 405, 501])(
+    '拒绝访问或旧节点 %i 不定时重试',
+    async (code) => {
+      vi.mocked(api).mockRejectedValue(new ApiError('denied', code))
+      await render(<TerminalQuotaCard slot={slot} />)
+      await tick(181_000)
+      expect(reads()).toHaveLength(1)
+      expect(posts()).toHaveLength(0)
+    }
+  )
+  it('手动探测优先，中断正在同步的旧快照，迟到的回执不能覆盖新额度', async () => {
+    let complete!: (data: TerminalQuota) => void
+    vi.mocked(api)
+      .mockResolvedValueOnce(snapshot(15))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            complete = resolve
+          })
+      )
+      .mockResolvedValueOnce(snapshot(70))
+    await render(<TerminalQuotaCard slot={slot} />)
+    await tick(60_100)
+    expect(reads()).toHaveLength(2)
+    const pending = reads()[1][1]?.signal
+    expect(pending?.aborted).toBe(false)
+    await tick(0, ui.click)
+    expect(posts()).toEqual([explicit])
+    expect(pending?.aborted).toBe(true)
+    expect(current()?.five_hour?.used_percentage).toBe(70)
+    await tick(0, () => complete(snapshot(25)))
+    expect(current()?.five_hour?.used_percentage).toBe(70)
+  })
+  it('换号立刻清空，再从槽读取，不用面板时间推断身份，旧 busy 读数不会回填', async () => {
+    vi.mocked(api)
+      .mockResolvedValueOnce(snapshot(15))
+      .mockResolvedValueOnce({ ...snapshot(15), status: 'busy', stale: true })
+      .mockResolvedValue({
+        ...snapshot(75),
+        checked_at_ms: Date.now() - 30_000,
+      })
+    await render(<TerminalQuotaCard slot={slot} />)
+    expect(current()?.five_hour?.used_percentage).toBe(15)
+    await tick(0, () => {
+      discardTerminalQuota(client, slot)
+      expect(current()?.five_hour).toBeNull()
+    })
+    expect(reads()).toHaveLength(2)
+    expect(current()).toMatchObject({ status: 'busy', five_hour: null })
+    await tick(60_100)
+    expect(current()?.five_hour?.used_percentage).toBe(75)
+    expect(current()?.needsIdentityCheck).toBeUndefined()
+    expect(posts()).toHaveLength(0)
+  })
+  it('列表只在可见槽的成功计数增加时提前同步，错误、取消、离开列表不触发', async () => {
+    let today = { requests: 5, errors: 1, cancelled: 1 }
+    let current!: Vm
+    function Inventory({ visible }: { visible: boolean }) {
+      const { slots, watch } = useTerminalInventory([], [slot])
+      useLayoutEffect(() => {
+        watch(visible ? [terminalSelectionId(slot.id)] : [])
+        current = slots[0]
+      }, [slots, watch, visible])
+      return null
+    }
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === path) return snapshot(today.requests)
+      if (url.endsWith('/subscription'))
+        return { status: 'ok', subscription_type: 'pro' }
+      return { today }
+    })
+    await render(<Inventory visible />)
+    await tick(5)
+    expect(reads()).toHaveLength(1)
+    today = { requests: 7, errors: 2, cancelled: 2 }
+    await tick(15_100)
+    expect(reads()).toHaveLength(1)
+    today = { ...today, requests: 8 }
+    await tick(15_100)
+    expect(reads()).toHaveLength(2)
+    expect(terminalRow(current)?.quota?.five_hour?.used_percentage).toBe(8)
+    await render(<Inventory visible={false} />)
+    today = { ...today, requests: 9 }
+    await tick(135_000)
+    expect(reads()).toHaveLength(2)
+    expect(posts()).toHaveLength(0)
+  })
+  it('详情 5 秒轮询不会每次读取额度，冷却期内的最后一条成功仍会同步', async () => {
+    let requests = 2
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url === path) return snapshot(requests)
+      return { today: { requests, errors: 0, cancelled: 0 }, recent: [] }
+    })
+    await render(
+      <>
+        <TerminalQuotaCard slot={slot} />
+        <TerminalSlotUsage vm={slot} />
+      </>
+    )
+    expect(reads()).toHaveLength(1)
+    requests++
+    await tick(5_100)
+    expect(reads()).toHaveLength(2)
+    requests++
+    await tick(5_100)
+    requests++
+    await tick(5_100)
+    expect(reads()).toHaveLength(2)
+    await tick(5_100)
+    expect(reads()).toHaveLength(3)
+    expect(current()?.five_hour?.used_percentage).toBe(5)
+    await tick(35_100)
+    expect(reads()).toHaveLength(3)
+    expect(posts()).toHaveLength(0)
+  })
+})
+
+describe('原生额度的主动探测必须由用户明确触发', () => {
   it.each(['empty', 'ok', 'unavailable'] as const)(
     '缓存 %s 时，打开、重载、切页与过期只读缓存，不自动发起探测',
     async (status) => {

@@ -273,7 +273,7 @@ class Guest:
         self.volume = self.name + "-data"
         self.target = "/vm" if self.runtime == "kvm" else "/home/slot"
         self.network = "orbit-" + config["namespace"]
-        self.proxy_url = spec.get("proxy_url")
+        self.proxy_url = fleet.runtime_proxy(spec)
         self.folder = root / "control"
         self.live = self.folder / f"{i}.live"
         self.active = self.folder / f"{i}.active"

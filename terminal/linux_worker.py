@@ -106,7 +106,7 @@ class DockerMachine(fleet.Machine):
     def _launch(self):
         self.detail = "正在启动独立容器"
         proc = self.container.launch(
-            self.spec["mode"], self.spec.get("proxy_url")
+            self.spec["mode"], fleet.runtime_proxy(self.spec)
         )
         self.owns_vm = True
         return proc

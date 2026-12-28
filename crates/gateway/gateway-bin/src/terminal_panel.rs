@@ -38,6 +38,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Post, "/api/panel/terminal-slots/:id/start"),
     (Method::Post, "/api/panel/terminal-slots/:id/stop"),
     (Method::Post, "/api/panel/terminal-slots/:id/proxy"),
+    (Method::Get, "/api/panel/terminal-slots/:id/egress"),
     (Method::Post, "/api/panel/terminal-slots/:id/management"),
     (Method::Get, "/api/panel/terminal-slots/:id/login"),
     (Method::Post, "/api/panel/terminal-slots/:id/login"),
@@ -310,6 +311,13 @@ mod tests {
     fn admin_panel_never_dispatches_or_bills_inference() {
         assert_eq!(
             HTTP.iter()
+                .filter(|(_, path)| path.ends_with("/egress"))
+                .copied()
+                .collect::<Vec<_>>(),
+            [(Method::Get, "/api/panel/terminal-slots/:id/egress")]
+        );
+        assert_eq!(
+            HTTP.iter()
                 .filter(|(_, path)| path.ends_with("/subscription"))
                 .copied()
                 .collect::<Vec<_>>(),
@@ -329,6 +337,15 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_rejects_untrusted_or_ambiguous_reads_before_contacting_the_worker() {
+        rejects_ambiguous_read("/api/panel/terminal-slots/slot/subscription").await;
+    }
+
+    #[tokio::test]
+    async fn egress_rejects_untrusted_or_ambiguous_reads_before_contacting_the_worker() {
+        rejects_ambiguous_read("/api/panel/terminal-slots/slot/egress").await;
+    }
+
+    async fn rejects_ambiguous_read(path: &str) {
         let state = PanelStateBuilder::new(
             PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "test-only-key")])),
             Arc::new(MemorySettings::new()),
@@ -340,7 +357,6 @@ mod tests {
         let denied = StatusCode::FORBIDDEN;
         let invalid = StatusCode::BAD_REQUEST;
         let session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let path = "/api/panel/terminal-slots/slot/subscription";
         let admin = (AuthKind::Session, "admin");
         for ((kind, role), query, field, body, expected) in [
             ((AuthKind::Managed, "admin"), "", None, "", denied),
@@ -468,6 +484,7 @@ mod tests {
             ("POST", "/api/panel/terminal-slots/slot/login/code"),
             ("POST", "/api/panel/terminal-slots/slot/login/cancel"),
             ("GET", "/api/panel/terminal-slots/slot/subscription"),
+            ("GET", "/api/panel/terminal-slots/slot/egress"),
             ("GET", "/api/panel/terminal-slots/slot/ws"),
         ] {
             let req = Request::builder()

@@ -52,6 +52,14 @@ function renderCreate(
 
 afterEach(() => vi.unstubAllGlobals())
 
+function proxyAdmin() {
+  vi.stubGlobal('location', { hostname: '127.0.0.1', origin })
+  vi.stubGlobal('localStorage', { getItem: () => null })
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  return client
+}
+
 describe('本机终端槽', () => {
   it('运行时只显示出口摘要，不能换绑，也不会渲染代理凭证', () => {
     const summary = (proxy_id: string | null) =>
@@ -66,8 +74,9 @@ describe('本机终端槽', () => {
   })
 
   it('停机编辑器不在摘要或选项中渲染异常的原始代理地址', () => {
+    const client = proxyAdmin()
     const html = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={client}>
         <TerminalProxyBinding
           vm={{
             ...vm,
@@ -83,9 +92,10 @@ describe('本机终端槽', () => {
   })
 
   it('仅已停止且无活动连接的槽位可更换出口', () => {
+    const client = proxyAdmin()
     const render = (active: number) =>
       renderToStaticMarkup(
-        <QueryClientProvider client={new QueryClient()}>
+        <QueryClientProvider client={client}>
           <TerminalProxyBinding vm={{ ...vm, state: 'stopped', active }} />
         </QueryClientProvider>
       )

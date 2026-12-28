@@ -3,12 +3,14 @@
 mod accounting;
 mod catalog;
 mod controls;
+mod egress;
 pub(crate) mod linux;
 pub(crate) mod monitor;
 pub(crate) mod payload;
 mod proxy_guard;
 pub(crate) mod queue;
 pub(crate) mod timing;
+pub(crate) mod usage_monitor;
 mod workers;
 
 use workers::Worker;
@@ -1070,6 +1072,17 @@ async fn proxy_gate(id: &str, deadline: Instant) -> Reply<proxy_guard::Decision>
     Ok(decision)
 }
 
+async fn empty_control_read(headers: &HeaderMap, body: Body) -> Reply<Bytes> {
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || lengths.next().is_some_and(|length| length != "0")
+        || lengths.next().is_some()
+    {
+        return Err(invalid());
+    }
+    to_bytes(body, 0).await.map_err(|_| invalid())
+}
+
 pub(crate) async fn panel(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -1153,7 +1166,9 @@ pub(crate) async fn panel(
         } else if !panel_action(&parts.method, action) {
             return Err(invalid());
         }
-        if controls::handles(action) || matches!(action, "login" | "login/code" | "login/cancel") {
+        if controls::handles(action)
+            || matches!(action, "egress" | "login" | "login/code" | "login/cancel")
+        {
             // Neither worker nor guest controls may become inference
             // requests. Keep private data out of URLs and selectors.
             let mut sites = parts.headers.get_all("sec-fetch-site").iter();
@@ -1170,6 +1185,12 @@ pub(crate) async fn panel(
             {
                 return Err(invalid());
             }
+            if action == "egress" {
+                empty_control_read(&parts.headers, body).await?;
+                // Never pass the private /proxy response through the panel
+                // relay or treat this diagnostic as a proxy mutation.
+                return Ok(egress::reply(&state, target, id).await);
+            }
             let route = if action == "management" {
                 // Slot notes stay at the worker and work when powered off.
                 suffix.to_owned()
@@ -1180,21 +1201,16 @@ pub(crate) async fn panel(
         }
     }
     let suffix = control.as_ref().map_or(suffix, |(_, path)| path.as_str());
-    let limit = if control.is_some() && parts.method == Method::GET {
-        let mut lengths = parts.headers.get_all(header::CONTENT_LENGTH).iter();
-        if parts.headers.contains_key(header::TRANSFER_ENCODING)
-            || lengths.next().is_some_and(|length| length != "0")
-            || lengths.next().is_some()
-        {
-            return Err(invalid());
-        }
-        0
-    } else if matches!(control, Some(("login/code", _))) {
-        LOGIN_CODE_BODY
+    let body = if control.is_some() && parts.method == Method::GET {
+        empty_control_read(&parts.headers, body).await?
     } else {
-        4096
+        let limit = if matches!(control, Some(("login/code", _))) {
+            LOGIN_CODE_BODY
+        } else {
+            4096
+        };
+        to_bytes(body, limit).await.map_err(|_| invalid())?
     };
-    let body = to_bytes(body, limit).await.map_err(|_| invalid())?;
     if let Some((action, _)) = &control {
         if parts.method == Method::POST {
             if controls::handles(action) {
@@ -1301,7 +1317,7 @@ pub(crate) async fn panel(
 fn panel_action(method: &Method, action: &str) -> bool {
     matches!(
         (method.as_str(), action),
-        ("GET", "snapshot" | "subscription")
+        ("GET", "snapshot" | "subscription" | "egress")
             | ("GET" | "POST", "quota" | "telemetry")
             | ("POST", "start" | "stop" | "ticket" | "proxy" | "management")
             | ("GET", "login")

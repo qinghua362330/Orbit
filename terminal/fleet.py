@@ -86,6 +86,13 @@ def valid_binding(spec):
     )
 
 
+def runtime_proxy(spec):
+    """An explicitly selected local exit is persisted with an empty URL only."""
+    if not valid_binding(spec):
+        raise Invalid(500, "槽位出口绑定无效。")
+    return None if local_egress_id(spec.get("proxy_id")) else spec.get("proxy_url")
+
+
 class Invalid(Exception):
     def __init__(self, code, message):
         self.code = code
@@ -490,7 +497,7 @@ class Machine:
                             {
                                 "client_key": self.spec["key"],
                                 "upstream_key": secret_box.pop(),
-                                "proxy_url": self.spec.get("proxy_url"),
+                                "proxy_url": runtime_proxy(self.spec),
                             }
                         ).encode()
                         + b"\n"
@@ -759,14 +766,18 @@ class Fleet:
                 m.start(upstream)
         return m
 
-    def _save(self, machine):
+    def _save(self, machine, *, updated=None):
+        # Creating and rebinding share this writer. Preserve insertion order,
+        # and never publish a new binding in memory before it is durable.
+        identity = machine.spec["id"]
+        specs = {i: m.spec for i, m in self.machines.items()}
+        specs[identity] = machine.spec if updated is None else updated
         write_private(
             self.file,
-            json.dumps(
-                [s.spec for s in [*self.machines.values(), machine]], ensure_ascii=False
-            ),
+            json.dumps(list(specs.values()), ensure_ascii=False),
         )
-        self.machines[machine.spec["id"]] = machine
+        machine.spec = specs[identity]
+        self.machines[identity] = machine
 
     def finish(self, identity, commit, reservation_id, upstream=None, *, retry=False):
         with self.lock:
@@ -832,15 +843,16 @@ class Fleet:
                     or getattr(machine, "owns_vm", False)
                 ):
                     raise Invalid(409, "请先停止槽位再更换出口代理。")
+                updated = machine.spec.copy()
                 if proxy_id is None:
-                    machine.spec.pop("proxy_id", None)
-                    machine.spec.pop("proxy_url", None)
-                    machine.spec.pop("proxy_expect", None)
+                    updated.pop("proxy_id", None)
+                    updated.pop("proxy_url", None)
+                    updated.pop("proxy_expect", None)
                 else:
-                    machine.spec["proxy_id"] = proxy_id
-                    machine.spec["proxy_url"] = proxy_url
-                    machine.spec["proxy_expect"] = proxy_expect
-                self._save(machine)
+                    updated["proxy_id"] = proxy_id
+                    updated["proxy_url"] = proxy_url
+                    updated["proxy_expect"] = proxy_expect
+                self._save(machine, updated=updated)
             return machine
 
     def auth(self, key):

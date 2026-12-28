@@ -18,6 +18,24 @@ REQUEST = "req_" + "1" * 32
 
 
 class TimingHeaderTests(unittest.TestCase):
+    def test_preclaim_id_is_not_a_success_receipt(self):
+        value = "pre_" + "f" * 32
+        headers = Message()
+        headers["X-Request-ID"] = value
+        self.assertNotIn("x-request-id", _reply_fields(headers, status=409)[0])
+        headers["X-Should-Retry"] = "false"
+        for code in (409, 410):
+            fields, timing, edge = _reply_fields(headers, status=code)
+            self.assertEqual(fields["x-request-id"], value)
+            self.assertEqual((timing, edge), ({}, {}))
+        for code in (200, 400, 401, 500):
+            self.assertNotIn("x-request-id", _reply_fields(headers, status=code)[0])
+        headers["X-Request-ID"] = value
+        self.assertNotIn("x-request-id", _reply_fields(headers, status=409)[0])
+        del headers["X-Request-ID"]
+        headers["X-Request-ID"] = value + "-private"
+        self.assertNotIn("x-request-id", _reply_fields(headers, status=410)[0])
+
     def test_only_known_numeric_gateway_metrics_reach_headers_and_report(self):
         names = (
             "orbit-policy",

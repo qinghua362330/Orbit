@@ -83,6 +83,16 @@ const GUEST_LIMIT: u32 = 4;
 
 static QUEUES: LazyLock<Mutex<HashMap<String, Arc<Queue>>>> = LazyLock::new(Default::default);
 
+/// A scheduled read must not create a queue, update its limit or reserve a turn.
+pub(super) fn has_traffic(slot: &str) -> bool {
+    let queue = QUEUES.lock().get(slot).cloned();
+    queue.is_some_and(|q| {
+        q.state
+            .try_lock()
+            .is_none_or(|s| s.running != 0 || !s.waiting.is_empty())
+    })
+}
+
 fn for_slot(id: &str) -> Arc<Queue> {
     let mut queues = QUEUES.lock();
     if let Some(queue) = queues.get(id) {

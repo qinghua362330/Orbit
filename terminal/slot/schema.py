@@ -3,10 +3,13 @@
 import hashlib
 import json
 import re
+from itertools import chain
 
 import media
 from turn_options import (
     OPTIONS,
+    PREFIX,
+    bridge_name,
     cache_layout,
     cache_policy,
     check,
@@ -149,11 +152,96 @@ def _tool_content(value, native_ttls):
         return text(value)
     result = []
     for v in value:
-        if v.get("type") == "image":
+        if v.get("type") == "tool_reference":
+            name = v.get("tool_name")
+            check(
+                set(v) == {"type", "tool_name"}
+                and isinstance(name, str)
+                and re.fullmatch(
+                    r"(?:[A-Za-z0-9_-]{1,64}|mcp__[A-Za-z0-9_-]{1,123})", name
+                ),
+                "Invalid tool reference",
+            )
+            result.append({"type": "tool_reference", "tool_name": name})
+        elif v.get("type") == "image":
             result.append(media.normalize_block(v))
         else:
             result.append({"type": "text", "text": text([v])})
     return result
+
+
+def bridge_content(parts, tools):
+    """Project typed references only at the MCP/CLI boundary.
+
+    Never rewrite the transcript used for history keys. A previously unknown
+    reference can become declared in a later tool search.
+    """
+    if not isinstance(parts, list) or not any(
+        p["type"] == "tool_reference" for p in parts
+    ):
+        return parts
+    content = []
+    seen = set()
+    for part in parts:
+        if part["type"] != "tool_reference":
+            content.append(part)
+            continue
+        name = part["tool_name"]
+        if name in tools and name not in seen:
+            seen.add(name)
+            content.append({"type": "text", "text": PREFIX + bridge_name(name)})
+    return content
+
+
+def _resolve_references(messages, tools):
+    """A ToolSearch result can name a declaration, never define or run a tool.
+
+    MCP result content does not have an Anthropic tool_reference variant.
+    Translate only declared names into their bridge names for the CLI and
+    bind the original selection to the matching, outstanding ToolSearch ID.
+    """
+    current = {}
+    loaded = set()
+    for i, msg in enumerate(messages):
+        if msg["role"] != "user":
+            continue
+        for block in msg["content"]:
+            if block["type"] != "tool_result" or not isinstance(block["content"], list):
+                continue
+            parts = block["content"]
+            references = [p for p in parts if p["type"] == "tool_reference"]
+            if not references:
+                continue
+            key = block["tool_use_id"]
+            check(
+                not block["is_error"]
+                and "ToolSearch" in tools
+                and (
+                    (not i and len(messages) == 1)
+                    or (
+                        i
+                        and messages[i - 1]["role"] == "assistant"
+                        and any(
+                            b["type"] == "tool_use"
+                            and b["id"] == key
+                            and b["name"] == "ToolSearch"
+                            for b in messages[i - 1]["content"]
+                        )
+                    )
+                ),
+                "Tool references require a successful ToolSearch",
+            )
+            names = {p["tool_name"] for p in references if p["tool_name"] in tools}
+            check(
+                names or len(references) != len(parts),
+                "ToolSearch did not reference any declared tool",
+            )
+            loaded.update(names)
+            # Even if every unlisted reference was discarded in favor of
+            # accompanying text, this must still be a real ToolSearch result.
+            if i == len(messages) - 1:
+                current[key] = names
+    return current, loaded
 
 
 def normalize(m, *, native_ttls=None):
@@ -190,7 +278,16 @@ def normalize(m, *, native_ttls=None):
         elif isinstance(t, str) and t in ASSISTANT_DATA and m["role"] == "assistant":
             # Only used to check an existing transcript. Never submit assistant
             # blocks as live tool calls or recreate a missing signed block.
-            blocks.append({k: v for k, v in b.items() if k != "cache_control"})
+            item = {k: v for k, v in b.items() if k != "cache_control"}
+            if (
+                t == "thinking"
+                and isinstance(item.get("signature"), str)
+                and item["signature"]
+            ):
+                # A signature-only stream has no thinking deltas. Clients can
+                # omit its empty string. Keep every supplied byte of either field.
+                item.setdefault("thinking", "")
+            blocks.append(item)
         elif t == "tool_use" and m["role"] == "assistant":
             check(
                 isinstance(b.get("id"), str)
@@ -248,12 +345,12 @@ def session_profile(model, system="", tools=None, effort=None):
     return digest([model, system, tools or {}, effort])
 
 
-def _system_prompt(parts):
+def _system_prompt(parts, turn_notes=()):
     # Check the aggregate (including separators) before joining. A large
     # string containing a single non-BMP character can otherwise expand 4x.
     remaining = MAX_SYSTEM_BYTES
     error = f"Combined system prompt exceeds {MAX_SYSTEM_BYTES} UTF-8 bytes"
-    for part in parts:
+    for part in chain(parts, (note for _, note in turn_notes)):
         check("\x00" not in part, "System prompt must not contain NUL (U+0000)")
         check(len(part) <= remaining, error)
         try:
@@ -263,6 +360,44 @@ def _system_prompt(parts):
         check(remaining >= 0, error)
         remaining -= 2  # Next part, if present, is preceded by two newlines.
     return "\n\n".join(parts)
+
+
+def _attach_turn_notes(messages, notes):
+    """Keep per-turn context in history, not in the process's launch options.
+
+    The CLI stream accepts user content while an MCP call is suspended. As
+    with the upstream reminder fallback, keep the extra text outside the
+    untrusted tool result. Never synthesize an additional user turn.
+    """
+    for index, value in notes:
+        check(
+            index < len(messages) and messages[index]["role"] == "user",
+            "A turn-specific system message needs a user turn",
+        )
+        note = value.strip()
+        if not note:
+            continue
+        if not (
+            note.startswith("<system-reminder>") and note.endswith("</system-reminder>")
+        ):
+            note = f"<system-reminder>\n{note}\n</system-reminder>"
+        parts = messages[index]["content"]
+        parts.append({"type": "text", "text": note})
+
+
+def _results_first(messages):
+    """Stable partition, without guessing, renumbering or manufacturing IDs."""
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        parts = message["content"]
+        seen_content = False
+        for block in parts:
+            if block["type"] != "tool_result":
+                seen_content = True
+            elif seen_content:
+                parts.sort(key=lambda item: item["type"] != "tool_result")
+                break
 
 
 def profile_prompt(system, original):
@@ -393,6 +528,37 @@ class Request:
         """Historical results must never enter the running tool bridge."""
         return {} if self.import_history else self.results
 
+    def search_catalog(self):
+        """Only compare catalogs on the rare, signed-in client search path."""
+        definitions = self.definitions or {}
+        return {
+            name: digest(
+                [
+                    self.tools.get(name),
+                    {
+                        key: value
+                        for key, value in definitions.get(name, {}).items()
+                        if key not in ("name", "input_schema", "description")
+                        or name in self.hosted
+                    },
+                ]
+            )
+            for name in self.tools.keys() | self.hosted
+        }
+
+    def _profiles(self, system, body):
+        stable = profile_prompt(system, body.get("system"))
+        geo = body.get("inference_geo")
+        profile = session_profile(self.model, stable, self.tools, self.effort)
+        if self.definitions is not None or self.scope or geo:
+            profile = digest([profile, self.definitions, self.scope, geo])
+        scope = None
+        if "ToolSearch" in self.tools:
+            scope = digest(
+                ["tool-search-v1", self.model, stable, self.effort, self.scope, geo]
+            )
+        return profile, scope
+
     def __init__(
         self,
         b,
@@ -401,6 +567,9 @@ class Request:
         prepare=False,
         declared_tools=None,
         native_cache=False,
+        per_turn_system=False,
+        allow_interleaved_results=False,
+        known_launch=None,
     ):
         self.affinity = None
         self.import_history = False
@@ -410,6 +579,10 @@ class Request:
         self.tool_echo = None
         self.joined_last_user = False
         self.timeout_prompt = None
+        self.refresh_tools = False
+        self.references = {}
+        self.loaded_tools = set()
+        self.search_scope = self.search_catalog_keys = None
         check(isinstance(b, dict), "Expected JSON object")
         original = b
         unknown = (
@@ -454,10 +627,11 @@ class Request:
         check(isinstance(self.stream, bool), "stream must be boolean")
         system = text(b.get("system", ""))
         system_parts = [system] if system else []
-        # The official client can attach a scoped system block after its first
-        # user message. On later turns the same block becomes a plain string.
-        # A CLI worker can have one stable system prompt. Preserve that text
-        # when launching it and include it in the profile before session lookup.
+        opening_parts = len(system_parts)
+        # Only the opening instructions belong to the process. In particular a
+        # model fallback may append a new system message AFTER both results.
+        # Record its position until split user/tool messages have been joined.
+        turn_notes = []
         messages = []
         if not prepare:
             check(
@@ -470,23 +644,22 @@ class Request:
             native_ttls = set() if native_cache else None
             markers = []
             last_assistant = -1
+            saw_result = False
+            user_inputs = 0
             for index, m in enumerate(b["messages"]):
                 if (
                     isinstance(m, dict)
                     and m.get("role") == "system"
                     and (
                         "output_config" in m
-                        or (
-                            native_cache
-                            and markers
-                            and last_assistant >= 0
-                            and set(m) == {"role", "content"}
-                        )
+                        or (native_cache and set(m) == {"role", "content"})
                     )
                 ):
                     scoped = m.get("output_config", {})
                     check(
-                        isinstance(scoped, dict) and set(scoped) <= {"effort"},
+                        set(m) <= {"role", "content", "output_config"}
+                        and isinstance(scoped, dict)
+                        and set(scoped) <= {"effort"},
                         "Unsupported system marker",
                     )
                     effort = scoped.get("effort")
@@ -497,17 +670,32 @@ class Request:
                     if effort:
                         markers.append((index, effort, last_assistant))
                     extra = text(m.get("content"))
-                    if extra:
+                    if (
+                        extra
+                        and messages
+                        and (per_turn_system or last_assistant >= 0 or saw_result)
+                    ):
+                        # A control between the call and its result must travel
+                        # with the result, never between two members of a batch.
+                        target = len(messages) - (messages[-1]["role"] == "user")
+                        turn_notes.append((target, extra))
+                    elif extra:
                         system_parts.append(extra)
                 else:
                     message = normalize(m, native_ttls=native_ttls)
                     if message["role"] == "assistant":
                         last_assistant = index
-                    self.joined_last_user = bool(
-                        messages
-                        and message["role"] == messages[-1]["role"] == "user"
-                        and messages[-1]["content"][0]["type"] != "tool_result"
-                    )
+                        user_inputs = 0
+                    else:
+                        user_inputs += any(
+                            part["type"] != "tool_result" for part in message["content"]
+                        )
+                        if last_assistant < 0 and not saw_result:
+                            saw_result = any(
+                                part["type"] == "tool_result"
+                                for part in message["content"]
+                            )
+                    self.joined_last_user = user_inputs > 1
                     append_message(messages, message)
             if native_ttls:
                 self.short_cache |= "5m" in native_ttls
@@ -526,25 +714,46 @@ class Request:
                     ),
                     "Changing effort requires a new session",
                 )
-        self.system = _system_prompt(system_parts)
+        self.system = _system_prompt(system_parts, turn_notes)
+        if (
+            native_cache
+            or per_turn_system
+            or allow_interleaved_results
+            or len(messages) > 1
+        ):
+            _results_first(messages)
         configure(self, b, fmt, deepseek, declared_tools)
         self.scope_digest = (
             digest(["slot-scope-v1", self.scope]) if self.scope else None
         )
-        stable_prompt = profile_prompt(self.system, b.get("system"))
-        self.profile = session_profile(
-            self.model, stable_prompt, self.tools, self.effort
-        )
-        if self.definitions is not None or self.scope or b.get("inference_geo"):
-            self.profile = digest(
-                [self.profile, self.definitions, self.scope, b.get("inference_geo")]
-            )
+        self.profile, self.search_scope = self._profiles(self.system, b)
+        if known_launch and len(messages) == 1 and len(system_parts) > opening_parts:
+            # A UUID-only continuation omits the assistant turn that usually
+            # distinguishes a new marker from a repeated launch instruction.
+            # Prefer the original interpretation. Never move top-level system.
+            def matches(profile, search):
+                return profile == known_launch[0] or bool(
+                    search and search == known_launch[1]
+                )
+
+            if not matches(self.profile, self.search_scope):
+                alternate = self._profiles(system, b)
+                if matches(*alternate):
+                    self.system = system
+                    self.profile, self.search_scope = alternate
+                    turn_notes[:0] = [
+                        (0, item) for item in system_parts[opening_parts:]
+                    ]
+        _attach_turn_notes(messages, turn_notes)
 
         if prepare:
             self.messages = []
             self.results = {}
             self.prompt = None
             return
+        self.references, self.loaded_tools = _resolve_references(messages, self.tools)
+        if self.references:
+            self.search_catalog_keys = self.search_catalog()
         media.validate_batch(messages)
         if deepseek:
             for m in messages:
@@ -579,7 +788,9 @@ class Request:
                     "Supply one result per tool before any additional user content",
                 )
                 self.results[k["tool_use_id"]] = {
-                    "content": media.mcp_content(k["content"], normalized=True),
+                    "content": media.mcp_content(
+                        bridge_content(k["content"], self.tools), normalized=True
+                    ),
                     "isError": k["is_error"],
                 }
             self.prompt = followup or None

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from itertools import chain
 
 from media import openai_block
 from openai_web import web_name, web_tool
@@ -30,13 +31,26 @@ def _text(value):
     return "".join(parts)
 
 
+def _reject_search_event(kind):
+    if kind == "tool_reference":
+        raise ValueError("tool_reference requires an Anthropic ToolSearch result")
+    if kind in ("tool_search_call", "tool_search_output"):
+        raise ValueError(
+            "Cannot replay tool_search_call or tool_search_output as a function. "
+            "Use function_call and function_call_output for client tools"
+        )
+
+
 def _content(value, *, media):
     """Keep media interleaved with text. Never concatenate across a file."""
     if isinstance(value, str):
         return [{"type": "text", "text": value}] if value else []
+    if isinstance(value, dict):
+        _reject_search_event(value.get("type"))
     parts = []
     for block in _sequence(value, "content"):
         kind = block.get("type")
+        _reject_search_event(kind)
         if media and kind in _MEDIA:
             parts.append(openai_block(block))
         elif kind in _TEXT:
@@ -117,6 +131,23 @@ def _call(item, chat):
     }
 
 
+def _response_items(items):
+    """Separate explicit declarations from conversation and tool output."""
+    messages, additions = [], []
+    for item in items:
+        if item.get("type") != "additional_tools":
+            messages.append(item)
+            continue
+        _check_keys(item, {"type", "tool", "tools"}, "additional_tools.")
+        if ("tool" in item) == ("tools" in item):
+            raise ValueError("additional_tools requires exactly one of tool or tools")
+        entries = [item["tool"]] if "tool" in item else item["tools"]
+        if not _sequence(entries, "additional_tools"):
+            raise ValueError("Empty additional_tools declaration")
+        additions.extend(entries)
+    return messages, additions
+
+
 def _messages(body, chat):
     key = "messages" if chat or body.get("input") is None else "input"
     if key == "input" and body.get("messages") is not None:
@@ -124,19 +155,36 @@ def _messages(body, chat):
     items = body.get(key)
     if key == "input" and isinstance(items, str):
         items = [{"role": "user", "content": items}]
+    items = _sequence(items, key)
+    additions = []
+    if key == "input":
+        items, additions = _response_items(items)
     system, messages = [], []
     if not chat and body.get("instructions") is not None:
         system.append(_text(body["instructions"]))
     needs_assistant = False
 
-    def add(role, block):
-        if not messages or messages[-1]["role"] != role:
+    def group(role, *, separate=False, results=False):
+        # Consecutive tool replies form one batch, even though Messages
+        # represents both that batch and ordinary input with the user role.
+        if (
+            separate
+            or not messages
+            or messages[-1]["role"] != role
+            or (
+                role == "user"
+                and (messages[-1]["content"][0]["type"] == "tool_result") != results
+            )
+        ):
             messages.append({"role": role, "content": []})
-        messages[-1]["content"].append(block)
+        return messages[-1]["content"]
 
-    for index, item in enumerate(_sequence(items, key)):
+    for index, item in enumerate(items):
         role = item.get("role")
         kind = item.get("type", "message")
+        _reject_search_event(kind)
+        if kind == "additional_tools":
+            raise ValueError("additional_tools requires Responses input")
         if needs_assistant and kind != "web_search_call":
             if kind != "function_call" and (kind != "message" or role != "assistant"):
                 raise ValueError("Web-only history requires previous_response_id")
@@ -144,9 +192,10 @@ def _messages(body, chat):
         if role == "function" or item.get("function_call") is not None:
             raise ValueError("Use tool_calls and tool_call_id for function history")
         if kind == "function_call":
-            add("assistant", _call(item, False))
+            group("assistant").append(_call(item, False))
         elif kind == "function_call_output" or role == "tool":
-            add("user", _tool_result(item, kind != "function_call_output"))
+            result = _tool_result(item, kind != "function_call_output")
+            group("user", results=True).append(result)
         elif not chat and kind == "web_search_call":
             # This is a read-only record in an echoed Responses history. The
             # same CLI session owns the actual search and encrypted results.
@@ -162,15 +211,18 @@ def _messages(body, chat):
             needs_assistant = messages[-1]["role"] != "assistant"
         elif key == "input" and kind in ("input_text", "input_image", "input_file"):
             for block in _content([item], media=True):
-                add("user", block)
+                group("user").append(block)
         elif kind != "message":
             raise ValueError("Unsupported input item type")
         elif role in ("system", "developer"):
-            if messages:
-                raise ValueError(
-                    "System and developer messages must precede the conversation"
-                )
-            system.append(_text(item.get("content")))
+            content = _text(item.get("content"))
+            if not messages:
+                system.append(content)
+                continue
+            if not content.strip() or item.get("tool_calls") is not None:
+                raise ValueError("Expected nonempty system or developer text")
+            # Late context belongs to this turn, not the session's launch profile.
+            messages.append({"role": "system", "content": content, "output_config": {}})
         elif role in ("assistant", "user"):
             calls = item.get("tool_calls")
             if calls is not None and role != "assistant":
@@ -187,14 +239,30 @@ def _messages(body, chat):
                 _content(content, media=role == "user") if content is not None else []
             )
             if not parts and not calls:
-                raise ValueError("Missing message content")
-            for block in parts:
-                add(role, block)
+                # Responses can emit an empty output_text beside a function
+                # call. Keep the turn boundary until we know it has a visible
+                # sibling. Never collapse two user turns around an empty echo.
+                empty_echo = (
+                    not chat
+                    and role == "assistant"
+                    and isinstance(content, list)
+                    and content
+                    and all(b["type"] == "output_text" for b in content)
+                )
+                if not empty_echo:
+                    raise ValueError("Missing message content")
+            # The Messages validator must see independent user turns to apply
+            # its explicit-session guard. Tool replies and flat input blocks
+            # still form one turn, regardless of how many calls were returned.
+            blocks = group(role, separate=role == "user")
+            blocks.extend(parts)
             for call in calls:
-                add("assistant", _call(call, True))
+                blocks.append(_call(call, True))
         else:
             raise ValueError("Unsupported message role")
-    return messages, "\n\n".join(system)
+    if any(m["role"] == "assistant" and not m["content"] for m in messages):
+        raise ValueError("Missing message content")
+    return messages, "\n\n".join(system), additions
 
 
 def _reasoning_effort(body):
@@ -452,7 +520,38 @@ def _output_config(body):
     return converted
 
 
-def _tools(body, chat):
+def _client_search(item, chat):
+    """Only a Responses client search is representable as an ordinary function."""
+    if chat:
+        raise ValueError("Chat tool_search is unsupported. Declare a function tool")
+    execution = item.get("execution")
+    if not isinstance(execution, str) or execution.lower() != "client":
+        raise ValueError("Responses tool_search requires execution='client'")
+    _check_keys(
+        item,
+        {"type", "execution", "name", "description", "parameters", "input_schema"},
+        "tool_search.",
+    )
+    params = item.get("parameters")
+    if item.get("input_schema") is not None:
+        if params is not None:
+            raise ValueError("Use only one tool_search parameter schema")
+        params = item["input_schema"]
+    if params is None:
+        params = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+    return {
+        "type": "function",
+        "name": item.get("name", "tool_search"),
+        "description": item.get("description"),
+        "parameters": params,
+    }
+
+
+def _tools(body, chat, additions):
     raw = body.get("tools")
     entries = _sequence(raw if raw is not None else [], "tools")
     if chat and body.get("web_search_options") is not None:
@@ -472,8 +571,13 @@ def _tools(body, chat):
         "defer_loading",
         "eager_input_streaming",
     }
-    for item in entries:
+    for index, item in enumerate(chain(entries, additions)):
+        added = index >= len(entries)
+        if item.get("type") == "tool_search":
+            item = _client_search(item, chat)
         if item.get("type") != "function":
+            if added:
+                raise ValueError("additional_tools accepts only client functions")
             tool = web_tool(item)
             if tool["name"] in tools:
                 raise ValueError("Duplicate web tool name")
@@ -486,8 +590,6 @@ def _tools(body, chat):
             fn, {"name", "description", "parameters", "type"} | extensions, "function."
         )
         name = fn["name"]
-        if name in tools:
-            raise ValueError("Duplicate function name")
         params = fn.get("parameters")
         description = fn.get("description")
         if params is None or params == {}:
@@ -498,6 +600,14 @@ def _tools(body, chat):
             "input_schema": params,
         }
         for key in sorted(extensions):
+            if key == "defer_loading":
+                # vm2api's OpenAI parsers expose ordinary functions immediately.
+                # A tool result must never grant access to another declaration.
+                if any(
+                    source.get(key) is not None and not isinstance(source[key], bool)
+                    for source in (fn, item)
+                ):
+                    raise ValueError("Tool defer_loading must be a boolean")
             if (
                 fn.get(key) is not None
                 and item.get(key) is not None
@@ -505,10 +615,22 @@ def _tools(body, chat):
             ):
                 raise ValueError(f"Conflicting tool {key}")
             value = fn.get(key) if fn.get(key) is not None else item.get(key)
-            if value is not None:
+            if value is not None and key != "defer_loading":
                 tool[key] = value
         if "strict" in tool and not isinstance(tool["strict"], bool):
             raise ValueError("Tool strict must be a boolean")
+        if name in tools:
+            if not added or "type" in tools[name]:
+                raise ValueError("Duplicate function name")
+            # Compare JSON types as well as values (true is not 1). Never let
+            # a repeated declaration replace the original description or flags.
+            if json.dumps(tools[name]["input_schema"], sort_keys=True) != json.dumps(
+                params, sort_keys=True
+            ):
+                raise ValueError("Conflicting additional_tools schema")
+            continue
+        if len(tools) >= 64:
+            raise ValueError("Invalid tools (limit 64)")
         tools[name] = tool
     return tools
 
@@ -540,8 +662,8 @@ def _selection(choice, tools):
     return target["name"]
 
 
-def _apply_tools(request, body, chat):
-    tools = _tools(body, chat)
+def _apply_tools(request, body, chat, additions):
+    tools = _tools(body, chat, additions)
     declared = None
     choice = body.get("tool_choice")
     parallel = body.get("parallel_tool_calls")
@@ -604,7 +726,7 @@ def _apply_tools(request, body, chat):
 
 def normalize_request(body, chat):
     _check_options(body, chat)
-    messages, system = _messages(body, chat)
+    messages, system, additions = _messages(body, chat)
     limits = [
         body[k]
         for k in ("max_completion_tokens", "max_output_tokens", "max_tokens")
@@ -643,7 +765,7 @@ def normalize_request(body, chat):
     output = _output_config(body)
     if output:
         request["output_config"] = output
-    declared = _apply_tools(request, body, chat)
+    declared = _apply_tools(request, body, chat, additions)
     return request, declared
 
 

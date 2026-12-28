@@ -15,6 +15,7 @@ import {
   canCheckQuota,
   failedQuota,
   probeKey,
+  quotaCacheNotice,
   quotaLabel,
   quotaProbeNotice,
   quotaWindows,
@@ -51,7 +52,8 @@ function QuotaList() {
       <GroupCard
         title='原生 Claude Code 订阅额度'
         note={
-          '打开时只读缓存，点击刷新才查询。' +
+          quotaCacheNotice +
+          '点击刷新可立即探测。' +
           quotaProbeNotice +
           '下方的健康探测只检查传统 VM 模型。'
         }

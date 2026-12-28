@@ -185,11 +185,13 @@ describe('原生槽换号与手动终端', () => {
     complete(Response.json(a))
     await pending
     const opts = { ...terminalQuotaOptions(slot, true), staleTime: 0 }
+    reply({ ...a, stale: true })
     expect(await client.fetchQuery(opts)).toMatchObject({
       status: 'empty',
       five_hour: null,
     })
-    expect(apiFetch).toHaveBeenCalledTimes(1)
+    expect(apiFetch).toHaveBeenCalledTimes(2)
+    expect(apiFetch.mock.calls[1][1].method ?? 'GET').toBe('GET')
     reply({ ...a, status: 'busy', stale: true })
     expect(await probeTerminalQuota(client, slot)).toMatchObject({
       status: 'busy',
@@ -207,7 +209,7 @@ describe('原生槽换号与手动终端', () => {
       status: 'empty',
       five_hour: null,
     })
-    expect(apiFetch).toHaveBeenCalledTimes(3)
+    expect(apiFetch).toHaveBeenCalledTimes(4)
   })
   it('离开终端时也阻止旧 GET 回填，但不会清掉其他槽的读数', async () => {
     let complete!: (response: Response) => void
@@ -238,6 +240,19 @@ describe('原生槽订阅额度', () => {
       '无效'
     )
   })
+  it('只缓存额度白名单，不接受远端伪造的本地换号标志或额外字段', () => {
+    const q = quota()
+    const payload = {
+      ...q,
+      needsIdentityCheck: true as const,
+      email: 'discard@example.invalid',
+      five_hour: { ...q.five_hour!, token: 'drop' },
+    }
+    expect(parseQuota(payload)).toEqual(q)
+    expect(parseQuota({ ...payload, status: 'empty' })).not.toHaveProperty(
+      'email'
+    )
+  })
   it('列表和概览读同一个缓存，并发手动探测只发一条显式刷新 POST', async () => {
     const previous = quota(),
       current = {
@@ -247,7 +262,7 @@ describe('原生槽订阅额度', () => {
     reply({ ok: true, data: previous })
     const opts = terminalQuotaOptions(slot, true)
     expect(terminalQuotaOptions(slot, false).enabled).toBe(false)
-    expect(opts.refetchInterval).toBe(false)
+    expect(opts.refetchIntervalInBackground).toBe(false)
     await client.fetchQuery(opts)
     await client.fetchQuery(opts)
     expect(apiFetch).toHaveBeenCalledTimes(1)
@@ -371,6 +386,7 @@ describe('原生槽订阅额度', () => {
       '后重置',
       '仅在当前用量页每 5 分钟刷新',
       '打开时只读缓存',
+      '成功对话后会提前同步',
       '独立的原版 Claude Code',
       '禁用遥测、错误报告和反馈',
       '日常运行的总开关不变',

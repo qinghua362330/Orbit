@@ -122,12 +122,18 @@ def _metrics(headers, name, pattern):
     return result
 
 
-def _reply_fields(headers):
+def _reply_fields(headers, *, status=None):
     fields = {}
     for name, pattern in _REPLY_FIELDS.items():
         values = headers.get_all(name, [])
         if len(values) == 1 and re.fullmatch(pattern, values[0], re.ASCII | re.I):
             fields[name] = values[0]
+    # A conflict before dispatch has a diagnostic ID but no usage receipt.
+    # Never accept that namespace on a successful or retryable response.
+    if status in (409, 410) and fields.get("x-should-retry") == "false":
+        ids = headers.get_all("x-request-id", [])
+        if len(ids) == 1 and re.fullmatch(r"pre_[0-9a-f]{32}", ids[0]):
+            fields["x-request-id"] = ids[0]
     server = _metrics(headers, "server-timing", _METRIC)
     edge = _metrics(headers, "x-orbit-edge-timing", _EDGE)
     if server:
@@ -304,7 +310,9 @@ class OrbitTransport:
             with self._conn.getresponse() as reply:
                 stats["client_headers_ms"] = _ms(start, perf_counter_ns())
                 stats["status"] = reply.status
-                fields, stats["server"], stats["edge"] = _reply_fields(reply.headers)
+                fields, stats["server"], stats["edge"] = _reply_fields(
+                    reply.headers, status=reply.status
+                )
                 if reply.status == 200:
                     self._check_framing(reply)
                 if not catalog:

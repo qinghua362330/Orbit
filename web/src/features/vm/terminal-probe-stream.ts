@@ -1,3 +1,4 @@
+import { ProbeFrameFailure } from './terminal-probe-errors'
 import { tokenCount, type ProbeProtocol } from './terminal-probe-protocol'
 import type { TestChatUsage } from './test-chat-types'
 
@@ -80,7 +81,7 @@ export async function readProbeStream(
       frame.type === 'response.cancelled' ||
       frame.response?.error
     )
-      throw new Error('模型未正常完成。')
+      throw new ProbeFrameFailure(frame.error ?? frame.response?.error)
     if (protocol === 'messages') {
       const delta = typeof frame.delta === 'object' ? frame.delta : undefined
       if (frame.type === 'message_start') copyUsage(usage, frame.message?.usage)

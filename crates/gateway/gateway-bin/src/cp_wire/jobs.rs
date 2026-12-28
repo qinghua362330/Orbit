@@ -834,18 +834,21 @@ pub fn register_usage_probe(
     live_routing: Arc<dyn Fn() -> Value + Send + Sync>,
 ) {
     let last = Arc::new(parking_lot::Mutex::new(None::<std::time::Instant>));
+    let native = Arc::new(crate::terminal_slots::usage_monitor::Monitor::default());
     runner.register(
         JobSpec::leader("usage-probe-monitor", Duration::from_secs(5))
             .initial_delay(Duration::from_secs(5)),
-        job(move |_ctx| {
+        job(move |mut ctx| {
             let usage = usage.clone();
             let live_routing = live_routing.clone();
             let last = last.clone();
+            let native = native.clone();
             async move {
                 let routing = (live_routing)();
                 let monitor = usage.monitor();
                 let cfg = monitor.set_config(routing.get("usage_probe"), false);
                 if !cfg.enabled {
+                    native.disabled();
                     return Ok(JobOutcome::Done);
                 }
                 let due = {
@@ -860,6 +863,13 @@ pub fn register_usage_probe(
                 };
                 if due {
                     let _ = monitor.run_once().await;
+                    // Use the same leader lease and cadence. Never overlap a
+                    // second periodic pool with the original monitor's pass.
+                    tokio::select! {
+                        biased;
+                        _ = ctx.stopped() => {}
+                        _ = native.run(&cfg, || monitor.config() == cfg) => {}
+                    }
                 }
                 Ok(JobOutcome::Done)
             }

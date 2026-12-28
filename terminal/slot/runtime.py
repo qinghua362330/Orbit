@@ -19,7 +19,13 @@ from pathlib import Path
 from bridge import publish
 from official import CLI_PATH, IntegrityError
 from proxyenv import apply as apply_proxy
-from schema import ASSISTANT_DATA, DEEPSEEK_MODEL, THOUGHT_BLOCKS, json_chunks
+from schema import (
+    ASSISTANT_DATA,
+    DEEPSEEK_MODEL,
+    THOUGHT_BLOCKS,
+    bridge_content,
+    json_chunks,
+)
 from turn_options import PREFIX, bridge_name, encode
 
 import contracts
@@ -112,7 +118,7 @@ def remaining(deadline):
     return n
 
 
-def seed_transcript(folder, messages):
+def seed_transcript(folder, messages, tools):
     """Create a short-lived, role-preserving input for CLI --fork-session.
 
     Never reuse a client path, transcript envelope, session ID or CLI setting.
@@ -131,6 +137,11 @@ def seed_transcript(folder, messages):
                     continue
                 if kind == "tool_use":
                     block = {**block, "name": PREFIX + bridge_name(block["name"])}
+                elif kind == "tool_result":
+                    block = {
+                        **block,
+                        "content": bridge_content(block["content"], tools),
+                    }
                 content.append(block)
             row = {
                 "type": message["role"],
@@ -149,9 +160,12 @@ def seed_transcript(folder, messages):
 
 
 class Slot:
-    def __init__(self, owner, *, archive=None, row=None, official=None):
+    def __init__(
+        self, owner, *, archive=None, row=None, official=None, quota_cache=None
+    ):
         self.owner = owner
         self.official = official
+        self.quota_cache = quota_cache
         self.tmp = tempfile.TemporaryDirectory(prefix="local-slot-")
         self.scratch = self.root = Path(self.tmp.name)
         self.archive = archive
@@ -169,6 +183,9 @@ class Slot:
         self.pending = {}
         self.pending_echo = None
         self.pending_client = None
+        self.pending_search = None
+        self.loaded_tools = set()
+        self.loaded_mask = None
         self.deadline = 0
         self.lock = threading.Lock()
         self.closed = False
@@ -344,7 +361,7 @@ class Slot:
                 # the separate, new user text goes to the CLI's live input.
                 blocks = req.messages[-1]["content"][: len(req.results)]
                 history.append({"role": "user", "content": blocks})
-            self.seed = seed_transcript(self.folder, history)
+            self.seed = seed_transcript(self.folder, history, req.tools)
             cmd += ["--resume", str(self.seed), "--fork-session"]
         if req.effort:
             cmd += ["--effort", req.effort]
@@ -360,10 +377,8 @@ class Slot:
             publish(
                 self.folder / "tools.json",
                 {
-                    "tools": [
-                        {**tool, "name": bridge_name(name)}
-                        for name, tool in req.tools.items()
-                    ],
+                    "tools": self.bridge_tools(req),
+                    "dynamic": "ToolSearch" in req.tools,
                     "timeout": timeout + 20,
                 },
             )
@@ -386,6 +401,13 @@ class Slot:
         with self.lock:
             if self.closed:
                 raise Failure(503, "Slot closed")
+            observe = None
+            if (
+                self.quota_cache is not None
+                and self.official is not None
+                and policy is not None
+            ):
+                observe = self.quota_cache.passive(Path(env["HOME"]), self.id)
             try:
                 self.terminal = (
                     Terminal(cmd, str(self.root), env, official=self.official)
@@ -402,7 +424,7 @@ class Slot:
             self.process_extra = env.get("CLAUDE_CODE_EXTRA_BODY", "")
             self.process_short_cache = req.short_cache
             proc = self.terminal.process
-            self.events = self.read_cli(proc)
+            self.events = self.read_cli(proc, observe)
         if self.warming:
             # A protocol handshake starts the official client without injecting a
             # fabricated user turn or submitting a model request.
@@ -418,21 +440,82 @@ class Slot:
             self.configure_turn(req)
             self.feed(proc, req.prompt)
 
+    @staticmethod
+    def bridge_tools(req):
+        return [{**tool, "name": bridge_name(name)} for name, tool in req.tools.items()]
+
+    def refresh_catalog(self, req):
+        # Accept an updated catalog only after the CLI has asked its own
+        # MCP server for the new list. Keep all old calls paused meanwhile.
+        revision = uuid.uuid4().hex
+        publish(
+            self.folder / "catalog.next",
+            {"tools": self.bridge_tools(req), "revision": revision},
+        )
+        ready = self.folder / "tools.ready"
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if (
+                ready.exists()
+                and json.loads(ready.read_text(encoding="utf-8")) == revision
+            ):
+                return
+            if self.terminal.process.poll() is not None:
+                break
+            time.sleep(0.01)
+        raise upstream("CLI did not acknowledge the updated MCP catalog")
+
+    def bind_catalog(self, req):
+        """Restore only visibility, never definitions, from a profile-bound bitset."""
+        if not (self.loaded_mask or req.loaded_tools):
+            return
+        names = sorted(req.tools)
+        if self.loaded_mask and not self.loaded_tools:
+            # A restored session must match the archived profile exactly.
+            # Only a live, waiting search can subsequently expand that catalog.
+            mask = int.from_bytes(self.loaded_mask, "little")
+            self.loaded_tools = {
+                name for i, name in enumerate(names) if mask & (1 << i)
+            }
+        if req.import_history:
+            self.loaded_tools.update(req.loaded_tools)
+        for found in req.references.values():
+            self.loaded_tools.update(found)
+        if self.loaded_tools:
+            mask = sum(
+                1 << i for i, name in enumerate(names) if name in self.loaded_tools
+            )
+            self.loaded_mask = mask.to_bytes(32, "little")
+
     def turn_extra(self, req):
-        if not self.legacy_cache:
+        # MCP returns text, not Anthropic's typed tool_reference. Mark only
+        # previously selected client tools as loaded on this session's wire.
+        # Keep the original declarations unchanged for admission and replay.
+        if not self.legacy_cache and not self.loaded_tools:
             return req.extra
-        # Older CLI transcripts can contain a caller's 5m or 1h block.
-        # A new system breakpoint could conflict with either. Use a single
-        # automatic trailing 5m breakpoint, which never enters the transcript.
         extra = json.loads(req.extra or "{}")
-        extra["cache_control"] = {"type": "ephemeral", "ttl": "5m"}
+        if self.loaded_tools:
+            selected = {PREFIX + bridge_name(name) for name in self.loaded_tools}
+            for definition in extra.get("tools", ()):
+                if definition["name"] in selected:
+                    definition.pop("defer_loading", None)
+        if self.legacy_cache:
+            # Older CLI transcripts can contain a caller's 5m or 1h block.
+            # A new system breakpoint could conflict with either. Use a single
+            # automatic trailing 5m breakpoint, which never enters the transcript.
+            extra["cache_control"] = {"type": "ephemeral", "ttl": "5m"}
         return encode(extra)
 
     def configure_turn(self, req, *, followup=None):
         """Switch only validated, per-turn model fields, never arbitrary CLI settings."""
         extra = self.turn_extra(req)
         change_ttl = req.short_cache != self.process_short_cache
-        if extra == self.process_extra and not change_ttl and not followup:
+        if (
+            extra == self.process_extra
+            and not change_ttl
+            and not followup
+            and not req.refresh_tools
+        ):
             return
         # Waiting on the CLI acknowledgement is essential while an MCP tool is
         # pending. Publishing the result first could reapply a previous force
@@ -448,6 +531,12 @@ class Slot:
             env = {"CLAUDE_CODE_EXTRA_BODY": extra or "{}"}
             if change_ttl:
                 env["FORCE_PROMPT_CACHING_5M"] = "1" if req.short_cache else "0"
+            settings = {"env": env}
+            if req.refresh_tools:
+                self.refresh_catalog(req)
+                settings["permissions"] = {
+                    "allow": [PREFIX + name for name in req.public_names]
+                }
             self.write(
                 self.terminal.process,
                 *queued,
@@ -456,7 +545,7 @@ class Slot:
                     "request_id": self.config_request,
                     "request": {
                         "subtype": "apply_flag_settings",
-                        "settings": {"env": env},
+                        "settings": settings,
                     },
                 },
             )
@@ -464,6 +553,8 @@ class Slot:
                 raise upstream("Claude Code did not accept the turn options")
             self.process_extra = extra
             self.process_short_cache = req.short_cache
+            if req.refresh_tools:
+                self.process_profile = req.profile
         finally:
             self.config_request = None
 
@@ -500,7 +591,7 @@ class Slot:
 
         threading.Thread(target=feed, daemon=True).start()
 
-    def read_cli(self, proc):
+    def read_cli(self, proc, observe=None):
         buf = bytearray()
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
@@ -531,14 +622,17 @@ class Slot:
                         raise upstream("Malformed CLI event")
                     if obj.get("parent_tool_use_id"):
                         continue
+                    # Inspect only top-level frames from the verified process,
+                    # never model content, MCP results or the emitted API stream.
+                    init = obj.get("type") == "system" and obj.get("subtype") == "init"
+                    if observe and (init or obj.get("type") == "rate_limit_event"):
+                        try:
+                            observe(line, self.started)
+                        except Exception:  # Never interrupt a paid turn for reporting.
+                            observe = None
                     # The CLI can also send system/init on a subsequent
                     # prompt. Only a fresh process has a startup interval.
-                    if (
-                        not self.warming
-                        and not self.reused
-                        and obj.get("type") == "system"
-                        and obj.get("subtype") == "init"
-                    ):
+                    if init and not self.warming and not self.reused:
                         self.mark("cli_init_ms")
                     if (
                         obj.get("type") in ("stream_event", "result")
