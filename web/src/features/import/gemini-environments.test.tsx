@@ -90,6 +90,8 @@ const geminiHarness = vi.hoisted(() => ({
     }) => void
   }>,
   deletePending: null as string | null,
+  importMutation: null as
+    null | ((action: { type: 'start_oauth_import' | 'create' }) => unknown),
   queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
 
@@ -190,6 +192,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       const mutateSpy = vi.fn((vars: unknown) =>
         options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
       )
+      if (options.mutationKey?.[1] === 'gemini-operation') {
+        geminiHarness.importMutation = mutateSpy
+      }
       return {
         ...result,
         isPending: Boolean(geminiHarness.deletePending),
@@ -417,6 +422,108 @@ test.each([
   }
 )
 
+test.each(['stale', 'refresh error'])(
+  'Gemini blocks new imports and proxy writes on %s but preserves the active login',
+  async (failure) => {
+    const client = new QueryClient()
+    const queryKey = ['panel', 'gemini-environments']
+    const snapshot = {
+      available: true,
+      payload_state: 'installed',
+      release_activated: true,
+      environments: [{ id: 'existing', auth_state: 'authorized' }],
+    }
+    client.setQueryData(queryKey, snapshot)
+    client.setQueryData(['panel', 'proxies'], {
+      proxies: [
+        {
+          id: 'px-one',
+          enabled: true,
+          status: 'ok',
+          kind: 'socks5',
+          address_family: 4,
+        },
+      ],
+    })
+    const api = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ id: 'draft', auth_state: 'authorizing' })
+    // Start with a valid pasted proxy, so the buttons would otherwise be enabled.
+    const hooks = {
+      values: [null, '', 'socks5://proxy.example:1080'] as unknown[],
+      cursor: 0,
+    }
+    geminiHarness.hooks = hooks
+    onTestFinished(() => {
+      geminiHarness.hooks = null
+      geminiHarness.importMutation = null
+      api.mockRestore()
+    })
+    const render = () => {
+      hooks.cursor = 0
+      geminiHarness.buttonClicks.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <GeminiEnvironments />
+        </QueryClientProvider>
+      )
+    }
+    const checkImport = (disabled: boolean) => {
+      for (const label of ['导入并选用', '启动 Google 授权终端并开始导入']) {
+        expect(
+          geminiHarness.buttonClicks.find((button) => button.label === label)
+            ?.disabled
+        ).toBe(disabled)
+      }
+    }
+    const disconnect = async () => {
+      if (failure === 'stale') {
+        client.setQueryData<GeminiInventory>(
+          queryKey,
+          (current) => current && { ...current, stale: true }
+        )
+      } else {
+        await expect(
+          client.fetchQuery({
+            queryKey,
+            retry: false,
+            queryFn: async () => {
+              throw new Error('offline')
+            },
+          })
+        ).rejects.toThrow('offline')
+      }
+    }
+    render()
+    checkImport(false)
+    await disconnect()
+    // A submit queued before the stale render must not write a proxy either.
+    for (const type of ['start_oauth_import', 'create'] as const) {
+      await expect(geminiHarness.importMutation?.({ type })).rejects.toThrow(
+        '暂时无法确认 Gemini 环境'
+      )
+    }
+    expect(api).not.toHaveBeenCalled()
+    expect(render()).toContain('刷新环境')
+    checkImport(true)
+    client.setQueryData(queryKey, snapshot)
+    hooks.values[1] = 'px-one'
+    hooks.values[2] = ''
+    render()
+    await geminiHarness.importMutation?.({ type: 'start_oauth_import' })
+    expect(render()).toContain('agy CLI 授权终端')
+    await disconnect()
+    expect(render()).toContain('agy CLI 授权终端')
+    expect(api).toHaveBeenCalledTimes(1)
+  }
+)
+
+test('Gemini VM details remain readable when an old inventory is returned', () => {
+  const html = showGemini(true, 'vm', 'oauth', { stale: true })
+  expect(html).toContain('仅有上次读取的记录')
+  expect(html).toContain('fixture@example.test')
+})
+
 test('VM details distinguish missing Antigravity files from OAuth host prerequisites', async () => {
   const html = showGemini(true, 'vm', 'oauth', {
     payload_state: 'not_configured',
@@ -439,6 +546,12 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
     oauth_runtime_issue: 'gemini_sandbox_apparmor_restricted',
   })
   expect(apparmorHtml).toContain('AppArmor 限制了非特权 user namespace')
+  if (linuxTerminals) {
+    expect(apparmorHtml).toContain('检查本实例的沙箱配置')
+    expect(apparmorHtml).not.toContain('prepare-gemini')
+  } else {
+    expect(apparmorHtml).toContain('prepare-gemini')
+  }
 
   const sandboxHtml = showGemini(true, 'vm', 'oauth', {
     payload_state: 'installed',

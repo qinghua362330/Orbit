@@ -1,6 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
-import { geminiSlot } from '@/features/vm/gemini-slot'
+import { linuxTerminals } from '@/lib/deployment'
 import {
   DEFAULT_GEMINI_TEST_PROMPT,
   defaultGeminiTestModel,
@@ -121,16 +121,6 @@ describe('Gemini account presentation', () => {
       schedule_state: 'unschedulable' as const,
       runtime_ready: true,
     }
-    for (const [status, text] of [
-      ['initializing', '初始化中'],
-      ['restricted', '受限'],
-      ['reauth_required', '需重新登录'],
-    ] as const) {
-      const vm = geminiSlot({ ...environment, account_health: { status } })
-      expect(vm.schedulable).toBe(false)
-      expect(vm.status).toBe('running')
-      expect(poolStatus(vm).text).toBe(text)
-    }
     expect(
       geminiAccountStatus({ ...environment, operator_disabled: true }).tone.text
     ).toBe('调度关')
@@ -209,7 +199,7 @@ describe('Gemini account presentation', () => {
     ).toBe('宿主 AppArmor 限制了 Gemini 沙箱')
     expect(
       geminiInferenceErrorAction('gemini_sandbox_apparmor_restricted')
-    ).toContain('prepare-gemini')
+    ).toContain(linuxTerminals ? '检查本实例的沙箱配置' : 'prepare-gemini')
     expect(geminiInferenceErrorLabel('gemini_sandbox_unavailable')).toBe(
       '宿主非特权沙箱不可用'
     )
@@ -321,19 +311,6 @@ describe('Gemini account presentation', () => {
       '未知原因'
     )
     expect(geminiInferenceErrorLabel(null)).toBe('未知原因')
-
-    // A legacy error cannot override the current test verdict.
-    const parked502 = geminiSlot({
-      ...candidate,
-      unschedulable: {
-        reason: 'upstream_502',
-        detail: '502 bad gateway',
-        at: '2026-11-26T12:00:00Z',
-        upstream_status: 502,
-      },
-    })
-    expect(parked502.schedule_state).toBe('on')
-    expect(parked502.unschedulable_reason).toBeUndefined()
   })
 
   it('uses only current inventory evidence after a rebind or restart', () => {
@@ -650,76 +627,6 @@ describe('gemini_native_config_invalid status copy', () => {
       action_url: 'https://evil.example/forms',
     })
     expect(unsafeAppeal?.appealUrl).toBeNull()
-  })
-})
-
-describe('Gemini quota and business completion evidence', () => {
-  const success = () => ({
-    model: 'gemini-4-neon-high',
-    source: 'business' as const,
-    finished_at: new Date(Date.now() - 1000).toISOString(),
-    expires_at: new Date(Date.now() + 60000).toISOString(),
-    valid: true,
-  })
-  const quota = (state: 'available' | 'partial' | 'exhausted' | 'unknown') => ({
-    state,
-    model_count: 2,
-    exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
-    unknown_count: 0,
-    reset_at: null,
-    checked_at: null,
-  })
-  it('only the model test releases a restriction, including after business success', () => {
-    const env: Environment = {
-      ...candidate,
-      last_business_success: success(),
-      account_health: {
-        status: 'restricted',
-        reason: 'HTTP_429',
-        next_probe_at_ms: 1,
-      },
-      schedulable: false,
-      availability_state: 'unavailable',
-      restricted: true,
-      schedule_state: 'unschedulable',
-    }
-    expect(geminiAccountStatus(env).tone.text).toBe('受限')
-    expect(geminiSlot(env).schedulable).toBe(false)
-  })
-  it('preserves missing request count as unknown and projects exhausted quota as available + restricted', () => {
-    expect(
-      geminiSlot({ ...candidate, max_concurrency: 10 }).seats_used
-    ).toBeNull()
-    expect(
-      geminiSlot({
-        ...candidate,
-        max_concurrency: 10,
-        inflight: 0,
-        active_slots: 7,
-      }).seats_used
-    ).toBe(0)
-    expect(
-      geminiSlot({
-        ...candidate,
-        max_concurrency: 10,
-        inflight: 4,
-        active_slots: 0,
-      }).seats_used
-    ).toBe(4)
-    expect(
-      geminiSlot({
-        ...candidate,
-        max_concurrency: 10,
-        inflight: -1,
-        active_slots: -2,
-      }).seats_used
-    ).toBeNull()
-    const vm = geminiSlot({ ...candidate, quota_status: quota('exhausted') })
-    expect(vm.main_pool).toBe('google')
-    expect(vm.availability_state).toBe('available')
-    expect(vm.restricted).toBe(false)
-    expect(vm.schedule_state).toBe('on')
-    expect(fleetCounts([vm])).toEqual({ all: 1, available: 1, unavailable: 0 })
   })
 })
 

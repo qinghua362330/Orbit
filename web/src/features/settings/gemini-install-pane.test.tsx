@@ -232,7 +232,7 @@ test('distinguishes an unconfigured runtime from a connected empty inventory', (
   expect(render('installed')).not.toContain('运行服务未连接')
 })
 
-test('warns and displays version-pinned prepare-gemini command when host bundle lags behind control plane (#2925)', () => {
+test('warns about outdated host bundles and limits version-pinned commands to legacy deployments (#2925)', () => {
   const html = renderStatus(
     baseSnapshot({
       host_bundle_version: '1.5.094',
@@ -249,14 +249,22 @@ test('warns and displays version-pinned prepare-gemini command when host bundle 
   expect(html).toContain('宿主组件需要更新')
   expect(html).toContain('v1.5.094')
   expect(html).toContain('v1.5.114')
-  expect(html).toContain(
-    'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh -o deploy/install.sh.new'
-  )
-  expect(html).toContain('请先同步 v1.5.114 源码')
-  expect(html).toContain('echo 1.5.114 &gt; VERSION')
-  expect(html).toContain(
-    'bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
-  )
+  if (linuxTerminals) {
+    expect(html).toContain('单独更新此 Orbit 实例的 Gemini 宿主组件')
+    expect(html).not.toContain('复制宿主单升命令')
+    expect(html).not.toContain('install.sh')
+    expect(html).not.toContain('prepare-gemini')
+    expect(html).not.toContain('echo 1.5.114')
+  } else {
+    expect(html).toContain(
+      'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh -o deploy/install.sh.new'
+    )
+    expect(html).toContain('请先同步 v1.5.114 源码')
+    expect(html).toContain('echo 1.5.114 &gt; VERSION')
+    expect(html).toContain(
+      'bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
+    )
+  }
   expect(html).toContain('宿主维护组件版本')
   expect(html).toContain('gemini_host_bundle_outdated')
 })
@@ -440,8 +448,14 @@ describe('CRAGGemini one-click download and system install UI', () => {
           <GeminiInstallPane />
         </QueryClientProvider>
       )
-      expect(driftHtml).toContain('复制宿主单升命令')
-      expect(driftHtml).toContain('role="status"')
+      if (linuxTerminals) {
+        expect(driftHtml).toContain('宿主组件需要更新')
+        expect(driftHtml).toContain('role="alert"')
+        expect(driftHtml).not.toContain('复制宿主单升命令')
+      } else {
+        expect(driftHtml).toContain('复制宿主单升命令')
+        expect(driftHtml).toContain('role="status"')
+      }
     } finally {
       driftClient.clear()
     }

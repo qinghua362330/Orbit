@@ -1,6 +1,8 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import { fleetCounts, poolStatus } from '@/lib/vm-status'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
@@ -730,5 +732,118 @@ describe('Gemini quota window freshness', () => {
     expect(vm.restricted).toBe(false)
     expect(vm.utilization_5h).toBeNull()
     expect(vm.utilization_7d).toBeNull()
+  })
+})
+
+describe('Gemini slot projection', () => {
+  const candidate: GeminiEnvironment = {
+    ...environment(),
+    id: 'gemini-01',
+    models: ['gemini-2.5-pro'],
+    account: null,
+    quota_status: undefined,
+  }
+
+  it('projects account health independently of a running runtime', () => {
+    const environment = {
+      ...candidate,
+      availability_state: 'unavailable' as const,
+      schedulable: false,
+      schedule_state: 'unschedulable' as const,
+      runtime_ready: true,
+    }
+    for (const [status, text] of [
+      ['initializing', '初始化中'],
+      ['restricted', '受限'],
+      ['reauth_required', '需重新登录'],
+    ] as const) {
+      const vm = geminiSlot({ ...environment, account_health: { status } })
+      expect(vm.schedulable).toBe(false)
+      expect(vm.status).toBe('running')
+      expect(poolStatus(vm).text).toBe(text)
+    }
+  })
+
+  it('does not let a previous failure override the current test verdict', () => {
+    // A legacy error cannot override the current test verdict.
+    const parked502 = geminiSlot({
+      ...candidate,
+      unschedulable: {
+        reason: 'upstream_502',
+        detail: '502 bad gateway',
+        at: '2026-11-26T12:00:00Z',
+        upstream_status: 502,
+      },
+    })
+    expect(parked502.schedule_state).toBe('on')
+    expect(parked502.unschedulable_reason).toBeUndefined()
+  })
+
+  const success = () => ({
+    model: 'gemini-4-neon-high',
+    source: 'business' as const,
+    finished_at: new Date(Date.now() - 1000).toISOString(),
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    valid: true,
+  })
+  const quota = (state: 'available' | 'partial' | 'exhausted' | 'unknown') => ({
+    state,
+    model_count: 2,
+    exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+    unknown_count: 0,
+    reset_at: null,
+    checked_at: null,
+  })
+  it('only the model test releases a restriction, including after business success', () => {
+    const env: GeminiEnvironment = {
+      ...candidate,
+      last_business_success: success(),
+      account_health: {
+        status: 'restricted',
+        reason: 'HTTP_429',
+        next_probe_at_ms: 1,
+      },
+      schedulable: false,
+      availability_state: 'unavailable',
+      restricted: true,
+      schedule_state: 'unschedulable',
+    }
+    expect(geminiAccountStatus(env).tone.text).toBe('受限')
+    expect(geminiSlot(env).schedulable).toBe(false)
+  })
+  it('preserves missing request count as unknown and projects exhausted quota as available + restricted', () => {
+    expect(
+      geminiSlot({ ...candidate, max_concurrency: 10 }).seats_used
+    ).toBeNull()
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 0,
+        active_slots: 7,
+      }).seats_used
+    ).toBe(0)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 4,
+        active_slots: 0,
+      }).seats_used
+    ).toBe(4)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: -1,
+        active_slots: -2,
+      }).seats_used
+    ).toBeNull()
+    const vm = geminiSlot({ ...candidate, quota_status: quota('exhausted') })
+    expect(vm.main_pool).toBe('google')
+    expect(vm.availability_state).toBe('available')
+    expect(vm.restricted).toBe(false)
+    expect(vm.schedule_state).toBe('on')
+    expect(fleetCounts([vm])).toEqual({ all: 1, available: 1, unavailable: 0 })
   })
 })

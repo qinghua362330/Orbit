@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { linuxTerminals } from '@/lib/deployment'
 import {
   buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
@@ -154,7 +155,7 @@ describe('agy version check labels', () => {
     ).toContain('修复安装')
     expect(
       geminiMaintenanceCodeLabel('gemini_maintenance_agy_unsupported')
-    ).toContain('prepare-gemini')
+    ).toContain(linuxTerminals ? '核对本实例的签名包' : 'prepare-gemini')
   })
 })
 

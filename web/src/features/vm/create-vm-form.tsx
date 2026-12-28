@@ -17,6 +17,7 @@ import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
 import { vmIdOf } from '@/lib/vm-name'
@@ -931,7 +932,11 @@ export function CreateVmForm({
       {d.platform === 'openai' ? (
         <Section
           title='形态'
-          hint='推荐直接使用宿主机服务（复用宿主机 Rust Codex 内核，无需容器 / KVM，自动生成独立 Linux 物理机特征）；如确需兼容旧方式也可切换为 Docker 容器或 KVM 虚拟机。'
+          hint={
+            linuxTerminals
+              ? '默认由本机 Rust Codex 内核执行。Docker 和 KVM 保留旧槽配置，只有在服务端开启 KIN_CODEX_REQUIRE_VM=1 时才创建对应环境。'
+              : '推荐直接使用宿主机服务（复用宿主机 Rust Codex 内核，无需容器 / KVM，自动生成独立 Linux 物理机特征）；如确需兼容旧方式也可切换为 Docker 容器或 KVM 虚拟机。'
+          }
         >
           <ChoiceTiles
             label='槽位形态'
@@ -947,13 +952,17 @@ export function CreateVmForm({
               {
                 value: 'docker',
                 title: '容器 (Docker)',
-                detail:
-                  '兼容旧形态：创建轻量占位容器，推理仍走宿主机 Codex 内核。',
+                detail: linuxTerminals
+                  ? '兼容 Docker 槽配置，默认不创建容器。'
+                  : '兼容旧形态：创建轻量占位容器，推理仍走宿主机 Codex 内核。',
               },
               {
                 value: 'kvm',
                 title: '虚拟机 (KVM)',
-                detail: kvmDetail(d.kvmAvail, false),
+                detail:
+                  linuxTerminals && !d.kvmBlocked
+                    ? '兼容 KVM 槽配置，默认不创建虚拟机。'
+                    : kvmDetail(d.kvmAvail, false),
                 disabled: d.kvmBlocked,
               },
             ]}

@@ -1,5 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { ApiError, api, isApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 
 const ROOT = '/api/panel/gemini/maintenance'
 const MAINTENANCE_STATUS_TIMEOUT_MS = 15_000
@@ -105,8 +106,9 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_draining: 'Gemini 宿主服务正在维护排空并重启，请稍后重试',
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
-  gemini_host_bundle_outdated:
-    '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 › Google › 宿主」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
+  gemini_host_bundle_outdated: linuxTerminals
+    ? '本实例的 Gemini 宿主组件版本落后于控制面，更新前不能安装、修复或更新 CRAGGemini'
+    : '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 › Google › 宿主」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -117,10 +119,12 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '宿主 kin-egress 摘要与发行清单不一致，请先更新控制面与宿主维护服务',
   gemini_maintenance_agy_missing:
     '缺少 Antigravity CLI（agy）或不可执行，请执行「修复安装」',
-  gemini_maintenance_agy_unsupported:
-    '当前 Antigravity CLI（agy）不是已验证的版本，请在宿主机运行 prepare-gemini，将自动换为已验证版本',
-  gemini_maintenance_agy_patch_missing:
-    '检测到 Antigravity CLI（agy）尚未应用资格补丁，请执行「修复安装」或在宿主机运行 prepare-gemini 自动补丁',
+  gemini_maintenance_agy_unsupported: linuxTerminals
+    ? '当前 Antigravity CLI（agy）版本未经验证，请核对本实例的签名包和宿主组件版本'
+    : '当前 Antigravity CLI（agy）不是已验证的版本，请在宿主机运行 prepare-gemini，将自动换为已验证版本',
+  gemini_maintenance_agy_patch_missing: linuxTerminals
+    ? '检测到 Antigravity CLI（agy）尚未应用资格补丁，请核对本实例的签名包'
+    : '检测到 Antigravity CLI（agy）尚未应用资格补丁，请执行「修复安装」或在宿主机运行 prepare-gemini 自动补丁',
   gemini_maintenance_agy_patch_unknown:
     '无法识别当前 Antigravity CLI（agy）的资格补丁签名（可能版本不匹配），未修改二进制文件',
   gemini_maintenance_agy_patch_unverified:
@@ -129,8 +133,9 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '应用 Antigravity CLI（agy）资格补丁失败，原文件未改动',
   gemini_maintenance_ipv4_forwarding_disabled:
     '宿主机未开启 IPv4 转发（net.ipv4.ip_forward=0）',
-  gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请执行「修复安装」或在宿主机运行 prepare-gemini',
+  gemini_sandbox_apparmor_restricted: linuxTerminals
+    ? '宿主机 AppArmor 限制了非特权 user namespace，请检查本实例的 Gemini 沙箱配置'
+    : '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请执行「修复安装」或在宿主机运行 prepare-gemini',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，请检查宿主机 bubblewrap、内核 userns 配置与服务日志',
   gemini_maintenance_sandbox_unverified: '尚未完成非特权沙箱（bwrap）实测检查',
@@ -149,8 +154,9 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_release_redemption_required: '当前签名版本需要完成 CRAG 兑换激活',
   gemini_maintenance_downgrade_blocked:
     '目标版本低于当前已安装版本，不会自动降级；如需退回上一版请使用回滚',
-  gemini_maintenance_unknown_release:
-    '当前宿主维护服务不支持所选版本，请先在宿主机更新维护服务（prepare-gemini）',
+  gemini_maintenance_unknown_release: linuxTerminals
+    ? '当前维护服务不支持所选版本，请先核对本实例的宿主组件版本'
+    : '当前宿主维护服务不支持所选版本，请先在宿主机更新维护服务（prepare-gemini）',
   gemini_maintenance_repair_release_unknown:
     '无法识别当前已安装载荷对应的发行版本',
   gemini_maintenance_fetch_failed:

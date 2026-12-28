@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { linuxTerminals } from '@/lib/deployment'
 import { Tabs } from '@/components/ui/tabs'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import {
@@ -410,6 +411,13 @@ describe('Codex host runtime UI', () => {
     expect(hostHtml).toContain('容器 (Docker)')
     expect(hostHtml).toContain('虚拟机 (KVM)')
     expect(hostHtml).toContain('宿主机服务模式 · 无需配置容器 / KVM')
+    if (linuxTerminals) {
+      expect(hostHtml).toContain('KIN_CODEX_REQUIRE_VM=1')
+      expect(hostHtml).toContain('默认不创建容器')
+      expect(hostHtml).not.toContain('创建轻量占位容器')
+    } else {
+      expect(hostHtml).toContain('创建轻量占位容器')
+    }
     expect(hostHtml).not.toContain('客体系统')
     expect(
       draftSpecRows(codexHostDraft as never).find((r) => r.label === '形态')

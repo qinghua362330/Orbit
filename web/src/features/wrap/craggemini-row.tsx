@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { isApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -49,6 +50,7 @@ import {
   useArtifactCatalog,
 } from './artifact-download'
 import { KernelOverflowMenu, VersionSelectNotices } from './codex-row'
+import { GeminiHostRequirements } from './gemini-host-requirements'
 import { kernelCatalogQueryOptions } from './queries'
 
 type ReleaseOption = {
@@ -153,6 +155,7 @@ export function CragGeminiKernelRow({
     maintenance.data?.available === true ? maintenance.data : undefined
   const unavailable =
     maintenance.data?.available === false ? maintenance.data : undefined
+  const orbitBootstrap = linuxTerminals && unavailable?.bootstrap_required
   const job = snapshot?.job ?? null
   const jobId = job?.id ?? null
   const jobStatus = job?.status ?? null
@@ -488,10 +491,12 @@ export function CragGeminiKernelRow({
           ) : unavailable ? (
             <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
               <TriangleAlert aria-hidden='true' className='size-4' />
-              {unavailable.bootstrap_required
-                ? '宿主维护未就绪，需先初始化'
-                : (geminiMaintenanceCodeLabel(unavailable.code) ??
-                  `维护服务不可用（${unavailable.code}）`)}
+              {orbitBootstrap
+                ? 'Gemini 维护服务未连接'
+                : unavailable.bootstrap_required
+                  ? '宿主维护未就绪，需先初始化'
+                  : (geminiMaintenanceCodeLabel(unavailable.code) ??
+                    `维护服务不可用（${unavailable.code}）`)}
             </span>
           ) : maintenance.isError ? (
             <span className='inline-flex flex-wrap items-center gap-1.5 text-destructive'>
@@ -589,14 +594,16 @@ export function CragGeminiKernelRow({
                 ? '前往下载页选择版本（CF 专线）'
                 : '订阅并解锁 CF 鉴权下载'}
             </Link>
-            <Link
-              to='/settings/$tab'
-              params={{ tab: 'google-host' }}
-              hash={GEMINI_MAINTENANCE_SECTION_ID}
-              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
-            >
-              诊断与高级维护
-            </Link>
+            {!orbitBootstrap ? (
+              <Link
+                to='/settings/$tab'
+                params={{ tab: 'google-host' }}
+                hash={GEMINI_MAINTENANCE_SECTION_ID}
+                className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
+              >
+                诊断与高级维护
+              </Link>
+            ) : null}
           </div>
         ) : null}
         <ArtifactDownload
@@ -654,12 +661,20 @@ export function CragGeminiKernelRow({
             <span className='font-mono'>
               {bundledReleases[0]?.version || '旧版'}
             </span>
-            ；更新宿主维护服务（<code>prepare-gemini</code>
-            ）后可在面板直接升级到最新或指定版本。
+            {linuxTerminals ? (
+              '。请核对本实例的 Gemini 宿主组件版本，更新后再刷新状态。'
+            ) : (
+              <>
+                ；更新宿主维护服务（<code>prepare-gemini</code>
+                ）后可在面板直接升级到最新或指定版本。
+              </>
+            )}
           </p>
         ) : null}
 
-        {canEdit && unavailable?.bootstrap_required ? (
+        {canEdit && orbitBootstrap ? (
+          <GeminiHostRequirements status={unavailable} />
+        ) : canEdit && unavailable?.bootstrap_required ? (
           <div className='mt-3 space-y-2 rounded-lg border bg-muted/40 p-3 text-sm'>
             <p className='text-muted-foreground'>
               {unavailable.code === 'maintenance_endpoint_missing'

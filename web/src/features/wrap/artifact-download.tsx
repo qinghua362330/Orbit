@@ -14,6 +14,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { api, isApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 import { apiBase, sessionToken } from '@/lib/session'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,6 +29,7 @@ import {
   startMaintenance,
   type MaintenanceRequest,
 } from '@/features/settings/gemini-maintenance'
+import { GeminiHostRequirements } from './gemini-host-requirements'
 
 export type ArtifactProduct = 'crag' | 'craggemini'
 
@@ -422,6 +424,13 @@ export function ArtifactDownload({
       : null
   const bundleBytes = totalReleaseBytes(selectedRelease)
   const canInstallToSystem = Boolean(isGemini && showSystemInstall && snapshot)
+  // The embedded picker can download a package even without a maintenance
+  // service. Its download receipt must not direct Orbit to a global installer.
+  const orbitPackageOnly = linuxTerminals && isGemini && !snapshot
+  const bootstrap =
+    isGemini && showSystemInstall && unavailable?.bootstrap_required
+      ? unavailable
+      : null
   const installLabel = !hasInstalledPayload
     ? '一键下载并安装到系统'
     : isSameVersion
@@ -449,7 +458,9 @@ export function ArtifactDownload({
             {access.isPending
               ? '正在向云端授权中心验证下载权益…'
               : code?.includes('purchase_required')
-                ? `购买或兑换有效 ${productLabel} 宿主机订阅后解锁一键下载并安装到系统。`
+                ? orbitPackageOnly
+                  ? '购买或兑换有效 CRAGGemini 宿主机订阅后可下载签名包。'
+                  : `购买或兑换有效 ${productLabel} 宿主机订阅后解锁一键下载并安装到系统。`
                 : '暂时无法验证云端下载权益，请刷新重试；已安装载荷不受影响。'}
           </span>
           {!hideSubscribeLink ? (
@@ -644,7 +655,9 @@ export function ArtifactDownload({
             </p>
           ) : null}
 
-          {isGemini && showSystemInstall && unavailable?.bootstrap_required ? (
+          {bootstrap && linuxTerminals ? (
+            <GeminiHostRequirements status={bootstrap} />
+          ) : bootstrap ? (
             <div className='space-y-2 rounded-md border bg-muted/30 p-3 text-xs'>
               <p className='text-muted-foreground'>
                 当前宿主机尚未初始化 Gemini
@@ -705,15 +718,21 @@ export function ArtifactDownload({
             已开始下载完整可安装包：{visiblePackage.filename}（
             {formatBytes(visiblePackage.size)}）
           </p>
-          <p className='text-muted-foreground'>
-            压缩包已内置全部 5 个校验通过的签名文件与自动安装脚本{' '}
-            <code className='font-mono text-foreground'>install.sh</code>
-            ；解压后执行{' '}
-            <code className='font-mono text-foreground'>
-              sudo bash install.sh
-            </code>{' '}
-            即可直接安装到系统。
-          </p>
+          {orbitPackageOnly ? (
+            <p className='text-muted-foreground'>
+              下载签名包不会自动接入服务。请在独立环境完成部署后复查宿主状态。
+            </p>
+          ) : (
+            <p className='text-muted-foreground'>
+              压缩包已内置全部 5 个校验通过的签名文件与自动安装脚本{' '}
+              <code className='font-mono text-foreground'>install.sh</code>
+              ；解压后执行{' '}
+              <code className='font-mono text-foreground'>
+                sudo bash install.sh
+              </code>{' '}
+              即可直接安装到系统。
+            </p>
+          )}
         </div>
       ) : null}
 
@@ -786,7 +805,9 @@ export function ArtifactDownload({
             <h2 id={headingId} className='font-semibold'>
               {product === 'crag'
                 ? 'CRAG 内核下载（CF R2 / GitHub）'
-                : 'CRAGGemini 一键下载与安装'}
+                : orbitPackageOnly
+                  ? 'CRAGGemini 签名包下载'
+                  : 'CRAGGemini 一键下载与安装'}
             </h2>
             <Badge variant={allowed ? 'secondary' : 'outline'}>
               {allowed ? '已解锁 · CF R2 专线' : '需先订阅'}
@@ -813,7 +834,9 @@ export function ArtifactDownload({
         <p className='text-xs text-muted-foreground'>
           {product === 'crag'
             ? '支持双渠道下载 CRAG 完整内核包：已订阅宿主机可点击 CF R2 专线直接下载，或通过 GitHub Releases 下载。'
-            : '无需手动挑选单个文件：选择版本后可直接点击一键下载并安装到本机系统，或直接下载含自动安装脚本的完整安装包 (.tar.gz)。'}
+            : orbitPackageOnly
+              ? '选择版本后可下载完整安装包。接入本实例的维护服务后，才能从面板安装。'
+              : '无需手动挑选单个文件：选择版本后可直接点击一键下载并安装到本机系统，或直接下载含自动安装脚本的完整安装包 (.tar.gz)。'}
         </p>
         {content}
       </section>

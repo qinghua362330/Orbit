@@ -464,8 +464,9 @@ const OAUTH_ISSUES = {
   gemini_oauth_tools_missing: '宿主缺少 Google 授权所需工具。',
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress。',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪。',
-  gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
+  gemini_sandbox_apparmor_restricted: linuxTerminals
+    ? '宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」检查本实例的沙箱配置。'
+    : '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
 }
@@ -2345,6 +2346,16 @@ function GeminiEnvironmentBody({
   }
 
   const resolveProxyForImport = async (): Promise<GeminiProxy> => {
+    // A refetch can fail between render and submit. Reject before a pasted
+    // proxy is written, even if the last good inventory still says available.
+    const latest = client.getQueryState<GeminiInventory>(QUERY_KEY)
+    if (
+      latest?.status !== 'success' ||
+      !latest.data?.available ||
+      latest.data.stale
+    ) {
+      throw new Error('暂时无法确认 Gemini 环境，请刷新后再导入。')
+    }
     if (proxyPasteText.trim()) {
       const { proxy, reused } = await importGeminiProxyText({
         client,
@@ -2558,11 +2569,23 @@ function GeminiEnvironmentBody({
 
   if (inventory.isPending)
     return <p role='status'>正在检测 Gemini 宿主机服务…</p>
+  const refreshInventory = (
+    <Button
+      type='button'
+      variant='outline'
+      size='sm'
+      loading={inventory.isFetching}
+      onClick={() => void inventory.refetch({ cancelRefetch: false })}
+    >
+      刷新环境
+    </Button>
+  )
   if (inventory.isError && !inventory.data)
     return (
       <div className='space-y-2'>
         <p role='alert'>读取 Gemini 环境失败。</p>
         <GeminiMaintenanceLink />
+        {refreshInventory}
       </div>
     )
   if (!inventory.data) return null
@@ -2573,15 +2596,7 @@ function GeminiEnvironmentBody({
     return (
       <div className='space-y-3'>
         <GeminiStartupStatus inventory={inventory.data} />
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          loading={inventory.isFetching}
-          onClick={() => void inventory.refetch({ cancelRefetch: false })}
-        >
-          刷新环境
-        </Button>
+        {refreshInventory}
         {perms.admin ? (
           <p className='text-xs text-muted-foreground'>
             无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
@@ -2622,6 +2637,9 @@ function GeminiEnvironmentBody({
     inventory.data.release_activated !== false
   const canInstall =
     payloadReady || inventory.data.payload_state === 'install_on_create'
+  // Cached records remain readable and an existing login terminal stays mounted.
+  const importPaused = isImport && (inventory.isError || !!inventory.data.stale)
+  const canImport = canInstall && !importPaused
   const terminalUnavailable = environment?.oauth_imported
     ? '已导入 OAuth 凭据，仍需完成官方 Google 授权。'
     : environment?.proxy_ready === false
@@ -2974,8 +2992,16 @@ function GeminiEnvironmentBody({
           管理。
         </p>
       ) : null}
-      <GeminiStartupStatus inventory={inventory.data} />
-      {isImport && isCragSubscription && cragSub?.sync_pending ? (
+      {isImport && inventory.isError ? (
+        <p role='alert'>Gemini 环境刷新失败，暂时无法导入。请刷新后重试。</p>
+      ) : (
+        <GeminiStartupStatus inventory={inventory.data} />
+      )}
+      {importPaused ? refreshInventory : null}
+      {isImport &&
+      !importPaused &&
+      isCragSubscription &&
+      cragSub?.sync_pending ? (
         <div>
           <Button
             type='button'
@@ -2988,7 +3014,9 @@ function GeminiEnvironmentBody({
           </Button>
         </div>
       ) : null}
-      {isImport && (awaitingRedemption || isCragSubscription) ? (
+      {isImport &&
+      !importPaused &&
+      (awaitingRedemption || isCragSubscription) ? (
         <div className='flex flex-wrap items-center gap-2'>
           <GeminiRedeemDialog
             mode={isCragSubscription ? 'crag_subscription' : 'legacy_release'}
@@ -3085,7 +3113,7 @@ function GeminiEnvironmentBody({
                       size='sm'
                       variant='outline'
                       disabled={
-                        busy || !canInstall || environment.proxy_ready === false
+                        busy || !canImport || environment.proxy_ready === false
                       }
                       onClick={() => setLoginEnvId(environment.id)}
                     >
@@ -3123,7 +3151,7 @@ function GeminiEnvironmentBody({
               onSelectProxy={handleSelectProxy}
               pasteText={proxyPasteText}
               onPasteTextChange={setProxyPasteText}
-              disabled={busy}
+              disabled={busy || importPaused}
               proxiesError={proxies.isError}
               createdId={createdId}
             />
@@ -3204,7 +3232,7 @@ function GeminiEnvironmentBody({
                     className='space-y-3'
                     onSubmit={(event) => {
                       event.preventDefault()
-                      if (canInstall) {
+                      if (canImport) {
                         operation.mutate({ type: 'start_oauth_import' })
                       }
                     }}
@@ -3220,7 +3248,7 @@ function GeminiEnvironmentBody({
                           operation.isPending &&
                           operation.variables?.type === 'start_oauth_import'
                         }
-                        disabled={busy || !canInstall || !hasValidProxyInput}
+                        disabled={busy || !canImport || !hasValidProxyInput}
                       >
                         {createdId
                           ? '重新启动 Google 授权终端'
@@ -3246,7 +3274,7 @@ function GeminiEnvironmentBody({
                   className='space-y-3'
                   onSubmit={(event) => {
                     event.preventDefault()
-                    if (canInstall) operation.mutate({ type: 'create' })
+                    if (canImport) operation.mutate({ type: 'create' })
                   }}
                 >
                   <div className='space-y-2'>
@@ -3414,7 +3442,7 @@ function GeminiEnvironmentBody({
                     }
                     disabled={
                       busy ||
-                      !canInstall ||
+                      !canImport ||
                       !hasValidProxyInput ||
                       (!accountFile && !accountText.trim()) ||
                       Boolean(accountImportError) ||

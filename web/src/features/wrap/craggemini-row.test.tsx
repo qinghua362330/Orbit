@@ -1,3 +1,4 @@
+import * as React from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
@@ -11,10 +12,15 @@ import {
   type MaintenanceSnapshot,
   type MaintenanceStatus,
 } from '@/features/settings/gemini-maintenance'
+import { ArtifactDownload } from './artifact-download'
 import {
   CragGeminiKernelRow,
   type CragGeminiKernelRowProps,
 } from './craggemini-row'
+
+const { linux, panelUrl } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
 
 type ConfirmProps = ComponentProps<
   typeof import('@/components/confirm-dialog').ConfirmDialog
@@ -106,6 +112,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     },
   }),
   useQuery: ({ queryKey }: { queryKey: string[] }) => {
+    if (queryKey.includes('me')) return { data: { role: 'admin' } }
     if (queryKey.includes('gemini-maintenance')) {
       return {
         data: state.maintenance,
@@ -156,7 +163,21 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
 }))
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
+  Link: ({
+    children,
+    to,
+    params,
+    hash,
+  }: {
+    children: ReactNode
+    to: string
+    params?: { tab: string }
+    hash?: string
+  }) => (
+    <a href={to.replace('$tab', params?.tab ?? '') + (hash ? '#' + hash : '')}>
+      {children}
+    </a>
+  ),
 }))
 
 vi.mock('@/components/confirm-dialog', () => ({
@@ -265,8 +286,30 @@ function renderRow(overrides: Partial<CragGeminiKernelRowProps> = {}) {
   return renderToStaticMarkup(<CragGeminiKernelRow {...props} />)
 }
 
+function renderDownload() {
+  state.cursor = 0
+  state.buttons.length = 0
+  return renderToStaticMarkup(
+    <ArtifactDownload product='craggemini' variant='card' showVersionPicker />
+  )
+}
+
+function expectOrbitRequirements(html: string) {
+  expect(html).toContain('Linux amd64')
+  expect(html).toContain('CRAGGemini 签名包')
+  expect(html).toContain('Gemini 运行服务、维护服务和控制接口挂载')
+  expect(html).toContain('设置 › Google › 宿主')
+  expect(
+    html.match(/href="\/settings\/google-host#gemini-maintenance"/g)
+  ).toHaveLength(1)
+  expect(html).not.toMatch(
+    /install-gemini\.sh|sudo bash|复制命令|复制一键安装命令|一键下载并安装到系统|需先初始化/
+  )
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
+  state.downloadAvailable = true
   state.maintenance = baseSnapshot()
   state.maintenancePending = false
   state.maintenanceError = false
@@ -464,23 +507,138 @@ describe('CragGeminiKernelRow', () => {
     const html = renderRow()
     expect(html).toContain('控制面锁定版本为')
     expect(html).toContain('0.4.6')
-    expect(html).toContain('prepare-gemini')
+    expect(html).toContain(
+      linux ? '核对本实例的 Gemini 宿主组件' : 'prepare-gemini'
+    )
   })
 
-  it('shows bootstrap command and disables install when host maintenance service is unavailable', () => {
+  it('keeps installer guidance specific to the deployment and disables install while disconnected', () => {
     state.maintenance = {
       available: false,
       bootstrap_required: true,
       code: 'gemini_maintenance_unavailable',
+      host_installed: false,
     }
     const html = renderRow()
-    expect(html).toContain('宿主维护未就绪，需先初始化')
+    if (linux) {
+      expect(html).toContain('Gemini 维护服务未连接')
+      expectOrbitRequirements(html)
+    } else {
+      expect(html).toContain('宿主维护未就绪，需先初始化')
+      expect(html).toContain('install-gemini.sh')
+    }
     expect(html).not.toContain('正在读取宿主状态')
-    expect(html).toContain('install-gemini.sh')
     const installButton = state.buttons.find(
       (btn) => btn['aria-label'] === '安装 CRAGGemini 内核'
     )
     expect(installButton?.disabled).toBe(true)
+    expect(renderRow({ canEdit: false })).not.toMatch(
+      /签名包|安装命令|设置 › Google/
+    )
+  })
+
+  it('keeps version selection and signed downloads without a system installer on disconnected Orbit', async () => {
+    state.maintenance = {
+      available: false,
+      bootstrap_required: true,
+      host_installed: false,
+      code: 'gemini_maintenance_unavailable',
+    }
+    state.artifactReleases = [
+      {
+        tag: 'payload-2026.11.24-gemini-0.4.6',
+        version: '0.4.6',
+        channel: 'stable',
+        assets: {},
+      },
+    ]
+    const fetch = vi.fn(async () => new Response('fixture'))
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('location', new URL('https://panel.example.test/orbit/cc'))
+    vi.stubGlobal('localStorage', { getItem: () => null })
+    // SSR does not run mount effects. Enable the download receipt and rerender
+    // through the same state harness used by the kernel row.
+    const effect = vi
+      .spyOn(React, 'useEffect')
+      .mockImplementationOnce((mount) => {
+        mount()
+      })
+    vi.useFakeTimers()
+    try {
+      const html = renderDownload()
+      expect(html).toContain('aria-label="CRAGGemini 下载版本"')
+      expect(html).toContain('v0.4.6')
+      expect(html).toContain('下载完整安装包 (.tar.gz)')
+      if (linux) {
+        expectOrbitRequirements(html)
+        expect(html).not.toContain('一键下载与安装')
+      } else {
+        expect(html).toContain('复制一键安装命令')
+        expect(html).toContain('install-gemini.sh')
+      }
+      expect(fetch).not.toHaveBeenCalled()
+      const download = state.buttons.find((btn) =>
+        React.Children.toArray(btn.children).some(
+          (node) => typeof node === 'string' && node.includes('下载完整安装包')
+        )
+      )
+      expect(download?.disabled).toBe(false)
+      download?.onClick?.({} as never)
+      await vi.waitFor(() =>
+        expect(renderDownload()).toContain('已开始下载完整可安装包')
+      )
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(
+        panelUrl('/api/panel/artifacts/package'),
+        expect.objectContaining({
+          method: 'POST',
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            product: 'craggemini',
+            tag: state.artifactReleases[0].tag,
+          }),
+        })
+      )
+      const receipt = renderDownload()
+      if (linux) {
+        expectOrbitRequirements(receipt)
+        expect(receipt).toContain('下载签名包不会自动接入服务')
+      } else {
+        expect(receipt).toContain('sudo bash install.sh')
+      }
+      expect(startMaintenance).not.toHaveBeenCalled()
+    } finally {
+      effect.mockRestore()
+      vi.advanceTimersByTime(60_000)
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('distinguishes a disconnected installation from an out-of-date maintenance API', () => {
+    state.maintenance = {
+      available: false,
+      bootstrap_required: true,
+      code: 'gemini_maintenance_unavailable',
+      host_installed: true,
+    }
+    const offline = renderRow()
+    state.maintenance = {
+      available: false,
+      bootstrap_required: true,
+      code: 'maintenance_endpoint_missing',
+    }
+    const missing = renderRow()
+    if (linux) {
+      expect(offline).toContain('已检测到宿主安装记录')
+      expect(missing).toContain('请先升级 Orbit')
+      for (const html of [offline, missing]) {
+        expect(html).not.toMatch(/首次接入|install-gemini\.sh|sudo bash/)
+        expect(html).toContain('设置 › Google › 宿主')
+      }
+    } else {
+      expect(offline).toContain('install-gemini.sh')
+      expect(missing).toContain('当前控制面缺少 Gemini 维护接口')
+    }
   })
 
   it('shows the localized reason when the maintenance service is unavailable without bootstrap', () => {

@@ -324,7 +324,18 @@ function HostStatus({
         ) : null}
       </dl>
       {bundleOutdated && runtimeConnected ? (
-        <HostBundleDriftNotice snapshot={snapshot} />
+        linuxTerminals ? (
+          <Alert>
+            <AlertTitle>宿主组件需要更新</AlertTitle>
+            <AlertDescription>
+              请管理员单独更新此 Orbit 实例的 Gemini
+              宿主组件，版本与上方控制面一致后再刷新状态。更新前无法安装或修复
+              CRAGGemini。
+            </AlertDescription>
+          </Alert>
+        ) : (
+          <HostBundleDriftNotice snapshot={snapshot} />
+        )
       ) : null}
       {payload.activation_required ? (
         <Alert>

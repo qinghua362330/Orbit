@@ -1,5 +1,6 @@
 import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { StatusTone } from '@/types/status'
+import { linuxTerminals } from '@/lib/deployment'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 
 type Authorization = {
@@ -1056,8 +1057,9 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：CRAGGemini 本地通信通道握手超时，请稍候重试或检查宿主机 vm2api-gemini 服务日志。',
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
-  gemini_sandbox_apparmor_restricted:
-    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
+  gemini_sandbox_apparmor_restricted: linuxTerminals
+    ? '宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」检查本实例的沙箱配置。'
+    : '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 › Google › 宿主」诊断宿主并检查 bubblewrap 与服务日志。',
   gemini_host_resource_exhausted:
