@@ -128,7 +128,10 @@ async fn one_writer_per_session_is_scoped_to_its_slot_and_does_not_block_others(
     assert_eq!(stats["running"], 2);
     assert_eq!(stats["waiting"], 2);
     assert!(stats.as_object().unwrap().values().all(|n| n.is_u64()));
-    assert_eq!(stats.as_object().unwrap().len(), 10);
+    assert_eq!(stats.as_object().unwrap().len(), 12);
+    assert_eq!(stats["guest_limit"], GUEST_LIMIT);
+    assert_eq!(stats["guest_measured"], 0);
+    assert_eq!(stats["limit"], 3);
     assert_eq!(stats["waiting_session"], 2);
     drop(current);
     assert!(poll!(&mut later).is_pending());
@@ -571,4 +574,76 @@ async fn policy_reload_affects_new_turns_and_snapshots_without_displacing_waiter
     assert_eq!(defaulted["capacity"], CAPACITY);
     assert_eq!(defaulted["timeout_ms"], 8_000);
     assert_eq!(defaulted["running"], 0);
+}
+
+#[test]
+fn private_turn_limits_require_one_canonical_bounded_number() {
+    for value in ["4", "1", "12", "0", "13", "+1", "01", " 2", "1.0", "1,2"] {
+        let mut h = HeaderMap::new();
+        h.insert("x-orbit-turn-limit", HeaderValue::from_str(value).unwrap());
+        assert_eq!(
+            reported_limit(&h).is_some(),
+            matches!(value, "4" | "1" | "12")
+        );
+        h.append("x-orbit-turn-limit", HeaderValue::from_static("2"));
+        assert_eq!(reported_limit(&h), None);
+    }
+}
+
+fn sample_target(id: &str) -> Arc<super::super::workers::ReadySlot> {
+    Arc::new(super::super::workers::ReadySlot {
+        worker: super::super::Worker::Cluster,
+        id: id.to_owned(),
+        since: Some(1),
+        proxy_id: None,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn hardware_reports_do_not_raise_key_limits_or_preempt_inflight_requests() {
+    let id = "slot9931";
+    let target = sample_target(id);
+    observe(&target, 12, Instant::now());
+    assert!(!QUEUES.lock().contains_key(id));
+    let active = turn(id, 2, None).await.unwrap();
+    let before = Instant::now();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    observe(&target, 12, Instant::now());
+    observe(&target, 1, before);
+    assert_eq!(snapshot(id, 2, None).await["limit"], 2);
+    let mut group = Vec::new();
+    for _ in 0..11 {
+        group.push(turn(id, 0, None).await.unwrap());
+    }
+    let mut waiting = Box::pin(turn(id, 0, None));
+    assert!(poll!(&mut waiting).is_pending());
+    observe(&target, 1, Instant::now());
+    assert_eq!(snapshot(id, 0, None).await["running"], 12);
+    drop(group);
+    assert!(poll!(&mut waiting).is_pending());
+    drop(active);
+    let last = waiting.await.unwrap();
+    assert_eq!(snapshot(id, 0, None).await["limit"], 1);
+    drop(target);
+    assert_eq!(snapshot(id, 0, None).await["limit"], GUEST_LIMIT);
+    drop(last);
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_lived_capacity_can_wake_the_existing_fifo_in_either_direction() {
+    let id = "slot9932";
+    let first = turn(id, 0, None).await.unwrap();
+    let target = sample_target(id);
+    observe(&target, 1, Instant::now());
+    tokio::time::advance(RESOURCE_TTL - Duration::from_secs(1)).await;
+    let second = turn(id, 0, None).await.unwrap();
+    assert_eq!(snapshot(id, 0, None).await["guest_measured"], 0);
+    observe(&target, 2, Instant::now());
+    let mut wake = Box::pin(turn(id, 0, None));
+    assert!(poll!(&mut wake).is_pending());
+    observe(&target, 5, Instant::now());
+    let third = wake.await.unwrap();
+    assert_eq!(snapshot(id, 0, None).await["running"], 3);
+    assert_eq!(snapshot(id, 0, None).await["limit"], 5);
+    drop((first, second, third));
 }

@@ -100,13 +100,16 @@ test('installation payload verifies and stages without cc-node', (t) => {
   }
   const fixtureManifest = path.join(dest, 'payload.json')
   fs.writeFileSync(fixtureManifest, JSON.stringify(manifest))
+  // This core/OS fixture deliberately omits both licensed CRAG packages.
+  // Select the same staging target even on Linux ARM64, where the native
+  // package is mandatory and its absence is tested separately above.
+  const fixtureArgs = [
+    path.join(root, 'scripts/fetch-payload.mjs'),
+    '--manifest', fixtureManifest, '--dest', dest, '--crag-arch', 'amd64',
+  ]
   const stage = path.join(dest, 'dist')
   for (const args of [['--check'], ['--stage', stage]]) {
-    const result = spawnSync(
-      process.execPath,
-      [path.join(root, 'scripts/fetch-payload.mjs'), '--manifest', fixtureManifest, '--dest', dest, ...args],
-      { encoding: 'utf8' },
-    )
+    const result = spawnSync(process.execPath, [...fixtureArgs, ...args], { encoding: 'utf8' })
     assert.equal(result.status, 0, result.stderr)
   }
   assert.equal(fs.existsSync(path.join(stage, 'cc-node')), false)
@@ -122,22 +125,14 @@ test('installation payload verifies and stages without cc-node', (t) => {
 
     const osDir = path.join(dest, manifest.crag_debian13_release.dest_dir || 'share/os/crag-debian13')
     fs.rmSync(osDir, { recursive: true, force: true })
-    const withoutSkip = spawnSync(
-      process.execPath,
-      [path.join(root, 'scripts/fetch-payload.mjs'), '--manifest', fixtureManifest, '--dest', dest, '--check'],
-      { encoding: 'utf8' },
-    )
+    const withoutSkip = spawnSync(process.execPath, [...fixtureArgs, '--check'], { encoding: 'utf8' })
     assert.notEqual(withoutSkip.status, 0)
     const stageCoreOnly = path.join(dest, 'dist-core-only')
     for (const args of [
       ['--check', '--skip-os'],
       ['--stage', stageCoreOnly, '--skip-os'],
     ]) {
-      const result = spawnSync(
-        process.execPath,
-        [path.join(root, 'scripts/fetch-payload.mjs'), '--manifest', fixtureManifest, '--dest', dest, ...args],
-        { encoding: 'utf8' },
-      )
+      const result = spawnSync(process.execPath, [...fixtureArgs, ...args], { encoding: 'utf8' })
       assert.equal(result.status, 0, result.stderr)
     }
     assert.equal(fs.existsSync(path.join(stageCoreOnly, 'cli-node')), true)

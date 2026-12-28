@@ -12,6 +12,18 @@ import { toast } from 'sonner'
 import { parseSlotCode } from '@/lib/vm-name'
 import { logSlotSource } from '@/features/vm/slot-route'
 
+/** 原生槽只记标准价。只要有实扣值（包括 0）就仍走原账单逻辑。 */
+export function hasTerminalQuote(row: UsageLogRow): boolean {
+  return (
+    row.via === 'terminal' &&
+    row.actualCostUsd == null &&
+    !row.costBreakdown?.imageBilling &&
+    row.costUsd != null &&
+    Number.isFinite(row.costUsd) &&
+    row.costUsd >= 0
+  )
+}
+
 export async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text)
@@ -858,6 +870,10 @@ const VIA_LABELS: Record<string, string> = {
   gemini_api_key: 'Gemini API Key (gemini_api_key)',
   'codex-search': 'Codex 搜索 (codex-search)',
   'codex-images': 'Codex 图像 (codex-images)',
+  'codex-video': 'Codex 视频 (codex-video)',
+  'codex-sound': 'Codex 声音 (codex-sound)',
+  'codex-files': 'Codex 文件 (codex-files)',
+  'codex-live': 'Codex 语音通话 (codex-live)',
   jev: '风控审核 (jev)',
   'hard-regex': '硬规则拦截 (hard-regex)',
   'refusal-guard': '拒答守护 (refusal-guard)',

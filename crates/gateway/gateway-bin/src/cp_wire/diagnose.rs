@@ -12,7 +12,6 @@ use crate::cp_wire::slots::{HostEgress, SlotPlane};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use vm2_proxyprobe::probe::EgressHelper as _;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
@@ -28,7 +27,7 @@ pub struct Facts {
     /// The exit's helper (`egressListening(projectRoot, proxy.id)`: `{ ok, reason, pending }`), or
     /// the local row's masquerade network (`localEgressStatus(proxy)`: `{ ok }` / null).
     pub egress: Value,
-    /// File name of the resolved exit helper program (`kin-proxy`, or Go `kin-egress`).
+    /// File name of the resolved exit helper program (`kin-proxy`, or a custom program).
     pub egress_bin: String,
     /// `inspectSlotContainer(vm)` (`{ exists, running, restarting, restart_count, status,
     /// exit_code, oom_killed, error, finished_at, log_tail }`).
@@ -1001,6 +1000,7 @@ async fn check_local_egress_helper(
     project_root: &str,
     proxy: &Value,
     ipv6_enabled: bool,
+    procs: Option<&vm2_hostports::egress::SystemHostProcs>,
 ) -> Value {
     let JsValue::Object(row) = from_serde(proxy) else {
         return json!({ "ok": false, "reason": "not_running" });
@@ -1010,7 +1010,7 @@ async fn check_local_egress_helper(
         ipv6: Arc::new(move || ipv6_enabled),
         runner,
     };
-    let out = check.check(&row).await;
+    let out = check.check_with_host_procs(&row, procs).await;
     if out.ok {
         json!({ "ok": true })
     } else {
@@ -1205,6 +1205,7 @@ pub async fn diagnose_slot(
                 &slots.project_root.to_string_lossy(),
                 &proxy,
                 ipv6,
+                None,
             )
             .await;
         }
@@ -1421,16 +1422,36 @@ mod tests {
     /// Compose runs each exit's helper in its own container and writes no `egress.pid`.
     #[tokio::test]
     async fn helper_container_without_pid_file_is_reported_running() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let tmp = std::env::temp_dir().join(format!("diagnose-egress-{}", std::process::id()));
+        let nonce = vm2_slot::lifecycle::power::uuid_v4();
+        let tmp = std::env::temp_dir().join(format!("diag-{}", &nonce[..12]));
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
         let root = tmp.to_string_lossy().into_owned();
         let dir = vm2_slot::naming::egress_run_dir(&root, "px-example");
         std::fs::create_dir_all(&dir).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let listen = format!(r#"{{"listen_tcp":"{}"}}"#, listener.local_addr().unwrap());
         std::fs::write(format!("{dir}/egress.json"), listen).unwrap();
 
+        // macOS has no iproute2. Report only a live fixture listener. Keep
+        // production command arguments and endpoint matching under test.
+        let install_probe = |observed: u16| {
+            let ss = tmp.join("ss");
+            let script = format!(
+                r#"#!/bin/bash
+[[ $# == 3 && $1 == -H && $2 == -ltnp && $3 == "sport = :{port}" ]] || exit 64
+if (: > /dev/tcp/127.0.0.1/{observed}) 2>/dev/null; then
+    printf 'LISTEN 0 128 127.0.0.1:{observed} 0.0.0.0:*\n'
+fi
+"#
+            );
+            std::fs::write(&ss, script).unwrap();
+            std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        install_probe(port);
         let sock = tmp.join("docker.sock");
         let docker = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
@@ -1448,16 +1469,31 @@ mod tests {
         let env = vm2_core::EnvMap::from_pairs([("VM2API_CONTAINER_NAME", "vm2api")]);
         let engine = Arc::new(vm2_slot::docker_engine::Engine::unix(&sock, ""));
         let runner = Arc::new(HostEgress::default());
-        assert!(
-            runner
-                .exec
-                .set(crate::cp_wire::egress::host_executor(&env, &tmp, engine))
-                .is_ok()
-        );
+        let mut exec = crate::cp_wire::egress::host_executor(&env, &tmp, engine);
+        Arc::get_mut(&mut exec).unwrap().procs.tool_dir = Some(tmp.clone());
+        assert!(runner.exec.set(exec.clone()).is_ok());
 
         let proxy = json!({ "id": "px-example", "url": "socks5://203.0.113.7:1080" });
-        let egress = check_local_egress_helper(runner, &root, &proxy, false).await;
+        let check =
+            || check_local_egress_helper(runner.clone(), &root, &proxy, false, Some(&exec.procs));
+        let egress = check().await;
         assert_eq!(egress, json!({ "ok": true }));
+
+        let down = json!({ "ok": false, "pending": false, "reason": "not_listening" });
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        install_probe(other.local_addr().unwrap().port());
+        assert_eq!(
+            check().await,
+            down,
+            "a different port must not establish readiness"
+        );
+        install_probe(port);
+        drop(listener);
+        assert_eq!(
+            check().await,
+            down,
+            "a running container without a listener is down"
+        );
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

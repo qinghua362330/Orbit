@@ -278,6 +278,7 @@ class Guest:
         self.live = self.folder / f"{i}.live"
         self.active = self.folder / f"{i}.active"
         self.stamp = self.folder / f"{i}.volume"
+        self.restored_disk = None
         self.cid = None
         self._relay_lock = threading.Lock()
         self._relay_check = None
@@ -369,7 +370,44 @@ class Guest:
             time.sleep(0.15)
         raise EngineError
 
+    def disk_proof(self):
+        """Read-only evidence of the original node, volume and no users."""
+        self.check_host()
+        ensure(fleet.private_text(self.stamp, max_bytes=128) == self.tag)
+        # In particular, do not treat a failed inspect as permission to create
+        # a volume. Reject remapped local drivers (NFS, bind mounts, etc).
+        details = self.engine.read(
+            "volume",
+            "inspect",
+            "--format",
+            '{{.Name}}|{{.Driver}}|{{index .Labels "orbit.owner"}}|'
+            '{{if .Options}}custom{{else}}plain{{end}}|{{.CreatedAt}}',
+            self.volume,
+        )
+        prefix = f"{self.volume}|local|{self.tag}|plain|"
+        ensure(
+            details.startswith(prefix)
+            and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+                details[len(prefix):],
+            )
+        )
+        ensure(
+            self.engine.read(
+                "ps", "--all", "--no-trunc", "--filter", f"volume={self.volume}",
+                "--format", "{{.ID}}",
+            ) == ""
+        )
+        return hashlib.sha256(
+            f"{self.node}|{self.engine_id}|{self.hardware['uuid']}|{details}".encode()
+        ).hexdigest()
+
     def ensure_volume(self):
+        if self.restored_disk is not None:
+            ensure(self.disk_proof() == self.restored_disk)
+            return
+
         def owner():
             return self.engine.read(
                 "volume",
@@ -520,12 +558,19 @@ class Guest:
                 mode,
             ]
         )
+        if self.runtime == "kvm" and self.restored_disk is not None:
+            # This is deliberately a positional argument. A runner predating
+            # this guard rejects it instead of silently cloning a new disk.
+            args.append("--existing-disk")
         return args
 
     def launch(self, mode, progress, cancel):
         progress("正在核对目标机器及槽位归属")
         self.check_host()
-        self.reap()
+        if self.restored_disk is None:
+            self.reap()
+        else:
+            ensure(self.current() is None)
         image = self.engine.image(
             self.config["images"][self.runtime], self.runtime, progress
         )
@@ -533,10 +578,16 @@ class Guest:
             raise EngineError
         self.check_host()
         progress("正在核对节点独立卷与网络")
-        self.ensure_volume()
+        if self.restored_disk is None:
+            self.ensure_volume()
         if mode != "demo":
             self.ensure_network()
         progress("正在启动 KVM 虚拟机" if self.runtime == "kvm" else "正在启动节点容器")
+        # For restored guests, leave no slow image or network setup between
+        # the final read-only disk check and docker run.
+        if self.restored_disk is not None:
+            self.ensure_volume()
+            ensure(not cancel.is_set())
         return subprocess.Popen(
             self.engine.cmd(*self.run_args(image, mode)),
             stdin=subprocess.PIPE,

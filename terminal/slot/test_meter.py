@@ -131,6 +131,58 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual({k: rows["new"][k] for k in timing}, timing)
         self.assertEqual(current.report(B)["recent"], [])
 
+    def test_cache_ttl_receipts_survive_upgrade_without_double_counting_or_new_charges(self):
+        path = self.temp_path()
+        db = self.open_db(path)
+        record(db, "old")
+        for name in ("cache_creation_5m_tokens", "cache_creation_1h_tokens", "reported_model"):
+            db._db.execute(f"ALTER TABLE usage_log DROP COLUMN {name}")
+        db.close()
+        db = self.open_db(path)
+        sample = usage()
+        sample["cache_creation"] = {
+            "ephemeral_5m_input_tokens": 4,
+            "ephemeral_1h_input_tokens": 6,
+            "secret": "irrelevant",
+        }
+        sample["reported_model"] = "claude-sonnet-5-5"
+        self.assertTrue(record(db, "both", usage=sample))
+        self.assertFalse(record(db, "both", usage=usage()))
+        self.assertTrue(record(db, "nosum", usage={
+            k: n for k, n in sample.items() if k != "cache_creation_input_tokens"
+        }))
+        report = db.report(A)
+        self.assertEqual(report["totals"]["total_tokens"], 135)
+        self.assertEqual(report["totals"]["cache_hit_rate"], 0.5)
+        recent = {r["request_id"]: r for r in report["recent"]}
+        for key in ("both", "nosum"):
+            row = recent[key]
+            self.assertEqual(row["reported_model"], "claude-sonnet-5-5")
+            self.assertEqual(row["cache_creation_5m_tokens"], 4)
+            self.assertEqual(row["cache_creation_1h_tokens"], 6)
+            self.assertEqual(row["cache_creation_input_tokens"], 10)
+            self.assertEqual(row["total_tokens"], 45)
+            self.assertFalse(row["unknown_usage"])
+        self.assertIsNone(recent["old"]["cache_creation_1h_tokens"])
+        self.assertNotIn("irrelevant", json.dumps(report))
+        self.assertEqual(db.report(B)["recent"], [])
+
+    def test_conflicting_invalid_or_missing_buckets_cannot_poison_a_receipt(self):
+        db = self.open_db()
+        for i, value in enumerate((9, -1, False, 2**63, "3", None)):
+            sample = usage()
+            sample["cache_creation"] = {
+                "ephemeral_5m_input_tokens": 2,
+                "ephemeral_1h_input_tokens": value,
+            }
+            sample["reported_model"] = "untrusted"
+            record(db, f"bad_{i}", usage=sample)
+        for row in db.report(A)["recent"]:
+            self.assertIsNone(row["cache_creation_5m_tokens"])
+            self.assertIsNone(row["cache_creation_1h_tokens"])
+            self.assertIsNone(row["reported_model"])
+            self.assertEqual(row["total_tokens"], 45)
+
     def test_rolling_health_is_independent_of_today_recent_limit_and_other_owners(self):
         db = self.open_db()
         now = 2_000_000_000

@@ -9,6 +9,7 @@
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+pub(crate) mod image_keepalive;
 mod image_only;
 pub(crate) use image_only::ImageRequest;
 mod image_params;
@@ -20,17 +21,17 @@ mod self_service;
 mod user_usage;
 
 pub(crate) use action_common::{
-    ActionAcquireSpec, action_timeouts_for_codex, build_action_acquire_request, codex_account_ref,
-    codex_billing_account_id, read_decompressed_request_parts, resolve_codex_env_generation,
+    ActionAcquireSpec, ActionBillingLogSpec, MediaBilling, action_timeouts_for_codex,
+    build_action_acquire_request, codex_account_ref, codex_billing_account_id, codex_free_plan,
+    read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
     schedule_error_to_response,
 };
 use action_common::{
-    ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
-    acquire_action_conc_and_recheck_quota, action_failure_report, build_sanitized_codex_op_headers,
-    classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
+    ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget, acquire_action_conc_and_recheck_quota,
+    action_failure_report, build_sanitized_codex_op_headers, classify_action_failed_node,
+    codex_vm_is_free_plan, codex_workspace_privacy_enabled, desensitize_action_terminal_outcome,
     header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,
     parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
-    record_action_billing_and_log,
 };
 #[cfg(test)]
 use action_common::{
@@ -45,8 +46,6 @@ use codex_ops::{
     execute_codex_account_op_with_failover,
 };
 
-#[cfg(test)]
-use image_bridge::render_image_model_stream_error;
 use image_bridge::{
     ImageBridgeRendered, images_request_from_turn, map_remote_image_materialize_error,
     materialize_images_request_body, render_image_model_answer,
@@ -58,20 +57,22 @@ pub(crate) use image_params::split_multipart_form;
 use image_params::{
     CodexImageStreamEvidence, body_has_gif_data_url, canonicalize_gemini_image_model,
     forward_codex_image_quota_headers, is_gemini_routed_image_model,
-    normalize_gemini_image_outbound_body,
+    normalize_gemini_image_outbound_body, payload_image_count,
 };
 pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 
 pub(crate) use images::handle_image_model_bridge;
 pub use images::{handle_images, prepare_image_acquire};
 
-pub(crate) use models_catalog::{claude_policy_models, image_models_response};
 use models_catalog::resolve_pool_for_models_or_usage;
 pub use models_catalog::{ModelsEndpointRoute, handle_models_route, parse_models_route};
 #[cfg(test)]
 use models_catalog::{
     build_api_endpoints_catalog, build_gpt_public_and_image_models, default_gpt_seed_models,
     model_ids_for_api_endpoint,
+};
+pub(crate) use models_catalog::{
+    claude_policy_models, image_models_response, probed_gemini_accounts,
 };
 
 pub(crate) use self_service::percent_decode;
@@ -83,9 +84,10 @@ pub use self_service::{
 use self_service::{parse_iso_timestamp, parse_query_params};
 
 pub use user_usage::handle_user_usage;
+pub(crate) use user_usage::{UsagePlatformParam, requested_usage_platform};
 #[cfg(test)]
 use user_usage::{
-    UsagePlatformParam, resolve_api_endpoint_usage_platform, resolve_usage_allowed_node_keys,
+    resolve_api_endpoint_usage_platform, resolve_usage_allowed_node_keys,
     resolve_usage_explain_pool_id, usage_candidate_families,
 };
 

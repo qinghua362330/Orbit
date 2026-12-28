@@ -1,11 +1,12 @@
 use super::ws_codec::{
-    RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES, RESPONSES_WS_REPLAY_MAX_ITEMS,
-    WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnObserver,
-    codex_upstream_transport_is_http, decode_ws_response_create_frame,
+    CodexWindow, RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES,
+    RESPONSES_WS_REPLAY_MAX_ITEMS, WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay,
+    WsTurnObserver, codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
-    ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
-    ws_http_error_to_frame, ws_previous_not_found, ws_upgrade_header_session_id,
+    ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_frame_body_session_id, ws_previous_not_found, ws_rendered_error_frame, ws_retry_after,
+    ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
@@ -31,6 +32,7 @@ use gateway_upstream::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -83,12 +85,15 @@ pub(super) fn resolve_ws_turn_replay(
         {
             return Err(ws_previous_not_found());
         }
-        if implicit.is_some() {
+        // A replacement is complete in this frame. Do not ask the global store to
+        // prepend the old turn, and record the new response as a local snapshot.
+        let replacement = implicit.is_some() && replay.is_codex_replacement(body_map);
+        if implicit.is_some() && !replacement {
             body_map.insert("previous_response_id".into(), json!(id));
         }
         return Ok(WsTurnReplayResolution {
             ws_chain_session_id: metadata.root_session_id.as_ref().map(ToString::to_string),
-            used_prev_store_fallback: true,
+            used_prev_store_fallback: !replacement,
             metadata: Some(metadata),
         });
     }
@@ -121,8 +126,11 @@ pub(super) fn remember_ws_turn_replay(
     request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     ws_chain_session_id: Option<String>,
     is_warmup: bool,
+    window: Option<CodexWindow>,
     metadata: ResponseMetadata,
 ) {
+    // Commit the window only when its response is recorded, never on a failed request.
+    replay.last_codex_window = if is_warmup { None } else { window };
     // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
     // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
     // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
@@ -144,7 +152,7 @@ pub(super) fn remember_ws_turn_replay(
     );
 }
 
-enum WsIngressAction {
+pub(super) enum WsIngressAction {
     Continue,
     InterruptActive,
     Closed,
@@ -154,7 +162,7 @@ enum WsIngressAction {
     clippy::too_many_arguments,
     reason = "WS ingress handler coordinates socket, queue, limits, and active turn state"
 )]
-async fn handle_ws_incoming_message(
+pub(super) async fn handle_ws_incoming_message(
     socket: &mut WebSocket,
     dp: &GatewayDataPlane,
     msg: Option<Result<WsMessage, axum::Error>>,
@@ -320,6 +328,16 @@ async fn authenticate_ws_turn(
             ));
         }
     };
+    // An existing ordinary socket may not become a terminal socket after
+    // key rotation. Terminal turns have their own admission and accounting.
+    if vm2_panel::handlers::keys::is_terminal_key_id(&api_key.id) {
+        return Err((
+            403,
+            "permission_error",
+            "terminal_scope_forbidden",
+            "Reconnect with the current terminal key".to_owned(),
+        ));
+    }
     if !super::authorize_key_operation(&api_key, super::KeyOperation::Other) {
         return Err((
             403,
@@ -462,8 +480,7 @@ pub(super) async fn handle_responses_websocket(
     let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
         &dp.fleet_store.routing().raw,
         max_body_bytes,
-    )
-    .max(max_body_bytes);
+    );
 
     ws.max_frame_size(ws_frame_limit)
         .max_message_size(ws_frame_limit)
@@ -476,7 +493,7 @@ pub(super) async fn handle_responses_websocket(
                 raw_token,
                 rate_limiter,
                 max_body_bytes,
-                inflight,
+                Arc::new(inflight),
             )
             .await;
         })
@@ -494,7 +511,7 @@ async fn run_responses_ws_session(
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
     max_body_bytes: usize,
-    _inflight: InflightGuard,
+    inflight: Arc<dyn std::any::Any + Send + Sync>,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -582,24 +599,38 @@ async fn run_responses_ws_session(
         };
 
         let is_warmup = is_ws_protocol_warmup(&body_map);
-        if is_warmup && codex_upstream_transport_is_http(&routing_snap.raw) {
-            let err_frame = ws_error_frame(
-                400,
-                "invalid_request_error",
-                "unsupported_prewarm",
-                "generate=false warmup requires upstream WebSocket",
-                None,
-                None,
-                None,
+        if is_warmup {
+            let warmup_vendor = gateway_upstream::request_vendor(
+                &InboundEndpointKind::OpenAiResponsesWs,
+                body_map
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                &live_key,
+                dp.fleet_store.as_ref(),
             );
-            if socket
-                .send(WsMessage::Text(err_frame.into()))
-                .await
-                .is_err()
-            {
-                break;
+            let warmup_routing = dp
+                .fleet_store
+                .routing_for_vendor(routing_snap.clone(), warmup_vendor);
+            if codex_upstream_transport_is_http(&warmup_routing.raw) {
+                let err_frame = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "unsupported_prewarm",
+                    "generate=false warmup requires upstream WebSocket",
+                    None,
+                    None,
+                    None,
+                );
+                if socket
+                    .send(WsMessage::Text(err_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
 
         let WsTurnReplayResolution {
@@ -657,6 +688,7 @@ async fn run_responses_ws_session(
             .get("input")
             .cloned()
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let turn_window = CodexWindow::from_frame(&body_map);
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
         let vendor = gateway_upstream::request_vendor(
@@ -669,7 +701,7 @@ async fn run_responses_ws_session(
             dp.fleet_store.as_ref(),
         );
         let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, vendor);
-        if routing_snap.raw.pointer("/websocket/enabled") == Some(&serde_json::Value::Bool(false)) {
+        if !is_responses_websocket_enabled(&routing_snap.raw) {
             let frame = ws_error_frame(
                 403,
                 "permission_error",
@@ -789,6 +821,7 @@ async fn run_responses_ws_session(
                 turn_request_defaults,
                 ws_chain_session_id,
                 true,
+                turn_window,
                 metadata,
             );
             let mut send_failed = false;
@@ -849,9 +882,25 @@ async fn run_responses_ws_session(
             device_id: device_id.clone(),
         };
 
+        let ws_ping_ms = gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
+        let mut ws_ping_interval = (ws_ping_ms > 0).then(|| {
+            let period = std::time::Duration::from_millis(ws_ping_ms);
+            let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv
+        });
+
         let mut exec_fut = Box::pin(
             dp.failover
-                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
+                // The turn may outlive this session: a stop waits for its settlement too.
+                .execute_unified_with_replay(
+                    u_ctx,
+                    None,
+                    None,
+                    Some(Arc::clone(&inflight)),
+                    None,
+                    metadata,
+                ),
         );
         let mut client_closed = false;
         let mut turn_cancelled = false;
@@ -882,6 +931,19 @@ async fn run_responses_ws_session(
                 }
                 res = &mut exec_fut => {
                     break Some(res);
+                }
+                _ = async {
+                    match ws_ping_interval.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if socket.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                        client_closed = true;
+                        break None;
+                    }
                 }
             }
         };
@@ -994,6 +1056,19 @@ async fn run_responses_ws_session(
                                 break;
                             }
                         }
+                        _ = async {
+                            match ws_ping_interval.as_mut() {
+                                Some(iv) => {
+                                    iv.tick().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if socket.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                                stream_closed = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 // Wake tx.closed() in the pump before any further await.
@@ -1031,6 +1106,7 @@ async fn run_responses_ws_session(
                             turn_request_defaults,
                             ws_chain_session_id,
                             false,
+                            turn_window,
                             stream_resp.response_metadata,
                         );
                     }
@@ -1038,8 +1114,7 @@ async fn run_responses_ws_session(
             }
             Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
                 drop(conc_permit);
-                let err_frame =
-                    ws_http_error_to_frame(rendered.status.as_u16(), &rendered.body).to_string();
+                let err_frame = ws_rendered_error_frame(&rendered).to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await
@@ -1062,7 +1137,7 @@ async fn run_responses_ws_session(
                 );
                 let err_frame =
                     if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
-                        ws_error_frame(
+                        let mut frame = ws_error_frame_value(
                             429,
                             "rate_limit_error",
                             "pool_overloaded",
@@ -1070,7 +1145,9 @@ async fn run_responses_ws_session(
                             None,
                             Some(json!({ "retry_after_sec": sec })),
                             None,
-                        )
+                        );
+                        ws_retry_after(&mut frame, Some(sec));
+                        frame.to_string()
                     } else {
                         let (status, err_type, code_str) = if is_model_unsupported {
                             (404u16, "invalid_request_error", "model_not_found")
@@ -1084,10 +1161,9 @@ async fn run_responses_ws_session(
                             };
                             (st, ty, sched_err.code().as_str())
                         };
-                        let details = sched_err
-                            .retry_after_sec()
-                            .map(|sec| json!({ "retry_after_sec": sec }));
-                        ws_error_frame(
+                        let retry = sched_err.retry_after_sec();
+                        let details = retry.map(|sec| json!({ "retry_after_sec": sec }));
+                        let mut frame = ws_error_frame_value(
                             status,
                             err_type,
                             code_str,
@@ -1095,9 +1171,10 @@ async fn run_responses_ws_session(
                             None,
                             details,
                             None,
-                        )
-                    }
-                    .to_string();
+                        );
+                        ws_retry_after(&mut frame, retry);
+                        frame.to_string()
+                    };
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await

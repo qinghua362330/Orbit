@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 import gateway
 import quota
+import resident
 from runtime import Failure, Slot
 from test_quota import Cli, reply
 
@@ -411,6 +412,113 @@ class ScheduledQuotaTests(SyntheticProfile):
 
     def fetch(self, body=SCHEDULED):
         return self.srv.admin_request("/v1/quota", body)
+
+    def capacity(self):
+        return self.srv.admin_request("/v1/capacity")
+
+    def test_capacity_is_read_only_and_plan_ttl_cannot_be_extended_by_reads(self):
+        self.srv.pool = resident.ResidentPool()
+        self.srv.pool.resources = 12
+        self.srv.pool.check_memory(8000)
+        empty = self.capacity()
+        self.assertEqual(empty["max_turns"], 4)
+        self.assertEqual(empty["plan"], {"status": "unknown"})
+        self.auth.assert_not_called()
+        self.auth.return_value = SIGNED_IN | {
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x",
+            "email": "not-visible@example.invalid",
+            "unrelated": "not-visible",
+        }
+        plan = self.srv.admin_request("/v1/subscription")
+        self.assertEqual(plan["rate_limit_tier"], "default_claude_max_20x")
+        self.auth.assert_called_once()
+        windows = self.srv.quota.refresh(active)
+        with (
+            patch(
+                "quota.subscription_version",
+                side_effect=AssertionError("no profile inspection"),
+            ),
+            patch.object(Path, "lstat", side_effect=AssertionError("no profile stat")),
+            patch("os.open", side_effect=AssertionError("no I/O")),
+            patch.object(
+                self.srv.login, "subscription", side_effect=AssertionError("no CLI")
+            ),
+        ):
+            for when in (10, 75, 309):
+                self.clock.return_value = when
+                current = self.capacity()
+                self.assertEqual(
+                    current, {"plan": plan, "quota": windows, "max_turns": 12}
+                )
+                self.assertNotIn("not-visible", json.dumps(current))
+                current["plan"].clear()
+                current["quota"]["five_hour"] = None
+            self.clock.return_value = 310
+            self.assertEqual(
+                self.capacity(),
+                {"plan": {"status": "unknown"}, "quota": windows, "max_turns": 4},
+            )
+        self.auth.assert_called_once()
+        self.probe.assert_not_called()
+
+    def test_capacity_falls_back_on_login_change_and_does_not_block_for_login(self):
+        self.auth.return_value = SIGNED_IN | {"subscriptionType": "pro"}
+        self.srv.admin_request("/v1/subscription")
+        self.srv.quota.refresh(active)
+        self.assertEqual(self.capacity()["plan"]["subscription_type"], "pro")
+        with patch.object(self.srv.login, "current", object()):
+            sample = self.capacity()
+            self.assertEqual(sample["plan"], {"status": "busy"})
+            self.assertIsNone(sample["quota"]["five_hour"])
+        with self.srv.login.lock:
+            result = []
+            reader = threading.Thread(target=lambda: result.append(self.capacity()))
+            reader.start()
+            reader.join(1)
+            self.assertFalse(reader.is_alive())
+            self.assertEqual(result[0]["plan"], {"status": "busy"})
+        with self.srv.quota._lock:
+            self.assertEqual(self.capacity()["plan"], {"status": "busy"})
+        self.replace_profile()
+        self.assertEqual(self.fetch(None)["status"], "empty")
+        self.assertEqual(self.capacity()["plan"], {"status": "unknown"})
+        self.srv.admin_request("/v1/subscription")
+        self.srv.quota.refresh(active)
+        self.srv.login._plan_epoch += 1
+        self.assertEqual(self.capacity()["plan"], {"status": "unknown"})
+        self.assertIsNone(self.capacity()["quota"]["five_hour"])
+        self.auth.return_value = {"loggedIn": False}
+        self.assertEqual(self.fetch()["status"], "signed_out")
+        self.assertEqual(self.capacity()["plan"], {"status": "signed_out"})
+
+    def test_capacity_reuses_existing_authorized_status_without_credential_read(self):
+        self.auth.return_value = SIGNED_IN | {
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_5x",
+        }
+        with patch(
+            "quota._local_plan", side_effect=AssertionError("no credential read")
+        ):
+            self.fetch()
+            self.assertEqual(
+                self.capacity()["plan"]["rate_limit_tier"], "default_claude_max_5x"
+            )
+            self.auth.return_value = SIGNED_IN | {"subscriptionType": "max"}
+            self.clock.return_value = 210
+            self.fetch()
+            self.assertEqual(
+                self.capacity()["plan"]["rate_limit_tier"], "default_claude_max_5x"
+            )
+            self.clock.return_value = 310
+            self.assertEqual(self.capacity()["plan"], {"status": "unknown"})
+            self.fetch()
+            self.assertEqual(
+                self.capacity()["plan"], {"status": "ok", "subscription_type": "max"}
+            )
+            self.assertLessEqual(self.capacity()["max_turns"], 4)
+        self.assertEqual(self.auth.call_count, 3)
+        self.assertEqual(self.probe.call_count, 3)
 
     def test_schedule_is_a_strict_managed_control_and_uses_one_login_check(self):
         for body in (

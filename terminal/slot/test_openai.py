@@ -251,7 +251,9 @@ class ProtocolTests(unittest.TestCase):
         chat = Adapter(CHAT, {"messages": [USER]})
         chunks = [data for e in source for name, data in chat.events(e)]
         self.assertEqual(chunks[2]["choices"][0]["delta"]["tool_calls"][0]["index"], 0)
-        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(chunks[-3]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(chunks[-2]["choices"], [])
+        self.assertIn("usage", chunks[-2])
         self.assertEqual(chunks[-1], "[DONE]")
 
 
@@ -307,6 +309,47 @@ def _tool_results(path):
 
 
 class ExtendedProtocolTests(unittest.TestCase):
+    def test_vm2api_chat_has_one_usage_chunk_after_finish_before_done(self):
+        for options in ({}, {"include_usage": True}, {"include_usage": False}):
+            with self.subTest(options=options):
+                req = {"messages": [USER]}
+                if options:
+                    req["stream_options"] = options
+                stream = _stream(CHAT, req, [{"type": "text", "text": "ok"}])
+                self.assertEqual(stream[-1], "[DONE]")
+                self.assertEqual(stream[-3]["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(stream[-2]["choices"], [])
+                self.assertEqual(stream[-2]["usage"]["completion_tokens"], 4)
+                self.assertEqual(
+                    stream[-2]["usage"]["prompt_tokens_details"], {"cached_tokens": 5}
+                )
+                uncached = Adapter(CHAT, req).response({"content": []})["usage"]
+                self.assertNotIn("prompt_tokens_details", uncached)
+                for frame in stream[:-2]:
+                    self.assertNotIn("usage", frame)
+                    self.assertNotIn("logprobs", frame["choices"][0])
+                    self.assertEqual(frame["id"], stream[-2]["id"])
+
+    def test_responses_text_wire_and_nondefault_options(self):
+        simple = {"input": "hi"}
+        events = _stream(RESPONSES, simple, [{"type": "text", "text": "hello"}])
+        fields = {"object", "id", "status", "output", "model", "created_at"}
+        self.assertEqual(set(events[0]["response"]), fields)
+        self.assertEqual(set(events[-1]["response"]), fields | {"usage"})
+        self.assertEqual(
+            events[-1]["response"]["usage"]["input_tokens_details"],
+            {"cached_tokens": 5},
+        )
+        explicit = {
+            "instructions": "Test",
+            "metadata": {"scope": "local"},
+            "max_output_tokens": 32,
+            "store": False,
+            "parallel_tool_calls": False,
+        }
+        response = Adapter(RESPONSES, {**simple, **explicit}).response({"content": []})
+        self.assertEqual({name: response[name] for name in explicit}, explicit)
+
     def test_adjacent_user_messages_reach_the_shared_explicit_session_guard(self):
         for path, key in ((CHAT, "messages"), (RESPONSES, "input")):
             with self.subTest(path=path):
@@ -535,6 +578,84 @@ class ExtendedProtocolTests(unittest.TestCase):
             [blocks[1]],
         )
 
+    def test_text_tool_results_keep_line_boundaries_and_empty_blocks(self):
+        for path, key, field in (
+            (CHAT, "messages", "content"),
+            (RESPONSES, "input", "output"),
+        ):
+            result = _tool_results(path)[0]
+            for source, expected in (
+                ("one\ntwo", "one\ntwo"),
+                ([], ""),
+                ([{"type": "text", "text": ""}], ""),
+                ([{"type": "text", "text": t} for t in ("one", "two")], "one\ntwo"),
+                (
+                    [
+                        {"type": "input_text", "text": ""},
+                        {"type": "output_text", "text": "one\n"},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": "三"},
+                        {"type": "text", "text": ""},
+                    ],
+                    "\none\n\n\n三\n",
+                ),
+                (["one", {"text": ""}, {"type": "", "text": "三"}], "one\n\n三"),
+            ):
+                with self.subTest(path=path, source=source):
+                    reply = {**result, field: source, "is_error": True}
+                    req = MessagesRequest(Adapter(path, {key: [reply]}).body)
+                    self.assertEqual(
+                        req.results["toolu_x"],
+                        {
+                            "content": [{"type": "text", "text": expected}],
+                            "isError": True,
+                        },
+                    )
+                    self.assertEqual(req.messages[0]["content"][0]["content"], expected)
+
+            for invalid in (
+                {"type": "text", "text": None},
+                {"type": "text", "text": "", "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_reference", "text": "ignored"},
+            ):
+                with (
+                    self.subTest(path=path, invalid=invalid),
+                    self.assertRaises(ValueError),
+                ):
+                    Adapter(path, {key: [{**result, field: [invalid]}]})
+
+    def test_tool_history_matches_joined_lines_but_not_flattened_text(self):
+        for path, key, field, tools in (
+            (CHAT, "messages", "content", TOOLS_CHAT),
+            (RESPONSES, "input", "output", TOOLS_RESPONSES),
+        ):
+            result = _tool_results(path)[0]
+            call = {
+                "type": "tool_use",
+                "id": "toolu_x",
+                "name": "get_order",
+                "input": {"id": "42"},
+            }
+            body = {key: [USER], "tools": tools}
+            response = Adapter(path, body).response(
+                {"content": [call], "stop_reason": "tool_use"}
+            )
+            echo = (
+                [response["choices"][0]["message"]]
+                if path == CHAT
+                else response["output"]
+            )
+            lines = [{"type": "text", "text": t} for t in ("one", "", "two")]
+            histories = []
+            for value in (lines, "one\n\ntwo", "onetwo"):
+                prior = [USER, *echo, {**result, field: value}]
+                turns = [*prior, {"role": "assistant", "content": "done"}, USER]
+                adapter = Adapter(path, {**body, key: turns})
+                req = MessagesRequest(adapter.body, per_turn_system=True)
+                histories.append(req.messages)
+            self.assertEqual(histories[0], histories[1])
+            self.assertNotEqual(histories[0], histories[2])
+
     def test_tool_results_preserve_text_and_inline_images(self):
         img = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
         chat = {
@@ -752,7 +873,9 @@ class ExtendedProtocolTests(unittest.TestCase):
         self.assertEqual(reply["tool_calls"][0]["id"], "toolu_abc")
         stream = _stream(CHAT, chat, blocks, "tool_use")
         self.assertNotIn("Looking up", json.dumps(stream))
-        self.assertEqual(stream[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(stream[-3]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(stream[-2]["choices"], [])
+        self.assertIn("usage", stream[-2])
         # The next turn can still be linked by its publicly visible call.
         history = [
             USER,
@@ -803,7 +926,7 @@ class ExtendedProtocolTests(unittest.TestCase):
         self.assertIsNone(reply["message"]["content"])
         self.assertEqual(reply["message"]["refusal"], blocks[0]["text"])
         chunks = _stream(CHAT, body, blocks, "refusal")
-        deltas = [c["choices"][0]["delta"] for c in chunks[:-1]]
+        deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
         self.assertFalse(any("content" in d for d in deltas))
         self.assertEqual(
             "".join(d.get("refusal", "") for d in deltas), blocks[0]["text"]
@@ -1028,10 +1151,24 @@ class ExtendedProtocolTests(unittest.TestCase):
             item = {"type": "additional_tools", **fields}
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 Adapter(RESPONSES, {"input": [USER, item], "tools": [tool]})
-        catalog = [{**tool, "name": f"read_{i}"} for i in range(64)]
+        catalog = [{**tool, "name": f"read_{i}"} for i in range(256)]
         item = {"type": "additional_tools", "tool": tool}
-        with self.assertRaisesRegex(ValueError, "limit 64"):
+        accepted = Adapter(RESPONSES, {"input": [USER, item], "tools": catalog[:255]})
+        self.assertEqual(len(accepted.body["tools"]), 256)
+        with self.assertRaisesRegex(ValueError, "limit 256"):
             Adapter(RESPONSES, {"input": [USER, item], "tools": catalog})
+        group = {"type": "namespace", "name": "group", "tools": catalog}
+        accepted = Adapter(RESPONSES, {"input": "ok", "tools": [group]})
+        self.assertEqual(len(accepted.body["tools"]), 256)
+        with self.assertRaisesRegex(ValueError, "limit 256"):
+            Adapter(RESPONSES, {"input": "ok", "tools": [tool, group]})
+        legacy = [{"name": f["name"], "parameters": f["parameters"]} for f in catalog]
+        accepted = Adapter(CHAT, {"messages": [USER], "functions": legacy})
+        self.assertEqual(len(accepted.body["tools"]), 256)
+        with self.assertRaisesRegex(ValueError, "256 distinct"):
+            Adapter(
+                CHAT, {"messages": [USER], "functions": [*legacy, {"name": "extra"}]}
+            )
         with self.assertRaisesRegex(ValueError, "additional_tools"):
             Adapter(CHAT, {"messages": [USER, item]})
         with self.assertRaisesRegex(ValueError, "Duplicate function"):
@@ -1315,7 +1452,7 @@ class ExtendedProtocolTests(unittest.TestCase):
                 )
             if blocks:
                 parts = [
-                    call["function"]["arguments"]
+                    call["function"].get("arguments", "")
                     for c in chunks[:-2]
                     for call in c["choices"][0]["delta"].get("tool_calls", [])
                 ]
@@ -1324,9 +1461,10 @@ class ExtendedProtocolTests(unittest.TestCase):
             final = _stream(RESPONSES, resp, blocks, reason)[-1]["response"]
             reply = Adapter(RESPONSES, resp).response(msg)
             self.assertEqual(final["usage"], reply["usage"])
-            self.assertEqual(
-                final["incomplete_details"], {"reason": detail} if detail else None
-            )
+            if detail:
+                self.assertEqual(final["incomplete_details"], {"reason": detail})
+            else:
+                self.assertNotIn("incomplete_details", final)
             self.assertEqual(final["status"], reply["status"])
 
 
@@ -1502,7 +1640,7 @@ class WebProtocolTests(unittest.TestCase):
         chunks = _stream(CHAT, opts, blocks)
         refs = [
             b
-            for c in chunks[:-1]
+            for c in chunks[:-2]
             for b in c["choices"][0]["delta"].get("annotations", [])
         ]
         self.assertEqual(refs, message["annotations"])
@@ -1583,7 +1721,7 @@ class OpenAIIntegrationTests(unittest.TestCase):
 
     def test_bad_effort_is_rejected_before_launch(self):
         with patch("runtime.Terminal") as launch:
-            for value in ("minimal", "none", "", 1, True, [], {}):
+            for value in ("minimal", "unknown", "", 1, True, [], {}):
                 with self.subTest(value=value):
                     error = self.post(
                         CHAT, expected=400, messages=[USER], reasoning_effort=value
@@ -1648,14 +1786,17 @@ class OpenAIIntegrationTests(unittest.TestCase):
     def test_chat_tool_stream_and_reply(self):
         chunks = self.post(CHAT, messages=[USER], tools=TOOLS_CHAT, stream=True)
         self.assertEqual(chunks[-1], "[DONE]")
-        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(chunks[-3]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(chunks[-2]["choices"], [])
+        self.assertIn("usage", chunks[-2])
         deltas = [
             call
-            for chunk in chunks[:-1]
+            for chunk in chunks[:-2]
             for call in chunk["choices"][0]["delta"].get("tool_calls", [])
         ]
         self.assertEqual(deltas[0]["function"]["name"], FUNCTION["name"])
-        args = "".join(d["function"]["arguments"] for d in deltas)
+        self.assertNotIn("arguments", deltas[0]["function"])
+        args = "".join(d["function"]["arguments"] for d in deltas[1:])
         self.assertEqual(json.loads(args), {"id": "42"})
         call = {
             "type": "function",

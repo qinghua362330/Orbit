@@ -3,12 +3,14 @@
 import argparse
 import contextlib
 import getpass
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import sys
 import threading
@@ -18,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+import admission
 import privacy
 import quota
 import resident
@@ -33,12 +36,15 @@ from proxyenv import write as write_proxy
 from runtime import Failure, Slot
 from schema import (
     DEEPSEEK_MODEL,
+    INFERENCE_PATHS,
     MODELS,
     THOUGHT_BLOCKS,
     Request,
     alma_context,
     check,
     digest,
+    import_seed,
+    json_chunks,
     normalize,
     plain_conversation,
     validate_import,
@@ -46,7 +52,13 @@ from schema import (
 from turn_options import OPTIONS
 
 MAX_SESSIONS = 128
-ADMIN_CONTROLS = frozenset({"/v1/telemetry", "/v1/quota", "/v1/subscription"})
+MAX_RESPONSE_CATALOG = 2 * 1024 * 1024
+MAX_RESPONSE_CATALOGS = 32
+MAX_RESPONSE_CATALOG_BYTES = 8 * 1024 * 1024
+PUBLIC_TOOL_ID = re.compile(r"toolu_[a-f0-9]{32}")
+ADMIN_CONTROLS = frozenset(
+    {"/v1/telemetry", "/v1/quota", "/v1/subscription", "/v1/capacity", "/v1/dispatch"}
+)
 # Smaller single-model and non-persistent fixtures keep the legacy budget.
 STANDBY_TARGET = 2
 
@@ -87,6 +99,32 @@ def selectors(headers, owner):
     return None, digest(["slot-affinity-v1", owner, next(iter(values.values()))])
 
 
+def _message_digest(previous, message):
+    # Match schema.digest byte-for-byte. Only a bounded, single text block
+    # uses the one-shot encoder. Large or structured blocks stay streaming.
+    blocks = message["content"]
+    if (
+        len(blocks) == 1
+        and blocks[0].get("type") == "text"
+        and isinstance(blocks[0].get("text"), str)
+        and len(blocks[0]["text"]) <= 4096
+        and blocks[0].keys() == {"type", "text"}
+        and message.keys() == {"role", "content"}
+        and message["role"] in ("user", "assistant")
+        and isinstance(previous, str)
+        and len(previous) <= 64
+    ):
+        raw = json.dumps(
+            [previous, message],
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()
+    return digest([previous, message])
+
+
 def history_key(messages, previous="", *, visible=False):
     # Rolling digest supports both full transcripts and latest response IDs,
     # without a second in-memory copy of the entire session.
@@ -105,18 +143,117 @@ def history_key(messages, previous="", *, visible=False):
                 else:
                     clean.append(v)
             m = {"role": m["role"], "content": clean}
-        previous = digest([previous, m])
+        previous = _message_digest(previous, m)
     return previous
+
+
+def _visible_key(messages, previous="", public=None):
+    if public or any(
+        b["type"] in THOUGHT_BLOCKS for m in messages for b in m["content"]
+    ):
+        return history_key(messages, public or previous, visible=True)
+    return None
 
 
 def history_keys(messages, previous="", public=None):
     """Keep the v1 digest and, only when needed, a visible-only alternative."""
-    exact = history_key(messages, previous)
-    if public or any(
-        b["type"] in THOUGHT_BLOCKS for m in messages for b in m["content"]
+    return history_key(messages, previous), _visible_key(messages, previous, public)
+
+
+def _ordered_results(message, expected):
+    """A private equality view, never a replacement for the client's content."""
+    blocks = message["content"]
+    count = len(expected)
+    if message["role"] != "user" or count < 2 or len(blocks) < count:
+        return None
+    # A reminder, image or queued question can accompany a complete batch.
+    # Only sort the leading receipts. Keep the entire tail in the digest in
+    # the exact order it arrived, never as part of a tool's returned data.
+    batch = blocks if len(blocks) == count else blocks[:count]
+    tail = blocks[count:]
+    if any(b["type"] != "tool_result" for b in batch) or any(
+        b["type"] not in ("text", "image") for b in tail
     ):
-        return exact, history_key(messages, public or previous, visible=True)
-    return exact, None
+        return None
+    ids = {b["tool_use_id"] for b in batch}
+    if (
+        len(ids) != count
+        or ids != set(expected)
+        or not all(PUBLIC_TOOL_ID.fullmatch(key) for key in ids)
+    ):
+        return None
+    ordered = sorted(batch, key=lambda b: b["tool_use_id"])
+    ordered.extend(tail)
+    return {**message, "content": ordered}
+
+
+def _ordered_history(messages):
+    # Completion order and retained client order can differ across batches.
+    # Keep assistant blocks, mixed user content and every result byte intact.
+    tail = None
+    eligible = False
+    for index in range(1, len(messages)):
+        msg, prior = messages[index], messages[index - 1]
+        if prior["role"] != "assistant" or len(msg["content"]) < 2:
+            continue
+        ids = [b["id"] for b in prior["content"] if b["type"] == "tool_use"]
+        ordered = _ordered_results(msg, ids)
+        if not ordered:
+            continue
+        eligible = True
+        if ordered != msg:
+            if tail is None:
+                start = index
+                tail = messages[start:]
+            tail[index - start] = ordered
+    if tail is None:
+        exact, visible = history_keys(messages)
+        return exact, visible, exact if eligible else None
+    # Both chains have the same v1 prefix. Hash that part just once, even
+    # when a large attachment precedes a tiny pair of reordered results.
+    shared = history_key(messages[:start])
+    exact = history_key(messages[start:], shared)
+    return exact, _visible_key(messages), history_key(tail, shared)
+
+
+def _handoff_context(slot, owner, req, epoch, *, explicit):
+    # Verify the owner and settings. The caller must prove the complete
+    # batch, including any mapping back to the original IDs. _find retires
+    # expired or interrupted processes before any result can be delivered.
+    # Callers must also prove the launch profile (or a verified ToolSearch
+    # expansion) and the transcript. No alternate digest is a durable index.
+    return bool(
+        slot.owner == owner
+        and slot.path == req.path
+        and slot.scope_digest == req.scope_digest
+        and slot.tokens == req.tokens
+        and slot.login_epoch == epoch
+        and slot.phase == "waiting_tool"
+        and (slot.affinity == req.affinity or (explicit and not req.affinity))
+    )
+
+
+def _same_handoff(slot, owner, req, epoch, *, explicit):
+    return (
+        _handoff_context(slot, owner, req, epoch, explicit=explicit)
+        and slot.pending.keys() == req.results.keys()
+    )
+
+
+def _same_ordered_prefix(slot, req):
+    return bool(
+        req.ordered_prefix
+        and req.ordered_prefix in (getattr(slot, "pending_order", None) or ())
+    )
+
+
+def _matches_ordered(slot, owner, req, epoch, now, *, explicit=False):
+    return (
+        _same_ordered_prefix(slot, req)
+        and slot.profile == req.profile
+        and slot.deadline > now
+        and _same_handoff(slot, owner, req, epoch, explicit=explicit)
+    )
 
 
 def _echo_binding(req, count):
@@ -401,17 +538,14 @@ def tool_echo(messages, tools, previous="", public=None):
     return keys, explicit
 
 
-def matches_search_expansion(slot, owner, req, prefix, *, explicit=False):
+def matches_search_expansion(slot, owner, req, prefix, epoch, *, explicit=False):
     """Accept only newly discovered definitions from this exact live handoff."""
     if not (
         slot.pending_search
         and req.references
-        and req.path == slot.path == "/v1/messages"
-        and slot.owner == owner
-        and slot.phase == "waiting_tool"
-        and (slot.affinity == req.affinity or (explicit and not req.affinity))
-        and slot.pending.keys() == req.results.keys()
+        and req.path == "/v1/messages"
         and (prefix or explicit)
+        and _same_handoff(slot, owner, req, epoch, explicit=explicit)
     ):
         return False
     ids, scope, known = slot.pending_search
@@ -430,6 +564,7 @@ def matches_search_expansion(slot, owner, req, prefix, *, explicit=False):
         and (
             not prefix
             or prefix in (slot.prefix, slot.visible_prefix, slot.latest_signed_prefix)
+            or _same_ordered_prefix(slot, req)
             or (req.tool_echo and _matches_echo_digest(slot, req))
         )
     )
@@ -474,6 +609,40 @@ def _matches_echo_digest(slot, req, *, client=False):
 def input_digest(req, prefix, latest):
     # Transport options can change on a retry. Never keep an extra prompt.
     return digest([req.path, req.scope_digest, prefix, latest])
+
+
+def _response_catalog(tools):
+    """Cache only an already validated top-level Responses tool declaration."""
+    if not tools:
+        return None
+    raw = bytearray()
+    for chunk in json_chunks(tools):
+        if len(raw) + len(chunk) > MAX_RESPONSE_CATALOG:
+            return None
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+def _trim_response_catalogs(saved):
+    # Called in commit order with the registry locked. Evict only the
+    # optional hint, never the session, its ID or a pending operation.
+    left = MAX_RESPONSE_CATALOG_BYTES
+    count = MAX_RESPONSE_CATALOGS
+    for slot in reversed(saved.values()):
+        raw = getattr(slot, "response_catalog", None)
+        if raw:
+            if not count or len(raw) > left:
+                slot.response_catalog = None
+            else:
+                count -= 1
+                left -= len(raw)
+
+
+class DispatchPaused(Failure):
+    """Terminal owner has paused new API work. Existing handoffs can finish."""
+
+    def __init__(self):
+        super().__init__(403, "An administrator paused API dispatch for this slot.")
 
 
 class Gateway(ThreadingHTTPServer):
@@ -529,6 +698,8 @@ class Gateway(ThreadingHTTPServer):
             and expected_proxy is not UNMANAGED
             else None
         )
+        self.login.capacity_cache = self.passive_quota
+        self.resources_due = 0
         self.models = (DEEPSEEK_MODEL,) if deepseek_key else MODELS
         self.discovered_models = ()
         self.reaper = ThreadPoolExecutor(max_workers=2, thread_name_prefix="slot-close")
@@ -537,6 +708,8 @@ class Gateway(ThreadingHTTPServer):
         self.saved = {}
         self.running = set()
         self.archive = None
+        self.dispatch = None
+        self.seat_limit = None
         self.retiring = {}
         self.closing = False
         self.resident = None
@@ -548,6 +721,8 @@ class Gateway(ThreadingHTTPServer):
         try:
             if history_dir is not None:
                 self.archive = Archive(history_dir, self.mode)
+                if self.passive_quota is not None:
+                    self.dispatch = admission.Dispatch(self.archive.conn)
             super().__init__(("127.0.0.1", port), Handler)
         except BaseException:
             self.meter.close()
@@ -642,6 +817,113 @@ class Gateway(ThreadingHTTPServer):
                     return self.archive.lookup(owner, identity)["profile"], None
         return None
 
+    def response_catalog(self, owner, affinity, previous, metadata):
+        """A parse hint only. Claim rechecks the live response and full profile."""
+        if metadata is not None and not isinstance(metadata, dict):
+            return None
+        user = (metadata or {}).get("user_id")
+        if user is not None and (not isinstance(user, str) or len(user) > 2048):
+            return None
+        scope = digest(["slot-scope-v1", user]) if user else None
+        with self.lock:
+            matches = [
+                s
+                for s in self.saved.values()
+                if s.response_id == previous
+                and s.owner == owner
+                and s.path == "/v1/responses"
+                and s.affinity == affinity
+                and s.scope_digest == scope
+                and s.login_epoch == self.login_epoch
+            ]
+            if len(matches) == 1 and matches[0].deadline > time.monotonic():
+                return matches[0].response_catalog
+        return None
+
+    def _rekey_target(self, owner, req, identity, now):
+        """Snapshot exactly one live batch. Called with the registry locked."""
+        target = None
+        for slot in self.saved.values():
+            if (
+                (identity and slot.id != identity)
+                or not slot.pending
+                or slot.profile != req.profile
+                or slot.deadline <= now
+                or slot.pending_programs
+                or slot.pending_search
+                or not _handoff_context(
+                    slot, owner, req, self.login_epoch, explicit=bool(identity)
+                )
+            ):
+                continue
+            if target is not None or (not identity and not slot.unique_batch):
+                return None
+            target = (
+                slot.id,
+                slot.version,
+                tuple(slot.pending),
+                (slot.prefix, slot.visible_prefix, slot.latest_signed_prefix),
+            )
+        return target
+
+    def _rekey_results(self, owner, req, identity, parent):
+        """Resolve a client's complete synchronized ID replacement, never a lone result.
+
+        The original CLI call order is verified by rebuilding the exact signed
+        or visible prefix with just those IDs. No assistant input or tool output
+        is rewritten in the history used by the client on later turns.
+        """
+        if (
+            not (identity or req.affinity)
+            or len(req.messages) < 3
+            or req.references
+            or req.previous_id
+            or not 1 <= len(req.results) <= 32
+            or any(
+                PUBLIC_TOOL_ID.fullmatch(k)
+                or not re.fullmatch(r"(?:call|toolu|tool)_[A-Za-z0-9_-]{1,120}", k)
+                for k in req.results
+            )
+        ):
+            return None
+        message = req.messages[-2]
+        calls = [b for b in message["content"] if b["type"] == "tool_use"]
+        if message["role"] != "assistant" or len(calls) != len(req.results):
+            return None
+        ids = [b["id"] for b in calls]
+        if (
+            set(ids) != req.results.keys()
+            or any(
+                b["name"] not in req.tools or b["name"] == "ToolSearch" or "caller" in b
+                for b in calls
+            )
+            or any(
+                b["type"] == "tool_use" and b["id"] in req.results
+                for m in req.messages[:-2]
+                for b in m["content"]
+            )
+            or len({digest([b["name"], b["input"]]) for b in calls}) != len(ids)
+        ):
+            return None
+        with self.lock:
+            target = self._rekey_target(owner, req, identity, time.monotonic())
+        if not target:
+            return None
+        original, prefixes = target[2:]
+        if len(original) != len(ids) or not all(
+            PUBLIC_TOOL_ID.fullmatch(k) for k in original
+        ):
+            return None
+        mapping = dict(zip(ids, original, strict=True))
+        content = [
+            {**b, "id": mapping[b["id"]]} if b["type"] == "tool_use" else b
+            for b in message["content"]
+        ]
+        restored = history_key([{**message, "content": content}], parent)
+        if restored not in prefixes:
+            return None
+        return target, restored, {mapping[k]: v for k, v in req.results.items()}
+
     def _find(self, owner, req, identity, now, prefix, public, latest):
         explicit = identity is not None
         if identity and req.joined_last_user:
@@ -655,6 +937,42 @@ class Gateway(ThreadingHTTPServer):
                 len(req.messages) == 1 and not req.joined_last_user,
                 "Use only one new turn with previous_response_id",
             )
+        if (
+            not explicit
+            and not prefix
+            and not req.previous_id
+            and req.results
+            and req.affinity
+            and self.mode == "live"
+            and self.archive
+            and len(req.messages) == 1
+            and not req.prompt
+            and not req.references
+            and all(PUBLIC_TOOL_ID.fullmatch(key) for key in req.results)
+        ):
+            # A short reply carries the entire set of random public call IDs
+            # but no transcript. The label alone never selects a session.
+            # Resolve under the same lock as the one-shot delivery reservation.
+            # Never guess across a supplied history, stale process or account.
+            matches = [
+                s.id
+                for s in self.saved.values()
+                if s.pending
+                and s.pending.keys() == req.results.keys()
+                and s.owner == owner
+                and s.affinity == req.affinity
+                and s.path == req.path
+                and s.profile == req.profile
+                and s.scope_digest == req.scope_digest
+                and s.tokens == req.tokens
+                and s.phase == "waiting_tool"
+                and s.login_epoch == self.login_epoch
+                and s.deadline > now
+                and not s.pending_search
+                and not s.pending_programs
+            ]
+            if len(matches) == 1:
+                identity = matches[0]
         if not identity and (req.previous_id or prefix):
             if self.archive:
                 if latest and prefix:
@@ -662,12 +980,13 @@ class Gateway(ThreadingHTTPServer):
                         owner, input_digest(req, public or prefix, latest), req.affinity
                     )
                 identity = self.archive.seek(owner, req, prefix)
-                if not identity and req.tool_echo:
+                if not identity and (req.tool_echo or req.ordered_prefix):
                     matches = [
                         s.id
                         for s in self.saved.values()
                         if matches_tool_echo(s, owner, req)
                         or matches_tool_echo(s, owner, req, client=True)
+                        or _matches_ordered(s, owner, req, self.login_epoch, now)
                     ]
                     if len(matches) == 1:
                         identity = matches[0]
@@ -697,7 +1016,7 @@ class Gateway(ThreadingHTTPServer):
                 matches = [
                     s.id
                     for s in self.saved.values()
-                    if matches_search_expansion(s, owner, req, prefix)
+                    if matches_search_expansion(s, owner, req, prefix, self.login_epoch)
                 ]
                 if len(matches) == 1:
                     identity = matches[0]
@@ -705,12 +1024,12 @@ class Gateway(ThreadingHTTPServer):
                 if (
                     self.mode == "live"
                     and self.archive
-                    and req.path == "/v1/messages"
+                    and req.path in INFERENCE_PATHS
                     and not req.previous_id
                     and not req.results
                 ):
                     self.archive.check_import(owner, req, prefix, public or prefix)
-                    validate_import(req.messages)
+                    req.import_seed = import_seed(req.messages, req.tools)
                     req.import_history = True
                     return None, None
                 if req.results:
@@ -762,12 +1081,21 @@ class Gateway(ThreadingHTTPServer):
             latest_signed = row["latest_signed_prefix"]
         else:
             raise Failure(409, "Session expired, busy or unknown")
+        if getattr(req, "inherited_catalog", False) and (
+            not prev
+            or prev.response_id != req.previous_id
+            or prev.response_catalog is not req.response_catalog
+            or prev.login_epoch != self.login_epoch
+            or prev.affinity != req.affinity
+            or prev.scope_digest != req.scope_digest
+        ):
+            raise Failure(409, "Response context changed. Resend the original tools.")
         # The CLI receives only the newest input. A matching ID alone must
         # never import missing messages, change tools or switch protocols.
         expanded = head and (profile != req.profile or path != req.path)
         if expanded:
             if not prev or not matches_search_expansion(
-                prev, owner, req, prefix, explicit=explicit
+                prev, owner, req, prefix, self.login_epoch, explicit=explicit
             ):
                 raise Failure(409, "History or settings do not match this session")
         if prefix and prefix not in (head, visible, latest_signed):
@@ -779,8 +1107,14 @@ class Gateway(ThreadingHTTPServer):
                 return prev, row
             if prev and matches_tool_echo(prev, owner, req, client=True):
                 req.client_prefix = (prefix, public, None)
-            elif prev and (expanded or matches_tool_echo(prev, owner, req)):
-                # Only a verified schema default can amend a native handoff.
+            elif prev and (
+                expanded
+                or matches_tool_echo(prev, owner, req)
+                or _matches_ordered(
+                    prev, owner, req, self.login_epoch, now, explicit=explicit
+                )
+            ):
+                # Continue the client's verified presentation on the next turn.
                 req.echo_prefix = (prefix, public, None)
             else:
                 raise Failure(409, "History or settings do not match this session")
@@ -815,7 +1149,22 @@ class Gateway(ThreadingHTTPServer):
                 raise Failure(503, "Claude Code integrity check failed") from None
         # Hash large attachments outside the lock shared with unrelated chats.
         req.import_history = False
-        prefix, public = history_keys(req.messages[:-1])
+        rekey = None
+        req.ordered_prefix = None
+        live_batch = self.mode == "live" and self.archive and req.results
+        if live_batch and all(PUBLIC_TOOL_ID.fullmatch(k) for k in req.results):
+            if len(req.messages) >= 5:
+                prefix, public, req.ordered_prefix = _ordered_history(req.messages[:-1])
+            else:
+                prefix, public = history_keys(req.messages[:-1])
+        elif live_batch and req.path == "/v1/messages" and len(req.messages) >= 3:
+            # Both representations differ only in the last assistant turn.
+            # Do not re-encode old attachments when checking a replacement.
+            parent, visible = history_keys(req.messages[:-2])
+            prefix, public = history_keys(req.messages[-2:-1], parent, visible)
+            rekey = self._rekey_results(owner, req, identity, parent)
+        else:
+            prefix, public = history_keys(req.messages[:-1])
         req.echo_prefix = req.tool_echo = None
         req.alma = req.echo_binding = req.client_prefix = None
         req.settled_prefix = None
@@ -830,13 +1179,7 @@ class Gateway(ThreadingHTTPServer):
             req.alma = alma_context(req.messages)
             if req.alma and prefix:
                 req.echo_binding = _echo_binding(req, req.alma[1])
-        if (
-            req.results
-            and prefix
-            and self.mode == "live"
-            and self.archive
-            and req.path == "/v1/messages"
-        ):
+        if live_batch and not rekey and prefix and req.path == "/v1/messages":
             req.tool_echo = tool_echo(req.messages[:-1], req.tools)
             if not req.tool_echo and public:
                 # A signed reply can match the mixed digest without adding defaults.
@@ -845,7 +1188,7 @@ class Gateway(ThreadingHTTPServer):
         if (
             self.mode == "live"
             and self.archive
-            and req.path == "/v1/messages"
+            and req.path in INFERENCE_PATHS
             and not preparing
             and not req.results
             and (identity or prefix)
@@ -869,6 +1212,7 @@ class Gateway(ThreadingHTTPServer):
                     return None
                 now = time.monotonic()
                 req.import_history = False
+                req.import_seed = None
                 req.prompt = original_prompt
                 req.echo_prefix = req.client_prefix = req.settled_prefix = None
                 if followup:
@@ -892,6 +1236,29 @@ class Gateway(ThreadingHTTPServer):
                     req.import_history = True
                     req.prompt = req.timeout_prompt
                     prev = row = None
+                elif rekey:
+                    target, restored, _ = rekey
+                    # Recheck after hashing and after any pool wait. A match
+                    # cannot survive replacement, expiry or another claim.
+                    if target != self._rekey_target(owner, req, identity, now):
+                        raise Failure(
+                            409, "Tool handoff changed. Check the original session."
+                        )
+                    prev, row = self._find(
+                        owner, req, target[0], now, restored, None, None
+                    )
+                    if not prev:
+                        raise Failure(
+                            409, "The original tool handoff is no longer live."
+                        )
+                    # A client alias can be reused by a later call with the
+                    # very same prompt. Reserve the public presentation so a
+                    # delayed retry cannot deliver the old result there.
+                    recovery = digest(
+                        ["tool-pair-v1", req.scope_digest, public or prefix]
+                    )
+                    self.archive.check_input(owner, recovery, prev.affinity)
+                    req.echo_prefix = (prefix, public, None)
                 else:
                     prev, row = self._find(
                         owner, req, identity, now, prefix, public, latest
@@ -919,7 +1286,34 @@ class Gateway(ThreadingHTTPServer):
                         default=None,
                         key=lambda v: v.standby,
                     )
-                delivery = req.live_results
+                delivery = rekey[2] if rekey and not expired else req.live_results
+                legacy_pending = getattr(prev, "legacy_pending", None)
+                legacy_chat = getattr(req, "legacy_call_id", None)
+                if delivery and (legacy_chat or legacy_pending):
+                    # A legacy Chat client sees no random tool ID. Resolve a
+                    # single handoff only after the ordinary lookup proved
+                    # which exact, complete public transcript is being echoed.
+                    if (
+                        not legacy_chat
+                        or not legacy_pending
+                        or not prefix
+                        or prefix != prev.prefix
+                        or prev.owner != owner
+                        or prev.login_epoch != self.login_epoch
+                        or prev.profile != req.profile
+                        or prev.path != req.path
+                        or (
+                            identity != prev.id
+                            and (prev.affinity != req.affinity or prev.legacy_explicit)
+                        )
+                        or prev.scope_digest != req.scope_digest
+                        or len(prev.pending) != 1
+                        or delivery.keys() != {legacy_pending}
+                    ):
+                        raise Failure(
+                            409, "No matching pending function in this session"
+                        )
+                    delivery = {next(iter(prev.pending)): delivery[legacy_pending]}
                 if delivery.keys() != (prev.pending.keys() if prev else set()):
                     raise Failure(409, "Missing or mismatched tool results")
                 if (
@@ -935,18 +1329,90 @@ class Gateway(ThreadingHTTPServer):
                     )
                 if delivery and req.tokens != prev.tokens:
                     raise Failure(409, "Keep the same token budget for a pending tool")
-                if not delivery and not standby:
+                if delivery and prev.pending_programs:
+                    if req.container_id != prev.pending_container or (
+                        req.container_skills is not None
+                        and req.container_skills != prev.pending_skills
+                    ):
+                        raise Failure(409, "Use the original code execution container")
+                    if req.prompt or any(
+                        part["type"] != "text"
+                        for key in prev.pending_programs
+                        for part in delivery[key]["content"]
+                    ):
+                        raise Failure(
+                            400, "Programmatic tools require text results only"
+                        )
+                # Finish a verified in-flight tool handoff even when paused.
+                # A new round, prepare, timeout recovery or imported history is
+                # not such a handoff, even if the payload contains tool results.
+                if (
+                    not standby
+                    and not delivery
+                    and self.dispatch is not None
+                    and not self.dispatch.enabled
+                ):
+                    raise DispatchPaused()
+                managed = (
+                    not preparing
+                    and not standby
+                    and self.mode == "live"
+                    and self.passive_quota is not None
+                    and owner == self.resident
+                    and self.pool is not None
+                )
+                policy = getattr(req, "admission", None) if managed else None
+                snapshot = self._capacity() if managed else None
+                limit = snapshot["max_turns"] if managed else resident.TURNS
+                if (
+                    managed
+                    and policy is not None
+                    and snapshot["plan"]["status"] != "busy"
+                ):
+                    self.seat_limit = (
+                        self.login_epoch,
+                        now + 120,
+                        admission.new_limit(policy, snapshot),
+                    )
+                if policy is None:
+                    limit = min(limit, resident.TURNS)
+                elif not delivery and snapshot["plan"]["status"] == "busy":
+                    # Lock contention must not silently replace a measured
+                    # usage limit or a more restrictive tier with defaults.
+                    raise Failure(
+                        429, "Terminal status is being updated. Retry shortly."
+                    )
+                if not standby:
                     busy = [
                         s.owner
                         for s in [*self.running, *self.saved.values()]
                         if not s.standby and (s.pending or s in self.running)
                     ]
-                    if len(busy) >= 8 or busy.count(owner) >= resident.TURNS:
+                    if not delivery and (
+                        len(busy) >= max(8, limit) or busy.count(owner) >= limit
+                    ):
                         raise Failure(
                             429, "No free terminal. Finish or cancel pending calls."
                         )
-                if self.pool is None or self.pool.has_room(self.running, prev):
-                    return self._reserve(
+                if self.pool is None or self.pool.has_room(self.running, prev, limit):
+                    if managed:
+                        # Charge policy only once there is room to claim. A
+                        # draining PID can force this loop to retry admission.
+                        error = admission.admit(
+                            self,
+                            policy,
+                            snapshot,
+                            continuing=bool((prev and prev.prefix) or row is not None),
+                            delivery=bool(delivery),
+                            busy=len(busy),
+                        )
+                        if error is not None:
+                            raise Failure(429, error)
+                    if delivery and (legacy_pending or rekey):
+                        # A capacity wait repeats validation using the public
+                        # ID. Replace only after admission, under the same lock.
+                        req.results = delivery
+                    slot = self._reserve(
                         owner,
                         req,
                         now,
@@ -961,6 +1427,9 @@ class Gateway(ThreadingHTTPServer):
                         recovery,
                         request_id,
                     )
+                    if policy is not None:
+                        req.turn_limit = limit
+                    return slot
                 if standby:
                     return None
                 # No row or input has been claimed yet. Wait only for a CLI
@@ -993,6 +1462,7 @@ class Gateway(ThreadingHTTPServer):
         delivery = req.live_results
         if prev:
             slot = self.saved.pop(prev.id)
+            slot.response_catalog = None
             if slot.standby:
                 slot.name = ""
                 slot.reserved = slot.standby = False
@@ -1039,6 +1509,8 @@ class Gateway(ThreadingHTTPServer):
         slot.first_ms = None
         slot.elapsed_ms = None
         slot.meter_usage = {}
+        slot.meter_cache = {}
+        slot.meter_model = None
         slot.reused = bool(delivery)
         slot.last_request_id = request_id
         if self.archive and not preparing:
@@ -1084,6 +1556,18 @@ class Gateway(ThreadingHTTPServer):
                 if req.contract and any(b["type"] == "tool_use" for b in blocks):
                     blocks = [b for b in blocks if b["type"] == "tool_use"]
                 blocks = sorted(blocks, key=lambda b: b["type"] == "tool_use")
+            legacy_pending = None
+            if getattr(req, "legacy_call_id", None) and slot.pending:
+                calls = [b for b in blocks if b["type"] == "tool_use"]
+                if len(calls) != 1 or slot.pending.keys() != {calls[0]["id"]}:
+                    raise Failure(502, "Expected one pending legacy function")
+                # Hash only the public projection. Do not change the pending
+                # bridge, CLI ID, validated arguments, or the outgoing message.
+                legacy_pending = req.legacy_call_id
+                blocks = [
+                    dict(b, id=legacy_pending) if b["type"] == "tool_use" else b
+                    for b in blocks
+                ]
             history = [req.messages[-1]]
             if blocks and any(v["type"] != "text" or v.get("text") for v in blocks):
                 history.append(normalize({"role": "assistant", "content": blocks}))
@@ -1096,11 +1580,54 @@ class Gateway(ThreadingHTTPServer):
                 slot.visible_prefix,
                 slot.latest_signed_prefix,
             )
-            next_prefix, next_public, latest_signed = _advance(
-                history,
-                previous,
-                signed=not slot.pending and req.path == "/v1/messages",
-            )
+            # Persist a scoped digest of the input that elicited this
+            # batch, before the random tool IDs. A matching earlier batch
+            # must still count after timeout or process restart.
+            batch = None
+            if (
+                slot.pending
+                and slot.affinity
+                and self.archive
+                and self.mode == "live"
+                and req.path == "/v1/messages"
+            ):
+                before = history_keys(history[:1], *previous[:2])
+                batch = digest(
+                    [
+                        "handoff-source-v1",
+                        slot.affinity,
+                        req.scope_digest,
+                        before[1] or before[0],
+                    ]
+                )
+                next_prefix, next_public = history_keys(history[1:], *before)
+                latest_signed = None
+            else:
+                next_prefix, next_public, latest_signed = _advance(
+                    history,
+                    previous,
+                    signed=not slot.pending and req.path == "/v1/messages",
+                )
+            # Keep the v1 archive and raw CLI request unchanged. Only retain
+            # digests for a next live tool, never a second copy of the results.
+            order = None
+            if (
+                slot.pending
+                and req.live_results
+                and self.mode == "live"
+                and self.archive
+            ):
+                prior = getattr(slot, "pending_order", None)
+                if prior and req.echo_prefix and req.ordered_prefix not in prior:
+                    # A tool-default echo supersedes the previous arguments.
+                    prior = None
+                ordered = _ordered_results(history[0], req.live_results)
+                if prior or ordered:
+                    order = _advance(
+                        [ordered or history[0], history[1]],
+                        prior or previous,
+                        signed=any(b["type"] in THOUGHT_BLOCKS for b in blocks),
+                    )
             echo = None
             if slot.pending and self.mode == "live" and req.path == "/v1/messages":
                 echo = tool_echo(history, req.tools, *previous[:2])
@@ -1121,21 +1648,50 @@ class Gateway(ThreadingHTTPServer):
                 if slot.prefix and not slot.reused and not req.import_history:
                     slot.resume_count += 1
                 slot.prefix = next_prefix
+                if req.chat:
+                    slot.legacy_pending = legacy_pending
+                if legacy_pending:
+                    # Two identical legacy calls have no distinct wire IDs.
+                    # Keep the session requirement even after one is consumed,
+                    # so a retry cannot silently target its remaining sibling.
+                    # Retain only bounded digest and session IDs, never content.
+                    recent = getattr(self, "_legacy_recent", {})
+                    tag = (slot.owner, slot.profile, slot.affinity, next_prefix)
+                    previous = recent.pop(tag, None)
+                    slot.legacy_explicit = previous is not None
+                    other = self.saved.get(previous)
+                    if other and other.prefix == next_prefix:
+                        other.legacy_explicit = True
+                    recent[tag] = slot.id
+                    if len(recent) > MAX_SESSIONS:
+                        recent.pop(next(iter(recent)))
+                    self._legacy_recent = recent
                 slot.visible_prefix = next_public
                 slot.latest_signed_prefix = latest_signed
+                slot.pending_order = order
                 slot.pending_echo = echo
                 slot.pending_client = handoff
                 slot.pending_search = search
                 slot.response_id = req.response_id
+                slot.response_catalog = getattr(req, "response_catalog", None)
                 slot.turns += 1
                 slot.last_use = int(time.time() * 1000)
                 if self.archive:
-                    self.archive.write(
-                        slot, "waiting_tool" if slot.pending else "ready", echoes=echoes
+                    unique = self.archive.write(
+                        slot,
+                        "waiting_tool" if slot.pending else "ready",
+                        echoes=echoes,
+                        batch=batch,
                     )
+                    slot.unique_batch = batch if unique else None
+                    if batch and not unique:
+                        for other in self.saved.values():
+                            if getattr(other, "unique_batch", None) == batch:
+                                other.unique_batch = None
             self.running.discard(slot)
             current_epoch = slot.login_epoch == self.login_epoch
             if not current_epoch:
+                slot.response_catalog = None
                 if slot.standby:
                     # A blank process was still initializing during sign-in.
                     self._retire(slot)
@@ -1165,6 +1721,8 @@ class Gateway(ThreadingHTTPServer):
                 self.timeout_tools if slot.pending else 1800
             )
             self.saved[slot.id] = slot
+            if getattr(slot, "response_catalog", None):
+                _trim_response_catalogs(self.saved)
             self.trim_warm()
             if msg:
                 self._schedule_standby()
@@ -1181,7 +1739,11 @@ class Gateway(ThreadingHTTPServer):
             "route": slot.path,
             "request_id": request_id,
             "status": status,
-            "usage": slot.meter_usage.copy(),
+            "usage": {
+                **slot.meter_usage,
+                "cache_creation": getattr(slot, "meter_cache", {}).copy(),
+                "reported_model": getattr(slot, "meter_model", None),
+            },
             "first_ms": slot.first_ms,
             "elapsed_ms": slot.elapsed_ms,
             "reused": slot.reused,
@@ -1244,6 +1806,8 @@ class Gateway(ThreadingHTTPServer):
     def _cool_idle(self, slot):
         # A pending tool must finish on its original process. Its history and
         # session ID stay intact when the process is replaced after the turn.
+        if slot.login_epoch != self.login_epoch:
+            slot.response_catalog = None
         if not slot.pending:
             if slot.terminal and not slot.cooling:
                 slot.cooling = self._reap(slot.end_process)
@@ -1265,6 +1829,7 @@ class Gateway(ThreadingHTTPServer):
                 elif self.mode == "live":
                     self._cool_idle(slot)
                 else:
+                    slot.response_catalog = None
                     slot.login_epoch = self.login_epoch
             self.refresh_after = 0
             self._schedule_standby()
@@ -1305,6 +1870,9 @@ class Gateway(ThreadingHTTPServer):
             raise ValueError("A managed VM must have a single owner")
         if self.mode == "live" or (self.mode == "demo" and self.archive):
             self.pool = resident.ResidentPool()
+            if self.passive_quota is not None:
+                self.pool.resources = resident.resource_limit()
+                self.resources_due = time.monotonic() + 5
         self._prepare_standby(owner)
         with self.lock:
             self.resident = owner
@@ -1504,6 +2072,48 @@ class Gateway(ThreadingHTTPServer):
     def sessions(self, owner):
         return self.page(owner)["data"]
 
+    def usage_windows(self, owner):
+        """Expose only percentages for the slot owner, never refresh a plan."""
+        if self.passive_quota is None or owner != self.resident:
+            return {}
+        result = {
+            "unit": "percent_used",
+            "source": "claude-code",
+            "platform": "anthropic",
+            "five_hour": None,
+            "seven_day": None,
+        }
+        if not self.login.lock.acquire(blocking=False):
+            return result
+        try:
+            if self.login.current is not None or self.login._review:
+                return result
+            # read() compares local file metadata to invalidate a manual
+            # account switch, and checks the individual window expiry times.
+            cached = self.passive_quota.read()
+        finally:
+            self.login.lock.release()
+        if cached.get("status") != "ok" or cached.get("stale", True):
+            return result
+        for name in ("five_hour", "seven_day"):
+            window = cached.get(name)
+            if window:
+                result[name] = {
+                    "utilization": window["used_percentage"],
+                    "status": None,
+                    "resets_at": window.get("resets_at"),
+                }
+        return result
+
+    def window_reset(self):
+        # Keep statistics read-only. Never start a CLI or refresh quota here.
+        if self.passive_quota is not None:
+            with self.lock:
+                quota_view = self._capacity()["quota"]
+            if quota_view.get("status") == "ok" and not quota_view.get("stale", True):
+                return (quota_view.get("seven_day") or {}).get("resets_at")
+        return None
+
     def overview(self, owner):
         with self.lock:
             live = self._rows(owner)
@@ -1532,6 +2142,23 @@ class Gateway(ThreadingHTTPServer):
                 enabled=bool(self.archive),
             )
             result = {"sessions": list(rows.values()), "history": totals}
+            if self.dispatch is not None and owner == self.resident:
+                result["dispatch"] = self.dispatch.view()
+                limit = self.seat_limit
+                result["seats"] = {
+                    "occupied": sum(
+                        1
+                        for item in [*self.running, *self.saved.values()]
+                        if item.owner == owner
+                        and not item.standby
+                        and (item.pending or item in self.running)
+                    ),
+                    "limit": limit[2]
+                    if limit
+                    and limit[0] == self.login_epoch
+                    and limit[1] > time.monotonic()
+                    else None,
+                }
             if self.pool and owner == self.resident:
                 result["process_pool"] = {
                     "standby_target": self.pool.blanks,
@@ -1570,13 +2197,30 @@ class Gateway(ThreadingHTTPServer):
 
     def service_actions(self):
         memory = resident.available_mib() if self.pool else None
+        resources = None
+        if (
+            self.pool
+            and self.passive_quota is not None
+            and time.monotonic() >= self.resources_due
+        ):
+            resources = resident.resource_limit()
         with self.lock:
             if self.closing:
                 return
             if self.pool:
+                if resources is not None:
+                    self.pool.resources = resources
+                    self.resources_due = time.monotonic() + 5
                 self.pool.collect(self.running)
                 self.pool.check_memory(
-                    memory, sum(s.standby for s in self.saved.values())
+                    memory,
+                    sum(s.standby for s in self.saved.values()),
+                    sum(
+                        not s.standby
+                        and s.terminal is not None
+                        and (s in self.running or bool(s.pending))
+                        for s in self.pool.members
+                    ),
                 )
             now = time.monotonic()
             self.retiring = {k: v for k, v in self.retiring.items() if not v.done()}
@@ -1600,6 +2244,33 @@ class Gateway(ThreadingHTTPServer):
         for s in stale:
             s.close()
 
+    def _capacity(self):
+        """Called with self.lock. Never block on the inverse login lock order."""
+        if not self.login.lock.acquire(blocking=False):
+            plan, windows = quota.inactive_capacity()
+        else:
+            try:
+                if self.login.current is not None or self.login._review:
+                    plan, windows = quota.inactive_capacity()
+                else:
+                    plan, windows = self.quota.capacity(self.login.plan_epoch)
+            finally:
+                self.login.lock.release()
+        limit = self.pool.max_turns if self.pool else resident.TURNS
+        # The Rust policy applies the configured per-plan limits. Without a
+        # known class or multiplier, never grant extra foreground processes.
+        kind = plan.get("subscription_type")
+        if not (
+            plan["status"] == "ok"
+            and (
+                kind == "pro"
+                or (kind == "max" and plan.get("rate_limit_tier"))
+                or (kind == "team" and plan.get("seat_tier"))
+            )
+        ):
+            limit = min(limit, resident.TURNS)
+        return {"plan": plan, "quota": windows, "max_turns": limit}
+
     def _quota_idle_stamp(self):
         # Use login -> session lock order, and never hold either across a CLI.
         # A reserved blank worker has not accepted a user turn yet.
@@ -1612,7 +2283,7 @@ class Gateway(ThreadingHTTPServer):
             ):
                 return None
             self.login.check_ready()
-            epoch = self.login_epoch
+            epoch = self.login_epoch, self.login.plan_epoch
         return epoch, quota.subscription_version(self.login.home)
 
     def _scheduled_quota(self):
@@ -1631,9 +2302,16 @@ class Gateway(ThreadingHTTPServer):
             status = quota.login_status(report)
             if status != "ok":
                 return self.quota.clear(status)
-            _, version = stamp
+            (_, plan_epoch), version = stamp
             if version[-1] is None:
                 return self.quota.clear("unavailable")
+            if report.get("subscriptionType") is not None:
+                # Reuse only fields already present in this authorized status
+                # check. Never open another CLI or read a credential for it.
+                plan = quota.subscription(
+                    report, self.login.home, version, allow_local=False
+                )
+                self.quota.project(plan_epoch, version, plan, partial=True)
             env = self.login._base_env(self.login._proxy())
 
             def fetch():
@@ -1710,6 +2388,32 @@ class Gateway(ThreadingHTTPServer):
     def admin_request(self, path, raw=None):
         if self.mode != "live" or path not in ADMIN_CONTROLS:
             raise Failure(404, "Control unavailable on this slot")
+        if path == "/v1/dispatch":
+            if self.dispatch is None:
+                raise Failure(404, "Control unavailable on this slot")
+            with self.lock:
+                if raw is None:
+                    return self.dispatch.view()
+                try:
+                    data = json.loads(
+                        raw.decode("utf8"), object_pairs_hook=_unique_object
+                    )
+                    return self.dispatch.update(data)
+                except (ValueError, RecursionError):
+                    raise Failure(400, "Invalid dispatch settings") from None
+                except LookupError:
+                    raise Failure(
+                        409, "Dispatch settings changed. Refresh the panel."
+                    ) from None
+                except sqlite3.Error:
+                    raise Failure(503, "Could not save dispatch settings") from None
+        if path == "/v1/capacity":
+            if self.passive_quota is None:
+                raise Failure(404, "Control unavailable on this slot")
+            if raw is not None:
+                raise Failure(405, "Read-only control")
+            with self.lock:
+                return self._capacity()
         if path == "/v1/subscription":
             if raw is not None:
                 raise Failure(405, "Read-only control")
@@ -1825,6 +2529,7 @@ class Handler(BaseHTTPRequestHandler):
         # A pooled tunnel can carry unrelated sessions sequentially. No
         # authorization, receipt, adapter or stream state belongs to the socket.
         self.session_id = self.request_id = self.adapter = None
+        self.turn_limit = None
         self.history_mode = None
         self.streaming = self.chunked = False
         if self.relay_idle:
@@ -1841,7 +2546,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             finally:
                 self.connection.settimeout(30)
-        super().handle_one_request()
+        # The SDK may reset an idle persistent connection instead of sending
+        # EOF. Clear the previous line to distinguish this from a reset while
+        # reading headers or handling a request. Keep active errors visible.
+        self.raw_requestline = b""
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline:
+                raise
+            self.close_connection = True
 
     def parse_request(self):
         if not super().parse_request():
@@ -1889,11 +2603,15 @@ class Handler(BaseHTTPRequestHandler):
     def send_data(self, p, status=200):
         data = json.dumps(p, ensure_ascii=False).encode()
         self.send_response(status)
+        if status == 200 and self.turn_limit is not None:
+            self.send_header("X-Orbit-Turn-Limit", str(self.turn_limit))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        if status in (409, 410):
+        if status in (409, 410) or (
+            status == 403 and (self.request_id or "").startswith("pre_")
+        ):
             self.send_header("X-Should-Retry", "false")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1902,6 +2620,8 @@ class Handler(BaseHTTPRequestHandler):
     def sse(self, name, data):
         if not self.streaming:
             self.send_response(200)
+            if self.turn_limit is not None:
+                self.send_header("X-Orbit-Turn-Limit", str(self.turn_limit))
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache, no-store")
             self.send_header("X-Accel-Buffering", "no")
@@ -1927,7 +2647,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
 
-    def error(self, status, msg, *, preclaim=False):
+    def error(self, status, msg, *, preclaim=False, code=None):
         # Authentication, framing or parsing may fail before the complete body
         # is consumed. Never interpret its remaining bytes as another request.
         if (
@@ -1940,6 +2660,7 @@ class Handler(BaseHTTPRequestHandler):
         kind = {
             400: "invalid_request_error",
             401: "authentication_error",
+            403: "permission_error",
             404: "not_found_error",
             409: "invalid_request_error",
             410: "invalid_request_error",
@@ -1947,7 +2668,7 @@ class Handler(BaseHTTPRequestHandler):
         }.get(status, "api_error")
         payload = {
             "type": "error",
-            "error": {"type": kind, "message": msg, "code": str(status)},
+            "error": {"type": kind, "message": msg, "code": code or str(status)},
         }
         try:
             if self.streaming:
@@ -1994,10 +2715,16 @@ class Handler(BaseHTTPRequestHandler):
                         since_ms=since,
                         request_id=params.get("request_id", [None])[0],
                         health=path == "/v1/overview",
+                        windows=path == "/v1/overview",
+                        reset_at=self.server.window_reset()
+                        if path == "/v1/overview"
+                        else None,
                     )
                     report["record_errors"] = self.server.meter_errors
                     if path == "/v1/overview":
                         report.update(self.server.overview(owner))
+                    elif not {"request_id", "session", "since_ms"}.intersection(params):
+                        report.update(self.server.usage_windows(owner))
                     return self.send_data(report)
                 except (TypeError, ValueError):
                     raise Failure(400, "Invalid usage filter")
@@ -2040,7 +2767,12 @@ class Handler(BaseHTTPRequestHandler):
     def check_admin_target(self, path):
         if self.path != path or any(
             h in self.headers
-            for h in ("X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID")
+            for h in (
+                "X-Session-ID",
+                "X-Conversation-ID",
+                "X-Claude-Code-Session-ID",
+                "X-VM2API-Pool",
+            )
         ):
             raise Failure(400, "Unexpected control query or session selector")
 
@@ -2088,7 +2820,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             if path in ADMIN_CONTROLS:
                 self.check_admin_target(path)
-                if path == "/v1/subscription":
+                if path in ("/v1/subscription", "/v1/capacity"):
                     raise Failure(405, "Read-only control")
                 size = int(self.headers["Content-Length"])
                 if not 0 < size <= 4096:
@@ -2132,6 +2864,19 @@ class Handler(BaseHTTPRequestHandler):
                     isinstance(previous_id, str) and previous_id.startswith("resp_"),
                     "Invalid previous_response_id",
                 )
+            inherited = None
+            # Only an omitted/null catalog inherits. An explicit [] must
+            # never silently re-enable tools. Selectors are per generation.
+            if previous_id and body.get("tools") is None and identity is None:
+                inherited = self.server.response_catalog(
+                    owner, affinity, previous_id, body.get("metadata")
+                )
+                if inherited:
+                    if size + len(inherited) > limit * 1024 * 1024:
+                        raise Failure(
+                            413, "Request exceeds the inherited context limit"
+                        )
+                    body["tools"] = json.loads(inherited)
             adapter = Adapter(path, body) if path != "/v1/messages" else None
             self.adapter = adapter
             known_launch = None
@@ -2156,11 +2901,22 @@ class Handler(BaseHTTPRequestHandler):
             )
             if adapter:
                 adapter.model = req.model
+                req.legacy_call_id = adapter.legacy_call_id
             req.chat = path == "/v1/chat/completions"
             req.previous_id = previous_id
             req.response_id = adapter.id if path == "/v1/responses" else None
             req.path = path
             req.affinity = affinity
+            if req.response_id:
+                req.inherited_catalog = inherited is not None
+                req.response_catalog = inherited or _response_catalog(body.get("tools"))
+            if self.server.passive_quota is not None and owner == self.server.resident:
+                try:
+                    req.admission = admission.parse(
+                        self.headers.get_all("X-Orbit-Admission", [])
+                    )
+                except ValueError:
+                    raise Failure(400, "Invalid admission policy") from None
 
             held = []
 
@@ -2204,15 +2960,22 @@ class Handler(BaseHTTPRequestHandler):
                     owner, req, identity, request_id=request_id
                 )
             except Failure as conflict:
-                if conflict.code not in (409, 410):
+                paused = isinstance(conflict, DispatchPaused)
+                if not paused and conflict.code not in (409, 410):
                     raise
                 # The authenticated, framed input was consumed completely.
                 # No model turn was dispatched. Use a diagnostic namespace
                 # distinct from req_ so no usage receipt lookup is scheduled.
                 self.request_id = "pre_" + request_id.removeprefix("req_")
-                self.error(conflict.code, str(conflict), preclaim=True)
+                self.error(
+                    conflict.code,
+                    str(conflict),
+                    preclaim=True,
+                    code="terminal_dispatch_paused" if paused else None,
+                )
                 return
             slot.timing["intake_ms"] = round((slot.started - received) * 1000, 2)
+            self.turn_limit = getattr(req, "turn_limit", None)
             self.session_id = slot.id
             self.request_id = request_id
             if not req.live_results:
@@ -2531,6 +3294,14 @@ def _main(lifetime, managed_listener):
                 share_local_access(keys[0], g.server_port, native=args.native),
                 managed_listener(g) if managed_listener else contextlib.nullcontext(),
             ):
+                if g.dispatch is not None:
+                    # Report the initial switch over the already verified
+                    # control pipe. Listing the fleet needs no extra guest RPC.
+                    with g.lock:
+                        print(
+                            "@slot:dispatch " + json.dumps(g.dispatch.view()),
+                            flush=True,
+                        )
                 print("@slot:ready", flush=True)
                 stop.wait()
             return

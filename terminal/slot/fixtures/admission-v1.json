@@ -1,0 +1,89 @@
+{
+  "v": 1,
+  "day": 20000,
+  "grace": 0.05,
+  "new": 0.0,
+  "stop": 0.0,
+  "tiers": {
+    "default": {
+      "turns": 4,
+      "sessions": 4,
+      "extra": 0,
+      "rpm": 0,
+      "five": 0.85,
+      "week": 0.8,
+      "daily": 0,
+      "hourly": 0
+    },
+    "pro": {
+      "turns": 2,
+      "sessions": 2,
+      "extra": 1,
+      "rpm": 0,
+      "five": 0.85,
+      "week": 0.8,
+      "daily": 0,
+      "hourly": 0
+    },
+    "max": {
+      "turns": 6,
+      "sessions": 6,
+      "extra": 3,
+      "rpm": 0,
+      "five": 0.95,
+      "week": 0.95,
+      "daily": 0,
+      "hourly": 0
+    },
+    "max_5x": {
+      "turns": 6,
+      "sessions": 6,
+      "extra": 3,
+      "rpm": 0,
+      "five": 0.95,
+      "week": 0.95,
+      "daily": 0,
+      "hourly": 0
+    },
+    "max_20x": {
+      "turns": 12,
+      "sessions": 12,
+      "extra": 5,
+      "rpm": 0,
+      "five": 0.95,
+      "week": 0.95,
+      "daily": 0,
+      "hourly": 0
+    },
+    "team": {
+      "turns": 2,
+      "sessions": 2,
+      "extra": 1,
+      "rpm": 0,
+      "five": 0.85,
+      "week": 0.8,
+      "daily": 0,
+      "hourly": 0
+    },
+    "team_premium": {
+      "turns": 2,
+      "sessions": 2,
+      "extra": 3,
+      "rpm": 0,
+      "five": 0.85,
+      "week": 0.8,
+      "daily": 0,
+      "hourly": 0
+    },
+    "enterprise": {
+      "turns": 2,
+      "sessions": 2,
+      "extra": 1,
+      "rpm": 0,
+      "five": 0.85,
+      "week": 0.8,
+      "daily": 0,
+      "hourly": 0
+    }
+  }
+}

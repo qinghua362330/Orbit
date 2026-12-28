@@ -39,6 +39,7 @@ const HTTP: &[(Method, &str)] = &[
     (Method::Post, "/api/panel/terminal-slots/:id/stop"),
     (Method::Post, "/api/panel/terminal-slots/:id/proxy"),
     (Method::Get, "/api/panel/terminal-slots/:id/egress"),
+    (Method::Post, "/api/panel/terminal-slots/:id/recover"),
     (Method::Post, "/api/panel/terminal-slots/:id/management"),
     (Method::Get, "/api/panel/terminal-slots/:id/login"),
     (Method::Post, "/api/panel/terminal-slots/:id/login"),
@@ -80,11 +81,13 @@ impl PanelExtension for TerminalPanel {
             .collect();
         routes.push((Method::Get, WS, get(terminal_ws)));
         if vm2_panel::terminal_origin::linux_docker() {
-            routes.push((
-                Method::Post,
+            routes.push((Method::Get, "/api/panel/terminal-slots/trash", get(panel)));
+            for path in [
                 "/api/panel/terminal-slots/:id/delete",
-                axum::routing::post(panel),
-            ));
+                "/api/panel/terminal-slots/:id/restore",
+            ] {
+                routes.push((Method::Post, path, axum::routing::post(panel)));
+            }
         }
         routes
     }

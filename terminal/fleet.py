@@ -143,6 +143,25 @@ def unique_fields(pairs):
     return result
 
 
+def dispatch_record(raw):
+    """Accept only the two public switch fields, never guest diagnostics."""
+    try:
+        if len(raw) > 256:
+            raise ValueError
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        if (
+            not isinstance(record, dict)
+            or record.keys() != {"enabled", "revision"}
+            or type(record["enabled"]) is not bool
+            or type(record["revision"]) is not int
+            or not 0 < record["revision"] < 2**53
+        ):
+            raise ValueError
+        return record
+    except (ValueError, RecursionError, Invalid):
+        raise Invalid(502, "接单状态响应格式无效。") from None
+
+
 def _management_record(value):
     if (
         not isinstance(value, dict)
@@ -341,6 +360,8 @@ class Machine:
         self.cli = None
         self.cli_sha256 = None
         self.since = None
+        self._dispatch = None
+        self._dispatch_epoch = 0
         self.thread = None
         self.stopping = threading.Event()
 
@@ -361,6 +382,37 @@ class Machine:
                 "since": self.since,
                 "proxy_id": self.spec.get("proxy_id"),
             }
+
+    def begin_dispatch(self, write):
+        with self.lock:
+            if write:
+                # Invalidate before sending a change, even if its reply is
+                # lost. A concurrent older GET cannot republish stale state.
+                self._dispatch_epoch += 1
+                self._dispatch = None
+            return self.since, self._dispatch_epoch
+
+    def finish_dispatch(self, generation, record):
+        with self.lock:
+            if self.state != "ready" or generation != (self.since, self._dispatch_epoch):
+                return
+            if self._dispatch is None or record["revision"] > self._dispatch[1]["revision"]:
+                self._dispatch = self.since, record.copy()
+
+    def admin_row(self):
+        # This cache is never an admission decision. The guest owns the
+        # durable switch and checks it for each new turn.
+        with self.lock:
+            row = self.public()
+            if (
+                self.spec["mode"] == "native"
+                and self.state == "ready"
+                and self.since is not None
+                and self._dispatch is not None
+                and self._dispatch[0] == self.since
+            ):
+                row["dispatch"] = self._dispatch[1].copy()
+            return row
 
     def _close_guest_pool(self):
         if self._guest_pool is not None:
@@ -464,6 +516,8 @@ class Machine:
                 if self.stopping.is_set():
                     return
             configured = False
+            dispatch = None
+            announced = False
             for line in read_control(p, self.stopping):
                 if self.stopping.is_set():
                     return
@@ -506,6 +560,11 @@ class Machine:
                         raise OSError
                     del payload
                     configured = True
+                elif line.startswith(b"@slot:dispatch ") and configured and self.spec["mode"] == "native":
+                    if announced:
+                        raise Invalid(502, "重复的接单状态。")
+                    announced = True
+                    dispatch = dispatch_record(line.removeprefix(b"@slot:dispatch "))
                 elif line == b"@slot:ready" and configured:
                     warm_pool = self._connected()
                     with self.lock:
@@ -518,6 +577,8 @@ class Machine:
                         self.cli_sha256 = verified
                         self.detail = "已就绪"
                         self.since = int(time.time() * 1000)
+                        self._dispatch_epoch += 1
+                        self._dispatch = None if dispatch is None else (self.since, dispatch)
                         if warm_pool is not None:
                             warm_pool.since = self.since
                         ready = True
@@ -536,7 +597,7 @@ class Machine:
             acquired = False
             for _ in read_chunks(p, self.stopping):
                 pass
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, Invalid, ValueError, subprocess.SubprocessError):
             pass
         finally:
             secret_box.clear()
@@ -871,7 +932,7 @@ class Fleet:
         # Never attach administrative notes to spec, Machine.public or guest API.
         with self.lock:
             machines = list(self.machines.values())
-        rows = [m.public() for m in machines]
+        rows = [m.admin_row() for m in machines]
         native = [(r, m) for r, m in zip(rows, machines) if r["mode"] == "native"]
         if native:
             for row, _ in native:

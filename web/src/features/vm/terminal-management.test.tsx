@@ -10,6 +10,7 @@ import {
 } from '@/features/afo/types'
 import { VmListPage } from './list-page'
 import { TerminalCommands } from './terminal-commands'
+import { terminalDayStart } from './terminal-day'
 import {
   managementInputIssue,
   managementIssue,
@@ -363,7 +364,7 @@ describe('终端 24 小时健康时间线', () => {
     expect(healthSummary(empty).pct).toBeNull()
   })
   it('简明巡检复用原版供应商与到期徽章，健康分母不使用今日请求或空桶', () => {
-    const now = new Date().setHours(0, 0, 0, 0)
+    const now = terminalDayStart()
     const key = terminalSummaryOptions(slot, now, false).queryKey
     const view = () =>
       renderToStaticMarkup(

@@ -10,6 +10,7 @@ import {
 } from '@/features/cluster/queries'
 import { CreateVmBody } from './create-vm-dialog'
 import { vmCreateOptionsQueryOptions } from './queries'
+import { terminalDayStart } from './terminal-day'
 import { TerminalIntegrity } from './terminal-integrity'
 import { TerminalSlotForm } from './terminal-slot-form'
 import {
@@ -229,7 +230,7 @@ describe('混合 Docker 和 KVM 终端槽', () => {
     })
   })
   it('两种环境独立记录用量与缓存，列表和方格都能按环境或节点搜索', () => {
-    const now = new Date().setHours(0, 0, 0, 0)
+    const now = terminalDayStart()
     const slots = [slot, container]
     const rows = slots.map((vm, i) => {
       const today = {

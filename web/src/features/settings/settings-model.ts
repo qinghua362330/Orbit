@@ -9,6 +9,7 @@ import {
   findRow,
   isRecord,
   type CapacityTable,
+  type ChoiceRow,
   type DurationRow,
   type NumRow,
   type ScopeId,
@@ -93,6 +94,9 @@ export function serverValue(
   path: string
 ): unknown {
   const own = ownSource(path)
+  if (own ? !isRecord(docs[own.source]) : !isRecord(docs.routing)) {
+    return undefined
+  }
   const raw = own
     ? docs[own.source]?.[own.key]
     : getIn(docs.routing, pathKeys(path))
@@ -170,20 +174,82 @@ export function switchValue(row: SwitchRow, on: boolean): unknown {
   return on ? row.onValue : row.offValue
 }
 
-/** 最上层那个关着的上级开关；都开着返回 null。 */
+type ParentRow = SwitchRow | ChoiceRow
+
+export type ClosedParent = {
+  path: string
+  label: string
+  hint: string
+}
+
+function isParentRow(row: SettingRow | undefined): row is ParentRow {
+  return row?.t === 'switch' || row?.t === 'choice'
+}
+
+function isParentOpen(row: ParentRow, value: unknown): boolean {
+  if (value === undefined) return true
+  return row.t === 'switch' ? isOn(row, value) : value === true
+}
+
+function closedFor(parents: readonly ParentRow[]): ClosedParent {
+  const choices = parents.filter(
+    (item): item is ChoiceRow => item.t === 'choice'
+  )
+  const switches = parents.filter(
+    (item): item is SwitchRow => item.t === 'switch'
+  )
+  const formatNames = (items: readonly ParentRow[]) =>
+    items.map((item) => `「${item.label}」`).join('或')
+  const choiceLabels = choices.length
+    ? new Set(
+        choices.map(
+          (item) => item.options.find(([option]) => option === true)?.[1]
+        )
+      )
+    : null
+  const choiceLabel =
+    choiceLabels?.size === 1 ? [...choiceLabels][0] : undefined
+  let hint: string
+  if (choices.length && switches.length && choiceLabel) {
+    hint = `先将${formatNames(choices)}设为${choiceLabel}，或打开${formatNames(switches)}。`
+  } else if (choices.length === parents.length && choiceLabel) {
+    hint = `先将${formatNames(parents)}设为${choiceLabel}。`
+  } else {
+    hint = `先打开${formatNames(parents)}。`
+  }
+  return {
+    path: parents.map((item) => item.path).join('|'),
+    label: parents.map((item) => item.label).join('、'),
+    hint,
+  }
+}
+
+/** 最上层那个关着的上级开关/选项；满足条件返回 null。 */
 export function closedParent(
   docs: ServerDocs,
   draft: Draft,
   scope: ScopeId,
   row: SettingRow
-): SwitchRow | null {
+): ClosedParent | null {
   if (!row.needs) return null
-  const parent = findRow(scope, row.needs)
-  if (!parent || parent.t !== 'switch') return null
-  const above = closedParent(docs, draft, scope, parent)
-  if (above) return above
-  const value = currentValue(docs, draft, scope, parent.path)
-  return value === undefined || isOn(parent, value) ? null : parent
+  if (typeof row.needs === 'string') {
+    const parent = findRow(scope, row.needs)
+    if (!isParentRow(parent)) return null
+    const above = closedParent(docs, draft, scope, parent)
+    if (above) return above
+    const value = currentValue(docs, draft, scope, parent.path)
+    return isParentOpen(parent, value) ? null : closedFor([parent])
+  }
+  const parents = row.needs
+    .map((path) => findRow(scope, path))
+    .filter(isParentRow)
+  if (!parents.length) return null
+  const anyOpen = parents.some(
+    (parent) =>
+      !closedParent(docs, draft, scope, parent) &&
+      isParentOpen(parent, currentValue(docs, draft, scope, parent.path))
+  )
+  return anyOpen ? null : closedFor(parents)
 }
 
 /* ---------- 数字 ---------- */
@@ -282,15 +348,47 @@ export function displayValue(row: SettingRow, value: unknown): string {
 
 export type CapacityPresetId = 'standard' | 'high_concurrency'
 
-/** 老会话可超出几个和选哪一套无关：切换时不动它，比较时也不看它。 */
-const NOT_IN_PRESET = 'sticky_overflow'
+/** Preview for a fully inherited account. Overrides and shared proxy usage are account-specific. */
+export function planWarmHint(path: string, read: (key: string) => unknown) {
+  if (!path.endsWith('.ws_warm_target')) return
+  const target = read(path)
+  if (typeof target !== 'number') return
+  if (target === 0) return '关闭主动预热'
+  if (
+    read('vendors.openai.scheduler.websocket_enabled') === false ||
+    read('codex.upstream_transport') === 'http'
+  ) {
+    return '上限 0 · 只用 HTTP'
+  }
+  const limits = [
+    [path.replace(/ws_warm_target$/, 'max_concurrency'), '套餐并发'],
+    ['codex.quota.max_sessions', '账号会话'],
+    ['vendors.openai.scheduler.max_primary_sessions', '主会话'],
+    ['vendors.openai.scheduler.account_max_concurrency', '账号并发'],
+    ['codex.ws_limits.idle_limit', '空闲连接'],
+  ]
+  let limit = target
+  let reason = ''
+  for (const [key, label] of limits) {
+    const value = read(key)
+    if (typeof value === 'number' && value > 0 && value < limit) {
+      limit = value
+      reason = label
+    }
+  }
+  return reason ? `上限 ${limit} · ${reason}` : undefined
+}
+
+/** 切换并发预设时保留预热目标和老会话余量。 */
 const presetPart = (table: CapacityTable | null) =>
   table &&
   Object.fromEntries(
-    Object.entries(table).map(([plan, { [NOT_IN_PRESET]: _, ...row }]) => [
-      plan,
-      row,
-    ])
+    Object.entries(table).map(
+      ([plan, { sticky_overflow: _, ws_warm_target: _warm, ...row }]) => [
+        plan,
+        row,
+      ]
+    )
   )
 
 const isCapacity = (path: string) => path.startsWith(`${CAPACITY_ROOT}.`)
@@ -513,15 +611,22 @@ export function crossFieldProblem(
   }
   if (touched('gemini.pool.min_warm_slots')) {
     const warm = get('gemini.pool.min_warm_slots')
-    const limit = getIn(docs.routing, [
-      'gemini',
-      'pool',
-      'max_concurrency_per_account',
-    ])
-    if (typeof warm === 'number' && typeof limit === 'number' && warm > limit) {
+    const geminiCapacities = Object.values(
+      capacityRows(docs.routing?.[CAPACITY_ROOT], 'google')
+    )
+      .map((row) => row.max_concurrency)
+      .filter((n): n is number => typeof n === 'number')
+    const maxConc = geminiCapacities.length
+      ? Math.max(...geminiCapacities)
+      : undefined
+    if (
+      typeof warm === 'number' &&
+      typeof maxConc === 'number' &&
+      warm > maxConc
+    ) {
       return {
         path: 'gemini.pool.min_warm_slots',
-        message: `不能超过单个账号的并发 ${limit}。`,
+        message: `不能超过套餐最大并发 ${maxConc}。`,
       }
     }
   }
@@ -556,6 +661,7 @@ type GeminiSync = {
   code?: string
 }
 export type CapacityStats = {
+  ws_warm_status?: 'applied' | 'failed' | 'unsupported' | 'not_running'
   updated: number
   skipped: number
   failed: number
@@ -565,6 +671,14 @@ export type CapacityStats = {
 /** PUT 的回执。gemini_sync、kernel_persona、telemetry_sync 在 GET 里没有。 */
 export type RoutingReceipt = Obj & {
   applied?: boolean
+  ws_warm_reload?: {
+    status: 'applied' | 'unsupported' | 'not_running' | 'failed'
+    effective?: {
+      warm_target: number
+      sticky_ttl_ms: number
+      warm_account_limit: number
+    }
+  }
   routing_version?: number | null
   gemini_sync?: GeminiSync | null
   kernel_persona?: { updated?: number; skipped?: number } | null
@@ -606,6 +720,48 @@ export function saveOutcome(
     const failed = receipt.telemetry_sync?.failed ?? []
     if (failed.length) {
       notes.push(`${failed.length} 个实例的遥测没有更新：${failed.join('、')}`)
+    }
+    if (
+      scope === 'openai' &&
+      (receipt.capacity_stats || Object.keys(submitted).some(isCapacity)) &&
+      receipt.capacity_stats?.ws_warm_status !== 'applied'
+    ) {
+      partial ??= { kind: 'partial', notes }
+      const status = receipt.capacity_stats?.ws_warm_status
+      notes.push(
+        status === 'unsupported'
+          ? '请升级共享内核后重新同步账号预热上限。'
+          : status === 'not_running'
+            ? '共享内核未运行，账号预热上限将在注册时读取。'
+            : '账号预热上限未确认，请重新同步。'
+      )
+    }
+    const warm = receipt.ws_warm_reload
+    if (
+      scope === 'openai' &&
+      (warm ||
+        Object.keys(submitted).some(
+          (path) =>
+            path.startsWith('vendors.openai.session.') ||
+            [
+              'codex.upstream_transport',
+              'codex.quota.max_sessions',
+              'vendors.openai.scheduler.websocket_enabled',
+              'vendors.openai.scheduler.max_primary_sessions',
+              'vendors.openai.scheduler.account_max_concurrency',
+            ].includes(path)
+        ))
+    ) {
+      if (warm?.status !== 'applied' || warm.effective?.warm_target !== 0) {
+        partial ??= { kind: 'partial', notes }
+        if (warm?.status === 'unsupported')
+          notes.push(
+            '当前内核不支持热更新。请使用支持此功能的共享内核，再重新同步。'
+          )
+        else if (warm?.status === 'not_running')
+          notes.push('共享内核未运行。下次启动会读取已保存的设置。')
+        else notes.push('未确认共享内核已更新。请检查内核状态后重新同步。')
+      }
     }
     const sync = receipt.gemini_sync
     if (

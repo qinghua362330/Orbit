@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageOperation, WireProtocol, resolve_image_model};
 use gateway_store::{ApiKeyAuthRecord, KeyMode};
+use gateway_upstream::InboundEndpointKind;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -199,6 +200,7 @@ pub(super) async fn check_credentials(
     let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
+    let mut has_terminal_key = false;
     if let Some(timing) = timing.as_deref_mut() {
         timing.presented = tokens.len();
     }
@@ -230,9 +232,19 @@ pub(super) async fn check_credentials(
         if !authorize_key_operation(&key, operation) {
             return Err(image_forbidden());
         }
+        has_terminal_key |= vm2_panel::handlers::keys::is_terminal_key_id(&key.id);
         if selected.as_ref() == Some(token) {
             verified = Some(key);
         }
+    }
+    // A panel cookie can outrank an explicit slot credential and silently
+    // send the request to the ordinary scheduler. Reject ambiguous authority,
+    // but don't reveal a secondary key's validity to an unauthenticated caller.
+    if has_terminal_key
+        && verified.is_some()
+        && tokens.iter().any(|token| Some(token) != selected.as_ref())
+    {
+        return Err(conflict());
     }
     Ok(verified)
 }
@@ -265,6 +277,7 @@ pub(super) async fn dispatch(
                 Some(key),
                 operation,
                 None,
+                None,
             )
             .await
             {
@@ -278,7 +291,7 @@ pub(super) async fn dispatch(
     }
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().before_classification(&routing.raw);
-    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
     let start = req
         .extensions()
         .get::<super::IngressStart>()
@@ -332,7 +345,7 @@ pub(super) async fn dispatch(
     };
     let selected = dp.fleet_store.routing_for_vendor(routing, vendor);
     let cfg = dp.failover.config().resolve_with_routing(&selected.raw);
-    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
     let deadline = start + Duration::from_millis(ms);
     body["model"] = json!(model.id);
     let request = match p2_routes::ImageRequest::parse(body, model, parts.uri.path()) {
@@ -360,9 +373,27 @@ pub(super) async fn dispatch(
         );
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
-    let execute = async {
+    let bridge = match parts.uri.path() {
+        "/v1/chat/completions" => Some(InboundEndpointKind::OpenAiChatCompletions),
+        "/v1/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        _ => None,
+    };
+    let keepalive = if request.stream {
+        gateway_upstream::plan_image_keepalive(bridge.as_ref(), &parts.headers, &selected.raw)
+    } else {
+        None
+    };
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let (state, dp) = (state.clone(), dp.clone());
+    let (request_id, plan) = (id.clone(), keepalive.clone());
+    let execute = async move {
         let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
-            dp,
+            &dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
             &parts.uri,
@@ -376,27 +407,33 @@ pub(super) async fn dispatch(
             Some(key),
             operation,
             None,
+            None,
         )
         .await?;
         request
             .execute(
-                dp,
+                &dp,
                 key,
                 parts,
-                &id,
+                &request_id,
                 state.handover.track_request(),
                 deadline,
+                plan.as_ref(),
             )
             .await
     };
-    let mut response = match tokio::time::timeout_at(deadline, execute).await {
-        Ok(Ok(r) | Err(r)) => r,
-        Err(_) => error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "gateway_timeout",
-            "Image request timed out",
-        ),
-    };
+    let run = Box::pin(async move {
+        match tokio::time::timeout_at(deadline, execute).await {
+            Ok(Ok(r) | Err(r)) => r,
+            Err(_) => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
+                "Image request timed out",
+            ),
+        }
+    });
+    let mut response =
+        p2_routes::image_keepalive::respond(keepalive, bridge, user_agent, run).await;
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }

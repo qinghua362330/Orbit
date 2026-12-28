@@ -58,12 +58,22 @@ class Guest(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("content-length", "0")))
         self.server.calls.append((self.command, self.path, self.headers, body))
         status, raw = 200, b"{}"
+        if self.path == "/v1/dispatch":
+            enabled = self.command == "GET"
+            raw = json.dumps({"enabled": enabled, "revision": 123 if enabled else 124}).encode()
+            status, raw = getattr(self.server, "dispatch", (200, raw))
         if self.path == "/v1/subscription":
             status, raw = self.server.subscription
+        if self.path == "/v1/capacity":
+            status, raw = self.server.capacity
+        if self.path in worker.INFERENCE_PATHS:
+            status = getattr(self.server, "inference_status", status)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-Session-ID", getattr(self.server, "session", SESSION))
+        for value in getattr(self.server, "turn_limits", ()):
+            self.send_header("X-Orbit-Turn-Limit", value)
         if self.path == "/v1/subscription":
             self.send_header("X-Request-ID", "fixture-private")
         if self.headers.get("X-Conversation-ID"):
@@ -120,6 +130,8 @@ class WorkerTest(unittest.TestCase):
             conn.putheader("Content-Length", str(len(data)))
             conn.endheaders(data)
             with conn.getresponse() as res:
+                self.reply_limits = res.headers.get_all("X-Orbit-Turn-Limit", [])
+                self.assertIsNone(res.getheader("X-Orbit-Admission"))
                 self.assertEqual(res.getheader("Cache-Control"), "no-store")
                 self.assertIsNone(res.getheader("X-Conversation-ID"))
                 self.assertIsNone(res.getheader("X-Claude-Code-Session-ID"))
@@ -598,6 +610,20 @@ class WorkerTest(unittest.TestCase):
         )
         self.assertEqual(self.guest.calls, [])
 
+    def test_runtime_distinguishes_provider_references_from_inline_media(self):
+        for mode in ("native", "demo", "deepseek"):
+            options = {"upstream_key": UPSTREAM} if mode == "deepseek" else {}
+            row = self.reserve(mode, mode=mode, **options)
+            self.finish(row, **options)
+            info = self.expect(200, "GET", f"{ROOT}/{row['id']}/v1/runtime")
+            caps = info["capabilities"]
+            self.assertEqual(caps["inline_only"], mode != "native")
+            self.assertEqual(caps["claude_file_id"], mode == "native")
+            self.assertEqual(caps["https_pdf_reference"], mode == "native")
+            self.assertEqual(caps["tool_result_media"], [] if mode == "deepseek" else ["inline_image"])
+            self.assertTrue(caps["legacy_chat_functions"])
+            self.assertNotIn("responses_websocket", caps)
+
     def test_slot_paths_route_get_and_post_to_the_right_guest(self):
         for name in ("first", "second"):
             self.finish(self.reserve(name))
@@ -641,6 +667,116 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn("X-Slot-Admin", headers)
                 self.assertNotIn("Cookie", headers)
         self.assertEqual(len(self.guest.calls), 4)
+
+    def test_capacity_is_private_native_get_only_and_accepts_no_selector(self):
+        self.finish(self.reserve(mode="native"))
+        self.finish(self.reserve("second", mode="demo"))
+        path = ROOT + "/slot/v1/capacity"
+        self.expect(401, "GET", path, admin=False)
+        self.expect(404, "GET", ROOT + "/slot2/v1/capacity")
+        self.expect(404, "POST", path, {})
+        self.expect(400, "GET", path + "?refresh=true")
+        self.expect(413, "GET", path, b"x")
+        for header in (
+            "X-Session-ID",
+            "X-Conversation-ID",
+            "X-Claude-Code-Session-ID",
+            "X-VM2API-Pool",
+        ):
+            self.expect(400, "GET", path, headers=[(header, SESSION)])
+        self.assertFalse(self.guest.calls)
+        sample = {
+            "status": "ok",
+            "checked_at_ms": 12345,
+            "stale": False,
+            "five_hour": {"used_percentage": 24.5, "resets_at": 1800000000},
+            "seven_day": None,
+            "seven_day_opus": None,
+            "seven_day_sonnet": None,
+        }
+        record = {
+            "plan": {
+                "status": "ok",
+                "subscription_type": "max",
+                "rate_limit_tier": "default_claude_max_5x",
+            },
+            "quota": sample,
+            "max_turns": 6,
+        }
+        self.guest.turn_limits = ["9"]
+        self.guest.capacity = 200, json.dumps(record).encode()
+        self.assertEqual(
+            self.expect(200, "GET", path, headers=[("X-Orbit-Admission", "ignore")]),
+            record,
+        )
+        self.assertEqual(self.reply_limits, [])
+        self.assertEqual(len(self.guest.calls), 1)
+        self.assertNotIn("X-Orbit-Admission", self.guest.calls[0][2])
+        for changes in (
+            {"max_turns": True},
+            {"max_turns": 0},
+            {"max_turns": 13},
+            {"max_turns": "12"},
+            {"plan": {"status": "unknown"}},
+            {"private": "fixture-only"},
+            {"plan": record["plan"] | {"private": "fixture-only"}},
+            {"quota": sample | {"private": "fixture-only"}},
+            {
+                "quota": sample
+                | {"five_hour": {"used_percentage": 101, "resets_at": None}}
+            },
+            {"quota": sample | {"status": "limited"}},
+            {"quota": sample | {"checked_at_ms": None}},
+        ):
+            self.guest.capacity = 200, json.dumps(record | changes).encode()
+            self.assertNotIn("fixture-only", str(self.expect(502, "GET", path)))
+        for status, raw in (
+            (404, b"legacy-private"),
+            (200, b"x" * 4097),
+            (200, b'{"max_turns":1,"max_turns":2}'),
+        ):
+            self.guest.capacity = status, raw
+            result = self.expect(404 if status == 404 else 502, "GET", path)
+            self.assertNotIn("legacy-private", str(result))
+
+    def test_admission_only_flows_between_authenticated_inference_endpoints(self):
+        self.finish(self.reserve(mode="native"))
+        prefix = ROOT + "/slot/v1/"
+        path = prefix + "messages"
+        name = "X-Orbit-Admission"
+        for bad in ("", "a b", "\t", "é", "x" * 3073):
+            self.expect(400, "POST", path, {}, headers=[(name, bad)])
+        self.expect(400, "POST", path, {}, headers=[(name, "ok")] * 2)
+        self.expect(401, "POST", path, {}, headers=[(name, "ok")], admin=False)
+        self.assertFalse(self.guest.calls)
+        self.guest.turn_limits = ["12"]
+        for method, route in (("GET", "usage"), ("POST", "sessions")):
+            self.expect(200, method, prefix + route, headers=[(name, "unused")])
+            self.assertNotIn(name, self.guest.calls[-1][2])
+            self.assertFalse(self.reply_limits)
+        self.expect(200, "POST", path, {})
+        self.assertNotIn(name, self.guest.calls[-1][2])
+        self.assertFalse(self.reply_limits)
+        for route in ("messages", "responses", "chat/completions"):
+            policy = "A" * 3072
+            self.expect(
+                200,
+                "POST",
+                prefix + route,
+                {},
+                headers=[(name, policy), ("X-Orbit-Turn-Limit", "1")],
+            )
+            self.assertEqual(self.guest.calls[-1][2][name], policy)
+            self.assertNotIn("X-Orbit-Turn-Limit", self.guest.calls[-1][2])
+            self.assertEqual(self.reply_limits, ["12"])
+        for limits in (["0"], ["01"], ["13"], ["3", "4"], ["1 "], ["plan"], []):
+            self.guest.turn_limits = limits
+            self.expect(200, "POST", path, {}, headers=[(name, "test")])
+            self.assertFalse(self.reply_limits)
+        self.guest.inference_status = 409
+        self.guest.turn_limits = ["6"]
+        self.expect(409, "POST", path, {}, headers=[(name, "valid")])
+        self.assertFalse(self.reply_limits)
 
     def test_subscription_reads_only_the_selected_guest_and_strips_headers(self):
         self.finish(self.reserve(mode="native"))
@@ -911,6 +1047,67 @@ class WorkerTest(unittest.TestCase):
                     ):
                         self.assertNotIn(name, headers)
         self.assertEqual(len(self.guest.calls), 8)
+
+    def test_dispatch_is_admin_only_versioned_and_independent_of_power(self):
+        self.finish(self.reserve(mode="native"))
+        self.finish(self.reserve("demo", mode="demo"))
+        path = ROOT + "/slot/v1/dispatch"
+        data = {"enabled": False, "revision": 123}
+        for method, body in (("GET", None), ("POST", data)):
+            self.expect(401, method, path, body, admin=False)
+            self.expect(404, method, ROOT + "/slot2/v1/dispatch", body)
+            self.expect(400, method, path + "?slot=slot2", body)
+            self.expect(400, method, path, body, headers=[("X-Session-ID", SESSION)])
+            self.expect(403, method, path, body, headers=[("Sec-Fetch-Site", "cross-site")])
+        for invalid in (
+            {"enabled": False},
+            data | {"revision": True},
+            data | {"revision": -1},
+            data | {"enabled": "yes"},
+            data | {"other": "test"},
+            b'{"revision":1,"revision":2,"enabled":false}',
+        ):
+            self.expect(400, "POST", path, invalid)
+        self.assertEqual(self.guest.calls, [])
+        self.expect(200, "GET", path)
+        self.expect(200, "POST", path, data)
+        self.assertEqual(self.registry.admin_slots()[0]["dispatch"], {"enabled": False, "revision": 124})
+        self.assertNotIn("dispatch", self.registry.public()[0])
+        self.assertNotIn("dispatch", self.registry.admin_slots()[1])
+        self.assertEqual([r[1] for r in self.guest.calls], ["/v1/dispatch"] * 2)
+        self.assertEqual(json.loads(self.guest.calls[-1][-1]), data)
+        self.assertEqual(self.registry.select("slot").state, "ready")
+
+    def test_dispatch_snapshot_never_applies_to_a_new_process_or_after_a_lost_write(self):
+        self.finish(self.reserve(mode="native"))
+        machine = self.registry.select("slot")
+        path = ROOT + "/slot/v1/dispatch"
+        first = {"enabled": True, "revision": 123}
+        self.expect(200, "GET", path)
+        self.assertEqual(self.registry.admin_slots()[0]["dispatch"], first)
+        early = machine.begin_dispatch(False)
+        self.guest.dispatch = (503, b'{"private":1}')
+        self.expect(503, "POST", path, first | {"enabled": False})
+        machine.finish_dispatch(early, first)
+        self.assertNotIn("dispatch", self.registry.admin_slots()[0])
+        for raw in (
+            b'{"enabled":false,"revision":123}',
+            b'{"enabled":true,"revision":124}',
+            b'{"enabled":false,"revision":124,"secret":"bad"}',
+            b'{"enabled":false,"revision":true}',
+            b'{"enabled":false,"enabled":true,"revision":124}',
+            b'{"enabled":false,"revision":9007199254740992}',
+        ):
+            self.guest.dispatch = (200, raw)
+            self.expect(502, "POST", path, first | {"enabled": False})
+            self.assertNotIn("dispatch", self.registry.admin_slots()[0])
+        generation = machine.begin_dispatch(False)
+        machine.finish_dispatch(generation, {"enabled": False, "revision": 124})
+        machine.finish_dispatch(generation, first)
+        self.assertFalse(self.registry.admin_slots()[0]["dispatch"]["enabled"])
+        machine.since += 1
+        machine.finish_dispatch(generation, first)
+        self.assertNotIn("dispatch", self.registry.admin_slots()[0])
 
     def test_quota_and_telemetry_reject_untrusted_or_ambiguous_control(self):
         self.finish(self.reserve())
@@ -1574,6 +1771,8 @@ config = sys.stdin.buffer.readline()
 if config:
     (root / "configured").touch()
 assert json.loads(config)["client_key"].startswith("slot-")
+if (root / "paused").exists():
+    print('@slot:dispatch {"enabled":false,"revision":87}', flush=True)
 print("@slot:ready", flush=True)
 sys.stdin.buffer.read()
 (root / "eof").touch()
@@ -1604,9 +1803,9 @@ sys.stdin.buffer.read()
         self.registry = fleet.Fleet(self.root / "console")
         self.addCleanup(self.registry.close)
 
-    def machine(self, *flags):
+    def machine(self, *flags, mode="demo"):
         name = "local-" + str(len(self.registry.machines))
-        m = self.registry.add(name, "demo", start=False)
+        m = self.registry.add(name, mode, start=False)
         folder = self.root / "vm" / m.spec["id"]
         folder.mkdir(parents=True)
         for flag in flags:
@@ -1654,6 +1853,20 @@ sys.stdin.buffer.read()
             self.assertEqual(m.state, "stopped")
         self.assertFalse((folder / "entered").exists())
         self.assertFalse((folder / "stop").exists())
+
+    def test_verified_boot_dispatch_is_admin_only_and_scoped_to_one_launch(self):
+        m, folder = self.machine("paused", mode="native")
+        m.start()
+        self.until(lambda: m.state == "ready")
+        self.assertEqual(self.registry.admin_slots()[0]["dispatch"], {"enabled": False, "revision": 87})
+        self.assertNotIn("dispatch", m.public())
+        m.stop()
+        self.until(lambda: m.state == "stopped")
+        self.assertNotIn("dispatch", self.registry.admin_slots()[0])
+        (folder / "paused").rename(folder / "old-boot")
+        m.start()
+        self.until(lambda: m.state == "ready")
+        self.assertNotIn("dispatch", self.registry.admin_slots()[0])
 
     def test_cli_pin_required_before_config_and_scoped_to_ready_boot(self):
         for reason in ("missing-digest", "wrong-version", "wrong-digest"):

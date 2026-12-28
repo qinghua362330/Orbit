@@ -56,6 +56,7 @@ function NativePolicyList() {
   const client = useQueryClient()
   const [shown, show] = useState(6)
   const save = useMutation({
+    networkMode: 'always',
     mutationKey: policyWrites,
     meta: { vmWrite: true },
     retry: false,

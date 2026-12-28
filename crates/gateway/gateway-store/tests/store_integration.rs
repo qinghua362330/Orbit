@@ -1856,6 +1856,16 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(!stats.redis_state_separate);
     store.logs.clear_inflight("req-live-1");
     assert_eq!(store.health_stats().log_inflight, 0);
+    // A bill without a hold is only counted in memory.
+    assert!(store.auth.stage_billing_overlay(&BillingDelta {
+        api_key_id: CompactString::const_new("k_hard"),
+        requests: 1,
+        ..Default::default()
+    }));
+    let stats = store.health_stats();
+    assert_eq!(stats.billing_pending, 1);
+    assert_eq!(stats.billing_uncharged_requests, 0);
+    assert_eq!(stats.billing_staged_bills, 1);
     let drain = store.logs.drain(Duration::from_secs(3)).await.unwrap();
     assert!(!drain.timed_out);
     store.close_background_watchers();
@@ -3465,6 +3475,113 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
     pg.cleanup().await;
 }
 
+/// A key's exit comes from its own `proxy_id` as the proxy page has it now, then its own
+/// `proxy_url`, then direct. Lookup errors keep the last good view and are retried.
+#[tokio::test]
+async fn api_endpoint_key_exit_follows_the_bound_proxy() {
+    use gateway_store::ProxyUnavailable::{Deleted, Disabled};
+    let Some(pg) = TestPg::open("ep_key_exit").await else {
+        return;
+    };
+    let dir = TempDir::new("ep-key-exit");
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE api_endpoint_keys ADD COLUMN proxy_id TEXT NOT NULL DEFAULT '';
+             CREATE TABLE proxies (
+                 id TEXT PRIMARY KEY, protocol TEXT, host TEXT, port INTEGER, username TEXT,
+                 password TEXT, raw TEXT, status TEXT, enabled INTEGER DEFAULT 1, last_error TEXT,
+                 deleted_at TEXT);
+             INSERT INTO proxies (id, protocol, host, port, status, enabled, last_error) VALUES
+                 ('px-probed-out', 'http', '10.0.0.5', 8005, 'dead', 0, 'proxy_connect_failed'),
+                 ('px-off-dead', 'http', '10.0.0.6', 8006, 'dead', 0, NULL);
+             INSERT INTO proxies (id, protocol, host, port, username, password, status, enabled, deleted_at) VALUES
+                 ('px-a', 'http', '10.0.0.1', 8001, 'u', 'p@ss', 'healthy', 1, NULL),
+                 ('px-dead', 'socks5', '10.0.0.2', 1080, NULL, NULL, 'dead', 1, NULL),
+                 ('px-off', 'http', '10.0.0.3', 8003, NULL, NULL, 'healthy', 0, NULL),
+                 ('px-soft', 'http', '10.0.0.4', 8004, NULL, NULL, 'healthy', 1, '2026-12-01T00:00:00Z'),
+                 ('px-local', 'local', 'local', 0, NULL, NULL, 'healthy', 1, NULL);
+             INSERT INTO api_endpoints (id, name, disabled, base_url, protocol)
+             VALUES ('ep1', 'ep', 0, 'https://api.example.com', 'anthropic');
+             INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, proxy_id, created_at) VALUES
+                 ('gone', 'ep1', 'sk-00', 'http://9.9.9.9:1', 'px-gone', '00'),
+                 ('bound', 'ep1', 'sk-01', 'http://9.9.9.9:1', 'px-a', '01'),
+                 ('dead', 'ep1', 'sk-02', '', 'px-dead', '02'),
+                 ('off', 'ep1', 'sk-03', '', 'px-off', '03'),
+                 ('probed-out', 'ep1', 'sk-08', '', 'px-probed-out', '08'),
+                 ('off-dead', 'ep1', 'sk-09', '', 'px-off-dead', '09'),
+                 ('soft', 'ep1', 'sk-04', '', 'px-soft', '04'),
+                 ('local', 'ep1', 'sk-05', '', 'px-local', '05'),
+                 ('custom', 'ep1', 'sk-06', 'http://10.0.0.9:9', '', '06'),
+                 ('direct', 'ep1', 'sk-07', '', '', '07');",
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+    view.refresh_api_endpoints_from_db().await.unwrap();
+    let exit = |id: &str| {
+        let ep = view.get_api_endpoint("ep1").unwrap();
+        let key = ep.api_key_entries.iter().find(|k| k.id == id).unwrap();
+        (key.proxy_url.clone(), key.proxy_unavailable)
+    };
+    let via = |url: &str| (Some(url.to_owned()), None);
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    assert_eq!(exit("dead"), via("socks5h://10.0.0.2:1080"));
+    assert_eq!(exit("gone"), (None, Some(Deleted)));
+    assert_eq!(exit("soft"), (None, Some(Deleted)));
+    assert_eq!(exit("off"), (None, Some(Disabled)));
+    // Failed probes also clear `enabled`, but only an operator's disable takes the proxy away.
+    assert_eq!(exit("probed-out"), via("http://10.0.0.5:8005/"));
+    assert_eq!(exit("off-dead"), (None, Some(Disabled)));
+    assert_eq!(exit("local"), (None, None));
+    assert_eq!(exit("custom"), via("http://10.0.0.9:9"));
+    assert_eq!(exit("direct"), (None, None));
+    // The endpoint-level pair never comes from a key that cannot be used.
+    assert_eq!(view.get_api_endpoint("ep1").unwrap().api_key, "sk-01");
+
+    // A failed lookup is an error, not "no proxy", and the worker retries it by itself.
+    let moved = "http://u:p%40ss@10.0.0.1:8009/";
+    client
+        .batch_execute(
+            "UPDATE proxies SET port = 8009 WHERE id = 'px-a';
+             ALTER TABLE proxies RENAME TO proxies_away;",
+        )
+        .await
+        .unwrap();
+    assert!(view.refresh_api_endpoints_from_db().await.is_err());
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    cache
+        .invalidate_prefixes_async(&["sched:".to_owned()], None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .batch_execute("ALTER TABLE proxies_away RENAME TO proxies")
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if exit("bound") == via(moved) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(exit("bound"), via(moved));
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
     let dir = TempDir::new("vm-denials-gemini");
@@ -3657,6 +3774,79 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         store.load_daily_session_creations(0).await.unwrap(),
         vec![row_recent]
     );
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancelled_scheduler_drain_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = TestPg::open("drain_cut").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        daily_session_creations: vec![scheduler_proto::DailySessionCreationDto {
+            platform: CompactString::const_new("anthropic"),
+            account_key: CompactString::const_new("acc-1"),
+            day_key: CompactString::const_new("2026-12-08"),
+            session_id: CompactString::const_new("sess-cut"),
+            vm_id: CompactString::const_new("vm1"),
+            created_at_ms: 50_000,
+        }],
+        ..Default::default()
+    };
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE vm_daily_session_creations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let waiting = async || -> i64 {
+        locker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                 WHERE relation=to_regclass('vm_daily_session_creations') AND NOT granted",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let mut persist = Box::pin(store.persist_drain_outcome(&batch));
+    let reached = async {
+        while waiting().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut persist => panic!("the drain did not wait for the lock"),
+        () = reached => {}
+    }
+    drop(persist);
+    // PG learns of it a moment later.
+    for _ in 0..40 {
+        if waiting().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (mut busy, mut idle) = (0, Vec::new());
+    for _ in 0..pg.pool.status().available {
+        let client = pg.pool.get().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"));
+        busy += usize::from(answer.await.is_err());
+        idle.push(client);
+    }
+    assert_eq!(
+        (waiting().await, busy),
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    drop(idle);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Nobody acknowledged the batch, so it comes again and is new to PG.
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 1);
+    drop(locker);
     drop(store);
     pg.cleanup().await;
 }
@@ -4360,6 +4550,34 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     assert_eq!(custom_idle.unbound_idle_first_window_seconds, 450);
     assert_eq!(dg_idle.unbound_idle_first_window_seconds, 0);
 
+    // 6. A pool of one vendor leaves a slow account by the vendor's settings, like the built-in
+    // pool of that vendor. A mixed pool keeps the defaults.
+    let mut routing = fleet.routing.clone();
+    vm2_core::routing::vendors::migrate(&mut routing).unwrap();
+    let session = &mut routing["vendors"]["anthropic"]["session"];
+    session["sticky_escape_enabled"] = false.into();
+    session["sticky_escape_ttft_ms"] = 1_000.into();
+    session["sticky_escape_error_rate"] = 0.1.into();
+    session["sticky_escape_cooldown_ms"] = 10_000.into();
+    let tuned = TestFleet {
+        vms: fleet.vms.clone(),
+        endpoints: Vec::new(),
+        routing,
+    };
+    let snap = store.load_topology_snapshot(&tuned).await.unwrap().unwrap();
+    let escape = |id: &str| {
+        let pool = snap.pools.iter().find(|p| p.id.as_str() == id).unwrap();
+        (
+            pool.sticky_escape_enabled,
+            pool.sticky_escape_ttft_ms,
+            pool.sticky_escape_error_rate,
+            pool.sticky_escape_cooldown_ms,
+        )
+    };
+    assert_eq!(escape("__virtual_claude__"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_custom"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_downgrade"), (true, 15_000, 0.5, 180_000));
+
     drop(store);
     pg.cleanup().await;
 }
@@ -4499,5 +4717,39 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
 
     drop(client);
     drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn codex_images_used_today_are_restored_per_account_with_real_counts() {
+    let Some(pg) = TestPg::open("img_day").await else {
+        return;
+    };
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            r#"INSERT INTO usage_logs
+                 (id, created_at, protocol, via, status, vm_id, usage_account_id, image_usage, image_billing_snapshot)
+               VALUES
+                 ('n4', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', '{"generated_images":4,"input_tokens":1}', NULL),
+                 ('n1', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images-sse', 200, 'vm-2', 'openai:a', '{"input_tokens":1}', NULL),
+                 ('chat', '2026-02-02T01:00:00.000Z', 'openai.chat', 'codex-images', 200, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":2}'),
+                 ('cut', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 499, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":1}'),
+                 ('bad', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 502, 'vm-1', 'openai:a', NULL, NULL),
+                 ('old', '2026-02-01T23:59:59.999Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('text', '2026-02-02T01:00:00.000Z', 'openai.responses', 'codex-kernel', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('noacct', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-3', NULL, NULL, NULL)"#,
+        )
+        .await
+        .unwrap();
+    let used = SchedulerPersistenceStore::new(pg.db())
+        .load_topology_codex_daily_images_used("2026-02-02T00:00:00.000Z")
+        .await
+        .unwrap();
+    assert_eq!(used.get("openai:a"), Some(&8));
+    assert_eq!(used.get("codex_vm:vm-3"), Some(&1));
+    assert_eq!(used.len(), 2);
     pg.cleanup().await;
 }

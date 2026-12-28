@@ -35,6 +35,19 @@ SCHEMA = {
     "additionalProperties": False,
 }
 FORMAT = {"type": "json_schema", "schema": SCHEMA}
+COMPUTER = {
+    "type": "computer_20250124",
+    "name": "computer",
+    "display_width_px": 800,
+    "display_height_px": 600,
+}
+EDITOR = {
+    "type": "text_editor_20250728",
+    "name": "str_replace_based_edit_tool",
+    "max_characters": 1500,
+}
+BASH = {"type": "bash_20250124", "name": "bash"}
+MEMORY = {"type": "memory_20250818", "name": "memory"}
 
 
 def user(content):
@@ -54,6 +67,215 @@ def raw_reply(text):
 
 
 class ParameterChecks(unittest.TestCase):
+    def test_response_catalog_is_bounded_by_encoded_bytes_and_never_truncated(self):
+        from gateway import _response_catalog, _trim_response_catalogs
+        from types import SimpleNamespace
+
+        tools = [{"name": "lookup", "description": "目录🍰"}]
+        raw = b"".join(json_chunks(tools))
+        self.assertIsNone(_response_catalog([]))
+        with patch("gateway.MAX_RESPONSE_CATALOG", len(raw) - 1):
+            self.assertIsNone(_response_catalog(tools))
+        with patch("gateway.MAX_RESPONSE_CATALOG", len(raw)):
+            self.assertEqual(_response_catalog(tools), raw)
+        sessions = {
+            name: SimpleNamespace(response_catalog=data)
+            for name, data in (("old", raw), ("empty", None), ("new", raw))
+        }
+        with patch("gateway.MAX_RESPONSE_CATALOG_BYTES", 2 * len(raw) - 1):
+            _trim_response_catalogs(sessions)
+        self.assertEqual(len(sessions), 3)
+        self.assertIsNone(sessions["old"].response_catalog)
+        self.assertEqual(sessions["new"].response_catalog, raw)
+
+    def test_native_search_types_allow_the_matching_declared_name_only(self):
+        for name in ("tool_search_tool_bm25", "tool_search_tool_regex"):
+            hosted = {"name": name, "type": name + "_20251119"}
+            request = Request(req(tools=[hosted, {**TOOL, "defer_loading": True}]))
+            self.assertEqual(request.hosted, {name})
+            self.assertEqual(json.loads(request.extra)["tools"][0], hosted)
+            with self.assertRaises(ValueError):
+                Request(req(tools=[{**hosted, "name": "other"}]))
+
+    def test_memory_arguments_require_the_declared_virtual_directory(self):
+        from turn_options import valid_builtin_arguments
+
+        def check(**args):
+            return valid_builtin_arguments(MEMORY, args)
+
+        self.assertTrue(check(command="view", path="/memories"))
+        self.assertTrue(
+            check(command="rename", old_path="/memories/a", new_path="/memories/b")
+        )
+        self.assertTrue(
+            check(command="insert", path="/memories/a", insert_line=0, insert_text="x")
+        )
+        self.assertFalse(check(command="delete", path="/memories"))
+        self.assertFalse(
+            check(command="rename", old_path="/memories/a", new_path="/other")
+        )
+        for bad in (
+            "/etc",
+            "/memories/../x",
+            "/memories/%2e%2e/b",
+            "/memories/a\\b",
+            "/memories/\0",
+        ):
+            self.assertFalse(check(command="view", path=bad))
+
+    def test_client_builtins_are_only_explicit_client_tools(self):
+        extended = {**COMPUTER, "type": "computer_20251124", "enable_zoom": True}
+        request = Request(req(tools=[extended, EDITOR, BASH]))
+        self.assertFalse(request.hosted)
+        self.assertEqual(request.builtins.keys(), request.tools.keys())
+        self.assertIn(
+            "zoom",
+            request.tools["computer"]["inputSchema"]["properties"]["action"]["enum"],
+        )
+        self.assertEqual(request.strict.keys(), request.tools.keys())
+        generated = request.tools["computer"]
+        substitute = {
+            "name": "computer",
+            "description": generated["description"],
+            "input_schema": generated["inputSchema"],
+        }
+        self.assertNotEqual(
+            request.profile, Request(req(tools=[substitute, EDITOR, BASH])).profile
+        )
+        self.assertNotEqual(
+            request.profile, Request(req(tools=[COMPUTER, EDITOR, BASH])).profile
+        )
+        for bad in (
+            {**COMPUTER, "name": "Bash"},
+            {**COMPUTER, "enable_zoom": True},
+            {**COMPUTER, "display_number": -2},
+            {**COMPUTER, "display_height_px": True},
+            {**COMPUTER, "display_width_px": 0},
+            {**extended, "enable_zoom": "yes"},
+            {**EDITOR, "max_characters": False},
+            {**EDITOR, "type": "text_editor_20250429"},
+            {**EDITOR, "input_schema": {"type": "object"}},
+            {**BASH, "command": "should never run"},
+            {**BASH, "type": "bash_99999999"},
+        ):
+            with self.subTest(tool=bad["type"]), self.assertRaises(ValueError):
+                Request(req(tools=[bad]))
+
+    def test_programmatic_callers_are_scoped_to_the_declared_code_runner(self):
+        code = {"name": "code_execution", "type": "code_execution_20260521"}
+        function = {**TOOL, "allowed_callers": ["code_execution_20260120"]}
+        request = Request(req(tools=[function, code]))
+        self.assertEqual(request.callers["lookup"], {"code_execution_20260120"})
+        self.assertEqual(
+            json.loads(request.extra)["tools"][0]["allowed_callers"],
+            function["allowed_callers"],
+        )
+        self.assertNotEqual(request.profile, Request(req(tools=[TOOL, code])).profile)
+        for bad in (
+            req(tools=[function]),
+            req(tools=[function, code], tool_choice=CHOICE),
+            req(tools=[function, {**code, "type": "code_execution_20250825"}]),
+            *(
+                req(tools=[{**function, "allowed_callers": value}, code])
+                for value in (
+                    None,
+                    [],
+                    [False],
+                    [None],
+                    [["direct"]],
+                    ["direct", "direct"],
+                    ["fake"],
+                )
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                Request(bad)
+
+    def test_invalid_programmatic_origin_or_builtin_arguments_never_reach_the_client(
+        self,
+    ):
+        from test_openai import _events
+
+        code = {"name": "code_execution", "type": "code_execution_20260120"}
+        function = {**TOOL, "allowed_callers": ["code_execution_20260120"]}
+        program = {"type": "code_execution_20260120", "tool_id": "srvtoolu_other"}
+        for tools, args, caller in (
+            ([COMPUTER], {"action": "mouse_move", "coordinate": [800, 0]}, None),
+            ([COMPUTER], {"action": "zoom", "region": [0, 0, 1, 1]}, None),
+            ([EDITOR], {"command": "insert", "path": "fixture"}, None),
+            ([BASH], {}, None),
+            ([MEMORY], {"command": "view", "path": "/other"}, None),
+            ([TOOL], {"id": "42"}, program),
+            ([function, code], {"id": "42"}, program),
+            ([function, code], {"id": "42"}, {"type": "direct"}),
+            ([function, code], {"id": "42"}, {"type": "other"}),
+        ):
+            with self.subTest(name=tools[0]["name"], caller=caller):
+                request = Request(req(tools=tools))
+                request.path = "/v1/messages"
+                slot = Slot("fixture")
+                self.addCleanup(slot.close)
+                block = {
+                    "type": "tool_use",
+                    "name": "mcp__slot__" + tools[0]["name"],
+                    "id": "toolu_test",
+                    "input": args,
+                    "caller": caller,
+                }
+                slot.events = iter(_events([block], "tool_use"))
+                sent = []
+                with (
+                    patch.object(slot, "capture") as capture,
+                    self.assertRaises(Failure) as failed,
+                ):
+                    slot.turn(request, sent.append)
+                self.assertEqual(failed.exception.code, 502)
+                self.assertEqual([v["type"] for v in sent], ["message_start"])
+                capture.assert_not_called()
+
+    def test_native_mixed_environment_keeps_project_and_language_not_duplicate_model(
+        self,
+    ):
+        model = "claude-opus-5-5"
+        env = (
+            "# Environment\nYou have been invoked in the following environment:\n"
+            " - Primary working directory: /client/project\n - Platform: linux"
+        )
+        line = (
+            "You are powered by the model named Opus 5.5. The exact model ID is "
+            "claude-opus-5-5. Assistant knowledge cutoff is June 2026."
+        )
+        language = "# Language\nKeep this instruction"
+        note = "\n\n".join((env, line, language))
+
+        def request(value, *, native=True):
+            body = {
+                "model": model,
+                "messages": [
+                    user("question"),
+                    {"role": "assistant", "content": "first"},
+                    user("second"),
+                    {"role": "system", "content": value, "output_config": {}},
+                ],
+            }
+            return Request(body, native_cache=native).prompt
+
+        for sep in ("\n", "\r\n"):
+            actual = request(note.replace("\n", sep)).replace("\r", "")
+            self.assertNotIn(line, actual)
+            self.assertIn(env + "\n\n" + language, actual)
+        for untouched in (
+            line,
+            note.replace("claude-opus-5-5", "claude-opus-5-6"),
+            note.replace("# Environment", "# Environment Variables"),
+            note.replace("June 2026.", "June 2026. Additional instructions."),
+            "~~~\n" + note + "\n~~~",
+        ):
+            self.assertIn(untouched, request(untouched))
+        self.assertIn(note, request(note, native=False))
+        plain = Request(req(note, system=note, model=model), native_cache=True)
+        self.assertEqual((plain.system, plain.prompt), (note, note))
+
     def test_native_thinking_updates_keep_the_budget_and_hide_summaries(self):
         for thinking in (
             {"type": "adaptive", "display": "updates"},
@@ -166,6 +388,26 @@ class ParameterChecks(unittest.TestCase):
         ]:
             with self.assertRaisesRegex(ValueError, "cache_control"):
                 Request(bad, native_cache=True)
+
+    def test_native_cli_global_scope_is_hint_only_never_a_shared_cache(self):
+        for ttl, short in [("1h", False), (" 5m ", True), (None, True)]:
+            policy = {"type": "ephemeral", "scope": "global", "ttl": ttl}
+            body = req(
+                system=[{"type": "text", "text": "keep", "cache_control": policy}],
+            )
+            before = json.dumps(body)
+            original = Request(body, native_cache=True)
+            self.assertEqual(original.short_cache, short)
+            self.assertEqual(original.system, "keep")
+            self.assertNotIn("global", original.extra)
+            self.assertNotIn("scope", original.extra)
+            self.assertEqual(json.dumps(body), before)
+        for scope in ["shared", 2, {}, None]:
+            with self.assertRaisesRegex(ValueError, "cache_control"):
+                Request(
+                    req(cache_control={"type": "ephemeral", "scope": scope}),
+                    native_cache=True,
+                )
 
     def test_only_demo_budget_trailer_is_removed_from_tool_echo(self):
         line = "value\n<system-reminder>\n<total_tokens>417 tokens left</total_tokens>\n</system-reminder>"
@@ -497,6 +739,60 @@ class InstalledCLI(unittest.TestCase):
     def sent(self):
         return self.wire.call_args.args[0]
 
+    def test_versioned_client_tools_use_an_mcp_receipt_and_never_execute_in_the_slot(
+        self,
+    ):
+        for tool, args in (
+            (BASH, {"command": "fixture-only"}),
+            (COMPUTER, {"action": "screenshot"}),
+            (
+                {**COMPUTER, "type": "computer_20251124", "enable_zoom": True},
+                {"action": "zoom", "region": [0, 0, 5, 10]},
+            ),
+            (
+                {"name": "str_replace_editor", "type": "text_editor_20250124"},
+                {"command": "undo_edit", "path": "/fixture-only"},
+            ),
+            (
+                {"name": EDITOR["name"], "type": "text_editor_20250429"},
+                {"command": "view", "path": "/fixture-only"},
+            ),
+            (EDITOR, {"command": "view", "path": "/fixture-only"}),
+            (MEMORY, {"command": "view", "path": "/memories"}),
+        ):
+            with self.subTest(tool=tool["type"]):
+                name = tool["name"]
+                raw = {
+                    "type": "tool_use",
+                    "name": "mcp__slot__" + name,
+                    "id": "toolu_synthetic",
+                    "input": {},
+                }
+                delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+                self.wire.side_effect = [(raw, [delta], "tool_use"), raw_reply("ack")]
+                sid, result = self.call(req("fixture", tools=[tool]))
+                self.assertEqual(len(self.sent()["tools"]), 1)
+                sent = self.sent()["tools"][0]
+                self.assertEqual(sent["name"], raw["name"])
+                self.assertEqual(sent["input_schema"]["type"], "object")
+                self.assertNotIn("type", sent)
+                (call,) = result["content"]
+                self.assertEqual((call["input"], call["name"]), (args, name))
+                self.assertNotEqual(call["id"], raw["id"])
+                payload = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call["id"],
+                        "content": "client receipt",
+                    }
+                ]
+                _, completed = self.call(req(payload, tools=[tool]), sid=sid)
+                self.assertEqual(completed["content"][0]["text"], "ack")
+                self.assertEqual(
+                    json.dumps(self.sent()["messages"]).count("client receipt"), 1
+                )
+                self.assertFalse(self.server.saved[sid].pending)
+
     def test_native_display_updates_on_start_reuse_and_resume(self):
         self.enterContext(patch.object(self.server, "mode", "live"))
         sid = None
@@ -695,6 +991,31 @@ class InstalledCLI(unittest.TestCase):
         self.call(req("normal", tools=tools), sid=sid)
         self.assertEqual(self.wire.call_count, 3)
 
+    def test_chat_and_responses_deliver_every_declared_function_up_to_256(self):
+        functions = [
+            {"name": f"lookup_{i}", "parameters": TOOL["input_schema"]}
+            for i in range(257)
+        ]
+        for path in ("chat/completions", "responses"):
+            with self.subTest(path=path):
+                chat = path == "chat/completions"
+                tools = [
+                    {"type": "function", "function": item}
+                    if chat
+                    else {"type": "function", **item}
+                    for item in functions
+                ]
+                body = {"messages": [user("catalog")]} if chat else {"input": "catalog"}
+                base = {"model": "sonnet", **body}
+                self.call({**base, "tools": tools}, path, expect=400)
+                _, reply = self.call({**base, "tools": tools[:256]}, path)
+                self.assertIn("echo: catalog", json.dumps(reply))
+                self.assertEqual(
+                    {row["name"] for row in self.sent()["tools"]},
+                    {"mcp__slot__" + f["name"] for f in functions[:256]},
+                )
+        self.assertEqual(self.wire.call_count, 2)
+
     def test_large_catalog_uses_control_channel_and_preserves_cache_and_tools(self):
         tools = [
             {**TOOL, "name": f"book_{i}", "description": "x" * 5100} for i in range(99)
@@ -804,6 +1125,59 @@ class InstalledCLI(unittest.TestCase):
                 {t["name"] for t in self.sent()["tools"]},
                 {"mcp__slot__lookup", "mcp__slot__other"},
             )
+
+    def test_responses_implicit_tools_follow_only_the_current_response(self):
+        tools = [
+            {"type": "function", "name": "lookup", "parameters": TOOL["input_schema"]}
+        ]
+        base = {"model": "sonnet", "metadata": {"user_id": "synthetic-one"}}
+        sid, start = self.call(
+            {**base, "tools": tools, "tool_choice": "required", "input": "lookup"},
+            "responses",
+        )
+        call = next(v for v in start["output"] if v["type"] == "function_call")
+        delta = {
+            **base,
+            "previous_response_id": start["id"],
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": call["call_id"],
+                    "output": "delivered",
+                }
+            ],
+        }
+        for invalid in (
+            {"tools": []},
+            {"metadata": {"user_id": "synthetic-two"}},
+            {"metadata": {}},
+            {"model": "opus"},
+            {"tools": [{**tools[0], "description": "different"}]},
+            {"input": [{**delta["input"][0], "call_id": "call_other"}]},
+            {"previous_response_id": "resp_unknown"},
+        ):
+            self.call({**delta, **invalid}, "responses", expect=409)
+        self.assertEqual(self.wire.call_count, 1)
+        actual, final = self.call(delta, "responses")
+        self.assertEqual(sid, actual)
+        self.assertEqual(final["tools"], tools)
+        self.assertEqual(final["tool_choice"], "auto")
+        self.assertIn("result: delivered", json.dumps(final))
+        self.call(delta, "responses", expect=409)
+        actual, events = self.call(
+            {
+                **base,
+                "input": "history?",
+                "stream": True,
+                "tools": None,
+                "previous_response_id": final["id"],
+            },
+            "responses",
+        )
+        self.assertEqual(sid, actual)
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["tools"], tools)
+        self.assertEqual(self.wire.call_count, 3)
 
     def test_options_hit_the_model_and_clear_on_reuse(self):
         sid, _ = self.call(

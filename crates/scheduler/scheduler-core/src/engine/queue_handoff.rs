@@ -375,7 +375,9 @@ impl SchedulerEngine {
             else {
                 continue;
             };
-            if !rt.fast.has_room_fast(node.capacity.sticky_overflow) {
+            if !rt.fast.has_room_fast(node.capacity.sticky_overflow)
+                || rt.fast.is_fast_blocked_at(now)
+            {
                 continue;
             }
             let (cls, metrics) = admission::classify_node(
@@ -389,6 +391,7 @@ impl SchedulerEngine {
                 false,
                 false,
                 Some(&self.daily_ledger),
+                Some(&self.daily_image_ledger),
                 Some(&self.account_caps),
                 now,
             );
@@ -495,6 +498,9 @@ impl SchedulerEngine {
         queue: &crate::pool_queue::PoolAdmissionQueue,
     ) -> usize {
         let now = self.now_ms();
+        if rt.fast.is_fast_blocked_at(now) {
+            return 0;
+        }
         let mut skipped: Vec<AdmissionTicket> = Vec::new();
         let mut handed_off = 0usize;
 
@@ -506,10 +512,7 @@ impl SchedulerEngine {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
                     (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
-                        && t.only_node
-                            .as_ref()
-                            .is_none_or(|only| *only == node.node_key)
-                        && admission::request_matches_static_node(pool, member, node, &t.req)
+                        && t.accepts(snap, pool, member, node)
                 })
             };
 
@@ -574,6 +577,9 @@ impl SchedulerEngine {
                     if let Some(acc_key) = slot.daily_account_key.as_deref() {
                         self.daily_ledger.rollback(acc_key, &slot.lease_id);
                     }
+                    if let Some(acc_key) = slot.daily_image_account_key.as_deref() {
+                        self.daily_image_ledger.rollback(acc_key, &slot.lease_id);
+                    }
                     self.rollback_node_slot_raw(
                         rt,
                         &slot.lease_id,
@@ -595,6 +601,10 @@ impl SchedulerEngine {
                         // Waiter closed/timed out in the race window -> roll back and continue!
                         if let Some(acc_key) = unclaimed_slot.daily_account_key.as_deref() {
                             self.daily_ledger
+                                .rollback(acc_key, &unclaimed_slot.lease_id);
+                        }
+                        if let Some(acc_key) = unclaimed_slot.daily_image_account_key.as_deref() {
+                            self.daily_image_ledger
                                 .rollback(acc_key, &unclaimed_slot.lease_id);
                         }
                         self.rollback_node_slot_raw(

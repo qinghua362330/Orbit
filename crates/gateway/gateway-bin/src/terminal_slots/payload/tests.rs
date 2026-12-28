@@ -76,6 +76,87 @@ fn aliases_preserve_the_canonical_receipt_path_and_never_authorize_other_routes(
 }
 
 #[test]
+fn legacy_text_routes_reserve_both_sizes_and_preserve_scope() {
+    static BUDGET: Semaphore = Semaphore::const_new(4096);
+    let proto = WireProtocol::OpenAiChat;
+    for route in ["/v1/completions", "/completions"] {
+        let mut p = post(route);
+        assert_eq!(
+            canonical_inference(&Method::POST, route),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(endpoint(&Method::GET, route), None);
+        assert!(super::super::authorized_resource(
+            &key(),
+            &p.headers,
+            &p.uri
+        ));
+        let body = Bytes::from_static(br#"{"prompt":["one","two"],"suffix":"!","stream":true}"#);
+        p.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        reserve_in(&BUDGET, &p, 256, proto)
+            .unwrap()
+            .retain(&mut p, body.len());
+        let chat = legacy::chat_input(&mut p, body).unwrap();
+        assert_eq!(BUDGET.available_permits(), 4096 - chat.len());
+        assert_eq!(p.headers[header::CONTENT_LENGTH], chat.len().to_string());
+        let value: Value = serde_json::from_slice(&chat).unwrap();
+        assert_eq!(
+            value,
+            json!({"messages":[{"role":"user","content":"one\ntwo!"}],"stream":true})
+        );
+        assert_eq!(p.uri.path(), route);
+        drop(p);
+        assert_eq!(BUDGET.available_permits(), 4096);
+    }
+    let body = Bytes::from_static(br#"{"prompt":"hi"}"#);
+    let mut p = post("/completions");
+    reserve_in(&BUDGET, &p, body.len(), proto)
+        .unwrap()
+        .retain(&mut p, body.len());
+    assert_eq!(legacy::chat_input(&mut p, body).unwrap_err().status(), 413);
+    for packet in [
+        r#"{}"#,
+        r#"{"prompt":null}"#,
+        r#"{"prompt":[]}"#,
+        r#"{"prompt":"a","prompt":"b"}"#,
+        r#"{"prompt":"a","tools":[{}]}"#,
+        r#"{"prompt":"a","functions":[{}]}"#,
+    ] {
+        assert_eq!(
+            legacy::chat_input(&mut p, Bytes::from_static(packet.as_bytes()))
+                .unwrap_err()
+                .status(),
+            400
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_incomplete_body_never_turns_into_a_synthetic_success() {
+    use crate::cp_routes::inference_extra::completions_response;
+    for raw in [
+        "not-json",
+        "{}",
+        r#"{"choices":[]}"#,
+        r#"{"error":{"message":"private"}}"#,
+    ] {
+        let res = Response::builder()
+            .header("x-request-id", "req_synthetic")
+            .body(Body::from(raw))
+            .unwrap();
+        let output = completions_response(res, "sonnet".into(), true).await;
+        assert_eq!(output.status(), 502);
+        assert_eq!(output.headers()["x-request-id"], "req_synthetic");
+        assert_eq!(output.headers()["x-should-retry"], "false");
+        assert!(
+            !String::from_utf8_lossy(&to_bytes(output.into_body(), 4096).await.unwrap())
+                .contains("private")
+        );
+    }
+}
+
+#[test]
 fn counting_never_accepts_external_labels() {
     static TEST: Semaphore = Semaphore::const_new(4096);
     for path in ["/messages/count_tokens", "/v1/responses/input_tokens"] {
@@ -140,14 +221,25 @@ fn reservations_shrink_to_actual_body_and_follow_cancellation() {
     assert_eq!(TEST.available_permits(), 2048);
 }
 
+fn count_policy(kind: InboundEndpointKind, raw: Value) -> client_admission::Policy {
+    client_admission::Policy::new(
+        Arc::new(gateway_risk::NoopPreDispatchGate),
+        Arc::new(gateway_store::RoutingSnapshot {
+            raw,
+            ..Default::default()
+        }),
+        "count-test".into(),
+        kind,
+    )
+}
+
 async fn counted(path: &str, body: Value, key: ApiKeyAuthRecord, routing: Value) -> Response {
     let kind = endpoint(&Method::POST, path).unwrap();
     count(
         key,
         post(path),
         serde_json::to_vec(&body).unwrap().into(),
-        kind,
-        &routing,
+        count_policy(kind, routing),
     )
     .await
 }
@@ -233,8 +325,7 @@ async fn counts_fail_closed_for_unavailable_context_disabled_models_or_nonlocal_
             key(),
             p,
             Bytes::new(),
-            InboundEndpointKind::OpenAiResponsesInputTokens,
-            &json!({})
+            count_policy(InboundEndpointKind::OpenAiResponsesInputTokens, json!({}))
         )
         .await
         .status(),

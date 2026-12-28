@@ -17,6 +17,7 @@ import {
 import { resetNotice } from '@/features/vm/reset-start-copy'
 import { vmSchedulableProps } from '@/features/vm/schedulable-switch'
 import { terminalRow } from './terminal-vm'
+import { attentionState } from './vm-rack-model'
 
 export type VmBatchAction =
   'recover' | 'enable' | 'disable' | 'reset' | 'delete'
@@ -159,15 +160,14 @@ export function quickSelectIds(
   visible: readonly Vm[],
   kind: 'restricted' | 'dead'
 ): string[] {
-  if (kind === 'restricted') {
-    return visible
-      .filter((vm) => !terminalRow(vm) && restrictionTitle(vm) != null)
-      .map((vm) => vm.id)
-  }
+  const restricted = kind === 'restricted'
   return visible
     .filter((vm) => {
-      const row = terminalRow(vm)
-      return row ? row.slot.state === 'error' : vmCredDead(vm)
+      if (terminalRow(vm))
+        return (
+          attentionState(vm) === (restricted ? 'restricted' : 'unavailable')
+        )
+      return restricted ? restrictionTitle(vm) != null : vmCredDead(vm)
     })
     .map((vm) => vm.id)
 }

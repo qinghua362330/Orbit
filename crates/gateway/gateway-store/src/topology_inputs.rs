@@ -123,6 +123,18 @@ fn normalize_prompt_mask_mode(v: Option<&Value>) -> &'static str {
     }
 }
 
+fn normalize_thinking_signature_replace_mode(v: Option<&Value>) -> &'static str {
+    match v
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("on") => "on",
+        Some("off") => "off",
+        _ => "inherit",
+    }
+}
+
 /// `normalizePromptMaskOverride(raw)` (scheduler-pools-repo.mjs:101).
 fn normalize_prompt_mask_override(v: Option<&Value>) -> Value {
     match v
@@ -199,6 +211,9 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
         "required_runtime_capabilities": parse_json_array(row.get("required_runtime_capabilities_json")),
         "allowed_models": parse_json_array(row.get("allowed_models_json")),
         "prompt_mask_mode": normalize_prompt_mask_mode(row.get("prompt_mask_mode")),
+        "thinking_signature_replace_mode": normalize_thinking_signature_replace_mode(
+            row.get("thinking_signature_replace_mode")
+        ),
         "members": members,
     });
     if let Some(raw) = row.get("allowed_models_json") {
@@ -536,6 +551,76 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
+    /// Today's Codex image counts per `usage_account_id` (`openai:<account id>`), or
+    /// `codex_vm:<id>` for a slot without one, from `usage_logs`
+    /// starting at `day_start_iso` (UTC RFC3339 start of the gate's reset-timezone day).
+    pub async fn load_topology_codex_daily_images_used(
+        &self,
+        day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, StoreError> {
+        let trimmed = day_start_iso.trim();
+        if trimmed.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = self.topology_client().await?;
+        let rows = match client
+            .query(TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL, &[&trimmed])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| db.code().code() == "42P01") =>
+            {
+                return Ok(HashMap::new());
+            }
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| db.code().code() == "42703") =>
+            {
+                // Older schema without `image_billing_snapshot`: fall back to row count.
+                match client
+                    .query(TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL, &[&trimmed])
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e2)
+                        if e2
+                            .as_db_error()
+                            .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
+                    {
+                        return Ok(HashMap::new());
+                    }
+                    Err(e2) => {
+                        return Err(StoreError::Database(
+                            e2.as_db_error()
+                                .map(|db| db.to_string())
+                                .unwrap_or_else(|| e2.to_string()),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
+        };
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let (Ok(account), Ok(used)) = (row.try_get::<_, String>(0), row.try_get::<_, i64>(1))
+            {
+                let k = account.trim();
+                if !k.is_empty() && used > 0 {
+                    out.insert(k.to_owned(), (used as u64).min(u32::MAX as u64) as u32);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Registered cluster node IDs (`cluster_nodes.id`) for offline detection when live
     /// `ClusterManager` state (`live_sources`) is not attached.
     ///
@@ -555,17 +640,16 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
-    /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
+    /// Same predicate as `openai_degraded::needs_recovery`. Keep the admission bit separate.
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
-    pub async fn load_topology_openai_degraded_restricted(
+    pub async fn load_topology_openai_degraded(
         &self,
-    ) -> Result<Option<HashSet<String>>, StoreError> {
+    ) -> Result<Option<HashMap<String, bool>>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
-                "SELECT vm_id FROM plugin_slot_states \
-                 WHERE plugin_id = 'openai-degraded' AND restricted = TRUE",
+                "SELECT vm_id, restricted FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' AND (restricted OR status = 'degraded')",
                 &[],
             )
             .await
@@ -586,14 +670,17 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = HashSet::with_capacity(rows.len());
+        let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
                 .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
             let id = vm_id.trim();
             if !id.is_empty() {
-                out.insert(id.to_owned());
+                let restricted = row.try_get::<_, bool>(1).map_err(|e| {
+                    StoreError::Database(format!("plugin_slot_states.restricted: {e}"))
+                })?;
+                out.insert(id.to_owned(), restricted);
             }
         }
         Ok(Some(out))
@@ -825,6 +912,34 @@ const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
      WHERE platform IN ('anthropic', 'openai') AND day_key = $1
      GROUP BY account_key";
 
+/// Rows of image-only keys carry `delivered_images` whatever the terminal status; the other keys
+/// log `image_usage.generated_images` when a successful request made a number other than one.
+/// Grouped by the account that made the images: a slot can change accounts during the day.
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str =
+    "SELECT COALESCE(NULLIF(usage_account_id, ''), 'codex_vm:' || vm_id) AS account,
+            SUM(CASE
+                WHEN image_billing_snapshot IS NOT NULL
+                THEN COALESCE((image_billing_snapshot->>'delivered_images')::bigint, 0)
+                WHEN status >= 200 AND status < 300
+                THEN COALESCE(substring(image_usage from '\"generated_images\":([0-9]+)')::bigint, 1)
+                ELSE 0
+            END)::bigint AS used
+     FROM usage_logs
+     WHERE via LIKE 'codex-images%'
+       AND vm_id IS NOT NULL AND vm_id <> ''
+       AND created_at >= $1
+     GROUP BY 1";
+
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL: &str =
+    "SELECT COALESCE(NULLIF(usage_account_id, ''), 'codex_vm:' || vm_id) AS account,
+            COUNT(*)::bigint AS used
+     FROM usage_logs
+     WHERE via LIKE 'codex-images%'
+       AND status >= 200 AND status < 300
+       AND vm_id IS NOT NULL AND vm_id <> ''
+       AND created_at >= $1
+     GROUP BY 1";
+
 #[cfg(test)]
 mod daily_sessions_sql_tests {
     use super::TOPOLOGY_DAILY_SESSIONS_USED_SQL;
@@ -843,5 +958,12 @@ mod daily_sessions_sql_tests {
         assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'anthropic'"));
         assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'openai'"));
         assert!(!TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("platform = 'anthropic'"));
+    }
+
+    #[test]
+    fn topology_codex_daily_images_sql_scopes_successful_codex_image_rows() {
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("via LIKE 'codex-images%'"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("status >= 200"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL.contains("COUNT(*)"));
     }
 }

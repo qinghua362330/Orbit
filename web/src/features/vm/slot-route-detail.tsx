@@ -15,7 +15,7 @@ import {
   type TerminalSlot,
 } from './terminal-slots'
 import { subscriptionKey } from './terminal-subscription'
-import { useCloseGuard, VmWriteGuard } from './vm-write-guard'
+import { VmWriteGuard } from './vm-write-guard'
 
 function SlotNotice({ children }: { children: ReactNode }) {
   return (
@@ -31,7 +31,6 @@ function SlotNotice({ children }: { children: ReactNode }) {
 function NativeDetails({ vm }: { vm: TerminalSlot }) {
   const [initial] = useState(vm)
   const navigate = useNavigate()
-  const close = useCloseGuard(() => void navigate({ to: '/vm' }))
   if (!sameTerminal(initial, vm))
     return <SlotNotice>槽位已变化，请重新选择。</SlotNotice>
   return (
@@ -40,8 +39,9 @@ function NativeDetails({ vm }: { vm: TerminalSlot }) {
       <TerminalSlotDetails
         key={JSON.stringify(subscriptionKey(vm))}
         vm={vm}
+        allowDispatch
         section='usage'
-        close={() => close(false)}
+        close={() => void navigate({ to: '/vm' })}
       />
     </SlotNotice>
   )
@@ -70,7 +70,8 @@ export function SlotRouteDetail({
     <SlotNotice>未找到该槽位，或当前账号无权查看。</SlotNotice>
   )
   if (me.isPending) return <VmDetailSkeleton />
-  if (!me.data || me.isError || !possibleTerminalId(id)) return unavailable
+  if (!me.data || me.isError || me.isPaused || !possibleTerminalId(id))
+    return unavailable
   const admin = me.data.role === 'admin' && isTerminalPanel()
   if (source === 'terminal' && !admin) return unavailable
   if ((!source && managed.isPending) || (admin && inventory.pending))
@@ -83,8 +84,9 @@ export function SlotRouteDetail({
   const native = inventory.slots?.filter((vm) => vm.id === id) ?? []
   if (
     native.length > 1 ||
+    inventory.failed ||
     client.getQueryState(terminalListKey)?.status === 'error' ||
-    (!native.length && (inventory.clusterUnavailable || inventory.failed))
+    (!native.length && inventory.clusterUnavailable)
   )
     return <SlotNotice>无法确认槽位来源，请在列表中重新选择。</SlotNotice>
   if (legacy && native.length)

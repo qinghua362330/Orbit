@@ -34,6 +34,8 @@ import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
+  geminiHostSyncBusy,
+  geminiHostSyncText,
   geminiMaintenanceCodeLabel,
   geminiMaintenanceErrorMessage,
   geminiPayloadLabels,
@@ -42,6 +44,7 @@ import {
   maintenanceActionLabels,
   maintenanceQueryOptions,
   startMaintenance,
+  type MaintenanceJobRequest,
   type MaintenanceRequest,
 } from '@/features/settings/gemini-maintenance'
 import {
@@ -62,7 +65,7 @@ type ReleaseOption = {
 }
 
 type ConfirmAction = {
-  request: MaintenanceRequest
+  request: MaintenanceJobRequest
   title: string
   description: string
   confirmText: string
@@ -130,6 +133,8 @@ export function CragGeminiKernelRow({
   const [copiedBootstrap, setCopiedBootstrap] = useState(false)
   const trackedJobId = useRef<string | null>(null)
   const announcedJobId = useRef<string | null>(null)
+  // An accepted update that waits for the host sync has no job of its own yet.
+  const updateQueued = useRef(false)
 
   const submit = useMutation({
     mutationKey,
@@ -138,7 +143,8 @@ export function CragGeminiKernelRow({
     retry: false,
     onSuccess: async (result) => {
       setConfirm(null)
-      if (result.job?.id) {
+      updateQueued.current = result.host_sync?.queued_update === true
+      if (result.job?.id && !updateQueued.current) {
         trackedJobId.current = result.job.id
         setDismissedJobId(null)
       }
@@ -162,11 +168,16 @@ export function CragGeminiKernelRow({
   const jobAction = job?.action ?? null
   const jobErrorCode = job?.error_code ?? null
   const running = jobStatus === 'running'
+  const syncBusy = geminiHostSyncBusy(snapshot)
+  const syncText = snapshot ? geminiHostSyncText(snapshot) : null
+  const syncQueued = snapshot?.host_sync?.queued_update === true
+  const syncQueueError = snapshot?.host_sync?.queue_error ?? null
   const geminiOperationBusy =
     (typeof qc.isMutating === 'function'
       ? qc.isMutating({ mutationKey: ['panel', 'gemini-operation'] })
       : 0) > 0
-  const busy = parentBusy || running || submit.isPending || geminiOperationBusy
+  const busy =
+    parentBusy || running || syncBusy || submit.isPending || geminiOperationBusy
   const supportsRemote = snapshot?.supports_remote_releases === true
   const bundledReleases = useMemo(
     () => snapshot?.releases ?? [],
@@ -293,6 +304,17 @@ export function CragGeminiKernelRow({
     // pending but idle, and nothing would ever fetch it again.
     if (maintenanceIdleWithoutData) void refetchMaintenance()
   }, [maintenanceIdleWithoutData, refetchMaintenance])
+
+  useEffect(() => {
+    if (!updateQueued.current || syncQueued) return
+    if (syncQueueError) {
+      updateQueued.current = false
+      toast.error(geminiMaintenanceErrorMessage(syncQueueError))
+    } else if (jobId && jobStatus === 'running') {
+      updateQueued.current = false
+      trackedJobId.current = jobId
+    }
+  }, [jobId, jobStatus, syncQueued, syncQueueError])
 
   useEffect(() => {
     if (!jobId || (jobStatus !== 'completed' && jobStatus !== 'failed')) return
@@ -491,12 +513,14 @@ export function CragGeminiKernelRow({
           ) : unavailable ? (
             <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
               <TriangleAlert aria-hidden='true' className='size-4' />
-              {orbitBootstrap
-                ? 'Gemini 维护服务未连接'
-                : unavailable.bootstrap_required
-                  ? '宿主维护未就绪，需先初始化'
-                  : (geminiMaintenanceCodeLabel(unavailable.code) ??
-                    `维护服务不可用（${unavailable.code}）`)}
+              {unavailable.host_syncing
+                ? '正在同步宿主组件，维护服务稍后恢复'
+                : orbitBootstrap
+                  ? 'Gemini 维护服务未连接'
+                  : unavailable.bootstrap_required
+                    ? '宿主维护未就绪，需先初始化'
+                    : (geminiMaintenanceCodeLabel(unavailable.code) ??
+                      `维护服务不可用（${unavailable.code}）`)}
             </span>
           ) : maintenance.isError ? (
             <span className='inline-flex flex-wrap items-center gap-1.5 text-destructive'>
@@ -672,9 +696,36 @@ export function CragGeminiKernelRow({
           </p>
         ) : null}
 
-        {canEdit && orbitBootstrap ? (
+        {canEdit && syncText ? (
+          <div
+            role='status'
+            className='mt-2 flex items-start gap-2 text-sm text-muted-foreground'
+          >
+            {syncText.active ? (
+              <Loader2
+                aria-hidden='true'
+                className='mt-0.5 size-4 shrink-0 animate-spin motion-reduce:animate-none'
+              />
+            ) : (
+              <TriangleAlert
+                aria-hidden='true'
+                className='mt-0.5 size-4 shrink-0'
+              />
+            )}
+            <span className='min-w-0 break-words'>
+              {syncText.title}：{syncText.detail}
+              {syncText.showCommand && !syncText.automatic
+                ? '手动命令在「诊断与高级维护」。'
+                : null}
+            </span>
+          </div>
+        ) : null}
+
+        {canEdit && orbitBootstrap && !unavailable?.host_syncing ? (
           <GeminiHostRequirements status={unavailable} />
-        ) : canEdit && unavailable?.bootstrap_required ? (
+        ) : canEdit &&
+          unavailable?.bootstrap_required &&
+          !unavailable.host_syncing ? (
           <div className='mt-3 space-y-2 rounded-lg border bg-muted/40 p-3 text-sm'>
             <p className='text-muted-foreground'>
               {unavailable.code === 'maintenance_endpoint_missing'

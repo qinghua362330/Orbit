@@ -1,5 +1,5 @@
-//! The active leader alone owns egress checks. An HTTP request can observe
-//! an existing verdict or wait for the monitor, but cannot schedule a probe.
+//! Only the active leader runs egress checks. Inference never schedules them.
+//! A scoped admin recovery can advance the next failed check.
 use super::workers::{ReadySlot, Worker};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -110,7 +110,7 @@ struct Registry {
 }
 
 pub(super) struct Decision {
-    target: Arc<ReadySlot>,
+    pub(super) target: Arc<ReadySlot>,
     pub entry: Entry,
     pub cached: bool,
 }
@@ -163,6 +163,38 @@ impl Drop for Change<'_> {
 }
 
 impl ProxyGuard {
+    /// Show the most recent verdict for this exact boot and binding only.
+    /// This never schedules a lookup, opens a worker connection or exposes an IP.
+    pub(super) fn annotate(&self, rows: &mut [serde_json::Value]) {
+        for row in rows {
+            let Some(fields) = row.as_object_mut() else {
+                continue;
+            };
+            fields.remove("egress_check");
+            if fields.get("state").and_then(|v| v.as_str()) != Some("ready") {
+                continue;
+            }
+            let check = || {
+                let id = fields.get("id")?.as_str()?;
+                let target = self.egress_target(Worker::for_id(id).ok()?, id)?;
+                if target.since != fields.get("since").and_then(|v| v.as_u64()) {
+                    return None;
+                }
+                let binding = match fields.get("proxy_id")? {
+                    serde_json::Value::Null => None,
+                    value => Some(value.as_str()?),
+                };
+                self.egress_result(&target, binding)
+            };
+            let status = match check() {
+                Some(true) => "ok",
+                Some(false) => "failed",
+                None => "pending",
+            };
+            fields.insert("egress_check".into(), status.into());
+        }
+    }
+
     /// Pin the visible generation before the panel reads the controller and
     /// pool. This is a snapshot, never a request to start or await a check.
     pub(super) fn egress_target(&self, owner: Worker, id: &str) -> Option<Arc<ReadySlot>> {
@@ -189,6 +221,70 @@ impl ProxyGuard {
             && target.proxy_id.as_deref() == binding_id
             && result.fresh(Instant::now()))
         .then_some(result.ok)
+    }
+
+    /// Let the existing leader repeat a failed check. No change to the
+    /// pass/fail verdict, dispatch rules, proxy, credentials or guest state.
+    /// The wait is strictly for the operator, never for inference.
+    pub(super) async fn recheck(
+        &self,
+        owner: Worker,
+        id: &str,
+        since: u64,
+        proxy_id: Option<&str>,
+    ) -> Result<Option<bool>, Unready> {
+        let mut updates = self.updated.subscribe();
+        let (target, before) = {
+            let mut registry = self.registry.lock();
+            if !registry.active || registry.changing.contains_key(id) {
+                return Err(Unready::Changed);
+            }
+            let slot = registry.slots.get_mut(id).ok_or(Unready::Changed)?;
+            if !slot.visible
+                || slot.target.worker != owner
+                || slot.target.since != Some(since)
+                || since == 0
+                || slot.target.proxy_id.as_deref() != proxy_id
+            {
+                return Err(Unready::Changed);
+            }
+            let now = Instant::now();
+            // An already fresh pass does not need repairing. A repeated
+            // click also cannot force an immediate probe storm.
+            if let Some(entry) = slot.entry
+                && (entry.ok && entry.fresh(now)
+                    || now.saturating_duration_since(entry.checked_at) < Duration::from_secs(2))
+            {
+                return Ok(Some(entry.ok));
+            }
+            if !slot.checking && slot.due > now {
+                slot.due = now;
+            }
+            (Arc::clone(&slot.target), slot.entry)
+        };
+        self.wake.notify_one();
+        let deadline = Instant::now() + FIRST_CHECK_WAIT;
+        loop {
+            {
+                let registry = self.registry.lock();
+                let slot = registry.slots.get(id).ok_or(Unready::Changed)?;
+                if !registry.active || !slot.visible || !Arc::ptr_eq(&target, &slot.target) {
+                    return Err(Unready::Changed);
+                }
+                if let Some(result) = slot.entry
+                    && slot.entry != before
+                    && result.fresh(Instant::now())
+                {
+                    return Ok(Some(result.ok));
+                }
+            }
+            if !matches!(
+                tokio::time::timeout_at(deadline, updates.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return Ok(None);
+            }
+        }
     }
 
     /// Only observe completed checks. Never wake the scanner or wait for an exit.
@@ -547,6 +643,87 @@ mod tests {
             .read(id, Instant::now() + FIRST_CHECK_WAIT)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_never_uses_a_stale_exit_or_a_controller_assertion() {
+        let guard = ProxyGuard::default();
+        let leader = guard.activate();
+        inventory(&leader, &["slot42"]);
+        let mut rows = vec![
+            serde_json::json!({"id":"slot42","state":"ready","since":1,"proxy_id":"px-1","egress_check":"ok"}),
+            serde_json::json!({"id":"slot42","state":"ready","since":2,"proxy_id":"px-1"}),
+            serde_json::json!({"id":"slot42","state":"ready","since":1,"proxy_id":"px-2"}),
+            serde_json::json!({"id":"slot42","state":"stopped","egress_check":"ok"}),
+        ];
+        guard.annotate(&mut rows);
+        assert_eq!(rows[0]["egress_check"], "pending");
+        leader.claim().unwrap().run(async { entry(false) }).await;
+        guard.annotate(&mut rows);
+        assert_eq!(rows[0]["egress_check"], "failed");
+        assert_eq!(rows[1]["egress_check"], "pending");
+        assert_eq!(rows[2]["egress_check"], "pending");
+        assert!(rows[3].get("egress_check").is_none());
+        tokio::time::advance(NEGATIVE_TTL).await;
+        guard.annotate(&mut rows);
+        assert_eq!(rows[0]["egress_check"], "pending");
+        leader.claim().unwrap().run(async { entry(true) }).await;
+        guard.annotate(&mut rows);
+        assert_eq!(rows[0]["egress_check"], "ok");
+        guard.stop();
+        guard.annotate(&mut rows);
+        assert_eq!(rows[0]["egress_check"], "pending");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_rechecks_the_same_boot_with_the_normal_monitor_only() {
+        let guard = ProxyGuard::default();
+        let leader = guard.activate();
+        inventory(&leader, &["slot42"]);
+        leader.claim().unwrap().run(async { entry(false) }).await;
+        let retry = || guard.recheck(Worker::Local, "slot42", 1, Some("px-1"));
+        assert_eq!(retry().await.unwrap(), Some(false));
+        assert!(leader.claim().is_none());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(
+            guard
+                .recheck(Worker::Local, "slot42", 2, Some("px-1"))
+                .await
+                .is_err()
+        );
+        assert!(
+            guard
+                .recheck(Worker::Local, "slot42", 1, None)
+                .await
+                .is_err()
+        );
+        assert!(leader.claim().is_none());
+        let (a, b, _) = tokio::join!(biased;
+            retry(), retry(), async {
+                let probe = leader.claim().expect("one monitor attempt");
+                assert!(leader.claim().is_none());
+                assert!(!read(&guard,"slot42").await.entry.ok);
+                probe.run(async { entry(true) }).await;
+            }
+        );
+        assert_eq!(a.unwrap(), Some(true));
+        assert_eq!(b.unwrap(), Some(true));
+        assert!(read(&guard, "slot42").await.entry.ok);
+        assert_eq!(retry().await.unwrap(), Some(true));
+        assert!(leader.claim().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_reports_pending_without_the_scanner_and_fences_restarts() {
+        let guard = ProxyGuard::default();
+        let leader = guard.activate();
+        inventory(&leader, &["slot42"]);
+        let retry = || guard.recheck(Worker::Local, "slot42", 1, Some("px-1"));
+        assert_eq!(retry().await.unwrap(), None);
+        let (answer, _) = tokio::join!(biased; retry(), async {
+            let _change = guard.changing("slot42");
+        });
+        assert!(answer.is_err());
     }
 
     #[tokio::test(start_paused = true)]

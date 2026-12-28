@@ -202,6 +202,27 @@ impl NodeSlotRuntime {
         .map_err(|e| e.message)
     }
 
+    /// Zero-restart push of the verified CRAG v2 auth CLI tree onto a running remote slot's
+    /// `slot-bin` (`/opt/kin-live`) bind mount. The control-plane half is settled before the node
+    /// is contacted, so its errors never read as SSH ones.
+    pub async fn push_auth_crag_slot(
+        &self,
+        vm: &JsObject,
+    ) -> crate::error::ClusterResult<crate::node_boot::AuthCragPush> {
+        let v = JsValue::Object(vm.clone());
+        let payload = match crate::node_boot::auth_crag_payload(&*self.env, &v)? {
+            Ok(payload) => payload,
+            Err(outcome) => return Ok(outcome),
+        };
+        let ns = NodeSession::open(&self.mgr, &Self::node_of(vm).unwrap_or_default()).await?;
+        let bs = BootSession {
+            ns: &ns,
+            rng: &*self.rng,
+        };
+        crate::node_boot::push_auth_crag_slot(&bs, &self.state, &*self.env, &v, payload).await?;
+        Ok(crate::node_boot::AuthCragPush::Pushed)
+    }
+
     /// Push sanitized credentials to a **remote custom-erofs KVM** slot: first projects `0400`
     /// credentials onto the node over SFTP (`sync_credentials`), then forwards the NDJSON RPC
     /// over SSH `direct-streamlocal` into `<host.root>/vms/<id>/kvm/agent.sock` via
@@ -427,6 +448,10 @@ impl SlotRuntime for NodeSlotRuntime {
         })
     }
 
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        self.inner.release_stopped_seat(vm)
+    }
+
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
             if Self::node_of(vm).is_none() {
@@ -497,7 +522,8 @@ pub struct LifecycleBootPort {
     /// Other slots booked on a node, bytes (`listVms` filtered, KVM overhead included).
     pub reserved_on: ReservedOn,
     pub allow_tcg: bool,
-    pub ipv6_enabled: bool,
+    /// `proxy_pool_config.ipv6_enabled`, read when a migration checks its exit.
+    pub ipv6_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Node architectures slot images exist for: production = amd64 only
     /// (`preflight::AMD64`); the arm64 throwaway test nodes pass their own (S10-06).
     pub node_arches: &'static [&'static str],
@@ -550,7 +576,7 @@ impl crate::node_migration::BootPort for LifecycleBootPort {
         (self.expected_image)(vm)
     }
     fn ipv6_enabled(&self) -> bool {
-        self.ipv6_enabled
+        (self.ipv6_enabled)()
     }
     fn allow_tcg(&self) -> bool {
         self.allow_tcg

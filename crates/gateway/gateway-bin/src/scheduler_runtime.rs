@@ -104,7 +104,14 @@ mod tests {
             .flat_map(|stem| ["sock", "cap.json", "token"].map(|ext| format!("{stem}.{ext}")))
             .collect::<Vec<_>>();
         for name in &names {
-            fs::write(dir.join(name), "placeholder").unwrap();
+            let path = dir.join(name);
+            if name.ends_with(".sock") {
+                // A regular file yields ENOTSOCK on Darwin. Leave a real
+                // socket inode behind after its listener has gone away.
+                drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            } else {
+                fs::write(path, "placeholder").unwrap();
+            }
         }
         (dir, names)
     }

@@ -60,6 +60,7 @@ import {
 import { TerminalTelemetryEditor } from './terminal-telemetry-editor'
 import { terminalVm } from './terminal-vm'
 import { TierBadge } from './vm-brief-parts'
+import { useCloseGuard } from './vm-write-guard'
 
 export type TerminalSection = 'terminal' | 'api' | 'usage' | 'telemetry'
 
@@ -73,14 +74,19 @@ export function TerminalSlotDetails({
   vm,
   section,
   login = false,
+  allowDispatch,
   close,
 }: {
   vm: TerminalSlot
   section: TerminalSection
   login?: boolean
+  allowDispatch?: boolean
   close: () => void
 }) {
   const client = useQueryClient()
+  const guard = useCloseGuard((open) => {
+    if (!open) close()
+  })
   const [quotaBoundary] = useState(() => terminalQuotaBoundary(client, vm))
   const [visited, setVisited] = useState(section === 'terminal')
   const [openedApi, setOpenedApi] = useState(section === 'api')
@@ -128,7 +134,7 @@ export function TerminalSlotDetails({
     setTab('api')
   }
   return (
-    <Sheet open onOpenChange={(open) => !open && close()}>
+    <Sheet open onOpenChange={guard}>
       <SheetContent
         className='vm-ed ve-drawer overflow-y-auto sm:max-w-none [&>*]:shrink-0'
         style={{ width: 'min(920px, 100vw)' }}
@@ -239,6 +245,7 @@ export function TerminalSlotDetails({
             ) : null}
             <TerminalSlotUsage
               vm={vm}
+              allowDispatch={allowDispatch}
               onResume={resume}
               busy={sending}
               active={tab === 'usage'}

@@ -16,7 +16,7 @@
 
 use super::js::{or, string_or_empty, trim, truthy};
 use super::lifecycle::no_lifecycle;
-use super::list::{query_param, service, unavailable};
+use super::list::{service, unavailable};
 use super::summary::{normalize_owner, summarize_vm, vm_origin_of};
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
@@ -556,7 +556,11 @@ pub async fn post_package(
     if crate::terminal_origin::linux_docker()
         && !vm2_slot::kind::is_codex_vm(&JsValue::Object(spec.vm.clone()))
     {
-        return fail(409, "terminal_package_unsupported", "Claude 槽请在新建终端槽后使用官方 Claude Code 登录。");
+        return fail(
+            409,
+            "terminal_package_unsupported",
+            "Claude 槽请在新建终端槽后使用官方 Claude Code 登录。",
+        );
     }
     let actor = ident
         .user
@@ -811,11 +815,6 @@ pub async fn reconcile_fingerprints(State(state): State<PanelState>) -> Response
     ok(
         json!({ "scanned": s[0], "reconciled": s[1], "leftover_removed": s[2], "replaced_device": s[3], "skipped": s[4] }),
     )
-}
-
-/// `?force=1` helper shared by routes that take it.
-pub fn force_flag(meta: &RequestMeta) -> bool {
-    query_param(&meta.search, "force").as_deref() == Some("1")
 }
 
 #[cfg(test)]

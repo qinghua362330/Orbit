@@ -26,7 +26,14 @@ from schema import (
     bridge_content,
     json_chunks,
 )
-from turn_options import PREFIX, bridge_name, encode
+from turn_options import (
+    PREFIX,
+    bridge_name,
+    caller_version,
+    encode,
+    tool_caller,
+    valid_builtin_arguments,
+)
 
 import contracts
 import privacy
@@ -53,6 +60,24 @@ _USAGE_DETAILS = (
 
 def _public_fields(obj, keys):
     return {k: obj[k] for k in keys if obj.get(k) is not None}
+
+
+_CLI_MODEL_IDS = {
+    "claude-fable-5.1": "claude-fable-5-1",
+    "claude-opus-5.5": "claude-opus-5-5",
+    "claude-opus-5.6": "claude-opus-5-6",
+    "claude-sonnet-5.6": "claude-sonnet-5-6",
+}
+
+
+def cli_model_id(model):
+    """Mirror vm2_sched_helpers::DOTTED_IDS only at the CLI launch boundary.
+
+    Keep the exact caller spelling for key authorization and session affinity.
+    Do not guess at future, dated or user-defined model identifiers.
+    """
+    base = model.removesuffix("[1m]")
+    return _CLI_MODEL_IDS.get(base, base) + model[len(base) :]
 
 
 def cli_models(response):
@@ -159,6 +184,18 @@ def seed_transcript(folder, messages, tools):
     return path
 
 
+def _meter_cache(usage):
+    """Only the two documented numeric counters may enter a private receipt."""
+    cache = usage.get("cache_creation")
+    if not isinstance(cache, dict):
+        return {}
+    return {
+        key: cache[key]
+        for key in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+        if type(cache.get(key)) is int and 0 <= cache[key] < 2**63
+    }
+
+
 class Slot:
     def __init__(
         self, owner, *, archive=None, row=None, official=None, quota_cache=None
@@ -184,6 +221,9 @@ class Slot:
         self.pending_echo = None
         self.pending_client = None
         self.pending_search = None
+        self.pending_programs = {}
+        self.pending_container = None
+        self.pending_skills = None
         self.loaded_tools = set()
         self.loaded_mask = None
         self.deadline = 0
@@ -207,6 +247,8 @@ class Slot:
         self.config_request = None
         self.name = ""
         self.response_id = None
+        self.response_catalog = None
+        self.unique_batch = None
         self.turns = 0
         self.first_ms = None
         self.elapsed_ms = None
@@ -225,6 +267,8 @@ class Slot:
         self.auto_claim = False
         self.reused = False
         self.meter_usage = {}
+        self.meter_cache = {}
+        self.meter_model = None
         if archive is not None:
             try:
                 if row is not None:
@@ -338,7 +382,7 @@ class Slot:
             '{"disableAllHooks":true,"autoMemoryEnabled":false}',
             "-p",
             "--model",
-            long_model if deepseek_key else req.model,
+            long_model if deepseek_key else cli_model_id(req.model),
             "--tools",
             "",
             "--strict-mcp-config",
@@ -355,7 +399,9 @@ class Slot:
             self.id,
         ]
         if req.import_history:
-            history = req.messages[:-1]
+            history = (
+                req.import_seed if req.import_seed is not None else req.messages[:-1]
+            )
             if req.results:
                 # A timed-out call and its results belong to the seed. Only
                 # the separate, new user text goes to the CLI's live input.
@@ -778,6 +824,10 @@ class Slot:
 
     def turn(self, req, emit):
         self.discard_cli = False
+        programs = set(self.pending_programs.values()) if req.live_results else set()
+        self.pending_programs = {}
+        self.pending_container = None
+        self.pending_skills = None
         if req.live_results:
             self.configure_turn(req, followup=req.prompt)
             self.deliver(req.live_results)
@@ -785,6 +835,10 @@ class Slot:
         ends = time.monotonic() + TURN_MAX_SECONDS
         calls = {}
         drafts = []
+        # Keep only bounded split positions, never raw client-tool events.
+        # A refused call or a missing MCP receipt must remain invisible.
+        argument_cuts = {}
+        remaining_cuts = 256
         deferred = []
 
         def text_event(event):
@@ -819,6 +873,8 @@ class Slot:
                     raise upstream("Unexpected second message")
                 usage = e["message"].get("usage", {})
                 usage_details.update(_public_fields(usage, _USAGE_DETAILS))
+                self.meter_cache = _meter_cache(usage)
+                self.meter_model = e["message"].get("model")
                 self.meter_usage = {
                     k: usage[k]
                     for k in (
@@ -890,6 +946,21 @@ class Slot:
                         "name": name,
                         "input": raw.get("input", {}),
                     }
+                    try:
+                        caller = tool_caller(raw.get("caller"))
+                    except ValueError:
+                        raise upstream("Invalid programmatic tool caller") from None
+                    version = caller_version(caller["type"]) if caller else "direct"
+                    if version not in req.callers.get(name, ("direct",)) or (
+                        caller and caller["tool_id"] not in programs
+                    ):
+                        raise upstream(
+                            "Tool caller does not match the active declaration"
+                        )
+                    if caller:
+                        current["caller"] = caller
+                    elif raw.get("caller") is not None:
+                        current["caller"] = {"type": "direct"}
                     calls[raw["id"]] = current
                     args = ""
                 elif raw["type"] in ASSISTANT_DATA:
@@ -900,17 +971,30 @@ class Slot:
                         current = None
                         continue
                     if raw["type"] == "server_tool_use":
+                        server_name = raw.get("name")
+                        if server_name in (
+                            "bash_code_execution",
+                            "text_editor_code_execution",
+                        ):
+                            server_name = "code_execution"
                         if (
-                            raw.get("name") not in req.hosted
-                            or raw.get("name") not in req.allowed_tools
+                            server_name not in req.hosted
+                            or server_name not in req.allowed_tools
                         ):
                             raise upstream("Unexpected server tool requested")
                         if req.choice["type"] == "none" or (
                             req.choice["type"] == "tool"
-                            and raw["name"] != req.choice["name"]
+                            and server_name != req.choice["name"]
                         ):
                             raise upstream("Model returned a disallowed server tool")
-                        hosted.append(raw["name"])
+                        if raw["name"] == "code_execution" and req.callers:
+                            if (
+                                not isinstance(raw.get("id"), str)
+                                or raw["id"] in programs
+                            ):
+                                raise upstream("Invalid code execution identifier")
+                            programs.add(raw["id"])
+                        hosted.append(server_name)
                     current = dict(raw)
                     args = ""
                     text_event(
@@ -930,7 +1014,16 @@ class Slot:
                     current["type"] in ("tool_use", "server_tool_use")
                     and d["type"] == "input_json_delta"
                 ):
-                    args += d["partial_json"]
+                    fragment = d["partial_json"]
+                    if (
+                        current["type"] == "tool_use"
+                        and args
+                        and fragment
+                        and remaining_cuts
+                    ):
+                        argument_cuts.setdefault(current["id"], []).append(len(args))
+                        remaining_cuts -= 1
+                    args += fragment
                     if current["type"] == "server_tool_use":
                         text_event({"type": kind, "index": index, "delta": d})
                 elif current["type"] == "thinking" and d["type"] in (
@@ -986,6 +1079,10 @@ class Slot:
                         )
                     ):
                         self.meter_usage[k] = value
+                # A sparse final usage delta can omit either TTL counter.
+                for k, value in _meter_cache(e.get("usage", {})).items():
+                    if value or k not in self.meter_cache:
+                        self.meter_cache[k] = value
                 msg["usage"] = {**self.meter_usage, **usage_details}
                 if reason and stop and reason != stop:
                     raise upstream("Conflicting model stop reasons")
@@ -1038,7 +1135,22 @@ class Slot:
                     raise upstream(
                         "Tool input did not match the requested strict schema"
                     )
+                builtin = req.builtins.get(block["name"])
+                if builtin and not valid_builtin_arguments(builtin, block["input"]):
+                    raise upstream("Invalid client tool arguments")
+                if "tool_id" in block.get("caller", {}):
+                    self.pending_programs[block["id"]] = block["caller"]["tool_id"]
+            if self.pending_programs:
+                container = msg.get("container")
+                key = container.get("id") if isinstance(container, dict) else container
+                if not isinstance(key, str) or not re.fullmatch(
+                    r"[0-9A-Za-z_.-]{1,256}", key
+                ):
+                    raise upstream("Missing programmatic tool container")
+                self.pending_container = key
+                self.pending_skills = req.container_skills
             self.capture(calls)
+            original_args = {block["id"]: raw for block, raw in drafts}
             for i, b in enumerate(msg["content"]):
                 if b["type"] == "tool_use":
                     deferred.append(
@@ -1048,18 +1160,27 @@ class Slot:
                             "content_block": {**b, "input": {}},
                         }
                     )
-                    deferred.append(
-                        {
-                            "type": "content_block_delta",
-                            "index": i,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": json.dumps(
-                                    b["input"], ensure_ascii=False
-                                ),
-                            },
-                        }
+                    # Only split the re-encoded, validated object. Never forward
+                    # overwritten duplicate keys or internal receipt metadata.
+                    encoded = json.dumps(
+                        b["input"], ensure_ascii=False, separators=(",", ":")
                     )
+                    cuts = ()
+                    if encoded == original_args.get(b["id"]):
+                        cuts = argument_cuts.get(b["id"], ())
+                    start = 0
+                    for end in (*cuts, len(encoded)):
+                        deferred.append(
+                            {
+                                "type": "content_block_delta",
+                                "index": i,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": encoded[start:end],
+                                },
+                            }
+                        )
+                        start = end
                     deferred.append({"type": "content_block_stop", "index": i})
         else:
             if stopped and req.tools:

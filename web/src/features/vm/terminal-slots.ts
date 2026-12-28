@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import {
   skipToken,
   useMutation,
@@ -7,9 +8,16 @@ import {
 import { toast } from 'sonner'
 import { ApiError, api } from '@/lib/api'
 import { linuxTerminals, panelPrefix, terminalKvm } from '@/lib/deployment'
-import { apiBase } from '@/lib/session'
+import { apiBase, sessionEpoch } from '@/lib/session'
 import { meQueryOptions } from '@/features/auth/queries'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
+import { possibleTerminalId } from './slot-route'
+import {
+  checkTerminalRemoval,
+  checkTerminalReply,
+  checkTerminalWriter,
+  type TerminalWriteIntent,
+} from './terminal-write'
 
 // 终端槽有自己的生命周期；不把它伪装成可批量换核或导入账号的普通 Vm。
 export const terminalModes = {
@@ -46,6 +54,10 @@ export type TerminalSlot = {
   name: string
   mode: keyof typeof terminalModes
   state: keyof typeof terminalStates
+  /** 当前启动和绑定对应的后台出口结果。旧节点不提供该字段。 */
+  egress_check?: 'ok' | 'pending' | 'failed'
+  /** 仅限本次启动的已确认接单状态。过期或旧版控制器不提供。 */
+  dispatch?: { enabled: boolean; revision: number }
   /** Start time of this boot in milliseconds. Absent on older controllers. */
   since?: number | null
   model: string
@@ -71,6 +83,11 @@ export function terminalRuntimeLabel(vm: TerminalSlot) {
 export function terminalStatus(vm: TerminalSlot) {
   return [
     terminalStates[vm.state],
+    vm.state === 'ready' && vm.egress_check === 'failed'
+      ? '出口检查未通过'
+      : vm.state === 'ready' && vm.egress_check === 'pending'
+        ? '出口待确认'
+        : '',
     terminalRuntimeLabel(vm),
     vm.node_id && vm.node_id !== 'local' ? vm.node_id : '',
   ]
@@ -100,7 +117,11 @@ export function terminalIntegrity(vm: TerminalSlot) {
 
 export const terminalRoot = '/api/panel/terminal-slots'
 export const terminalListKey = ['panel', 'terminal-slots'] as const
-const clusterUnavailableKey = ['panel', 'terminal-cluster-unavailable'] as const
+export const terminalTrashKey = ['panel', 'terminal-trash'] as const
+export const clusterUnavailableKey = [
+  'panel',
+  'terminal-cluster-unavailable',
+] as const
 export const terminalClusterWarning =
   '远端终端槽列表暂不可用，当前只显示网关服务器的终端槽。系统会自动重试。'
 
@@ -152,7 +173,7 @@ export function isTerminalPanel() {
 
 export function useTerminalSlots() {
   const me = useQuery(meQueryOptions())
-  const admin = me.data?.role === 'admin'
+  const admin = me.data?.role === 'admin' && !me.isError && !me.isPaused
   const available = isTerminalPanel()
   const enabled = admin && available
   // This flag is metadata from the same response, shared by all list consumers.
@@ -224,37 +245,65 @@ export function recyclableTerminal(vm: TerminalSlot) {
 
 export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
   const client = useQueryClient()
+  const [epoch] = useState(sessionEpoch)
   return useMutation({
+    networkMode: 'always',
     meta: { vmWrite: true },
     gcTime: 0,
     retry: false,
     mutationFn: async () => {
+      checkTerminalWriter(epoch, client)
       const current = client
         .getQueryData<TerminalSlot[]>(terminalListKey)
-        ?.find((slot) => slot.id === vm.id)
-      if (!current || !recyclableTerminal(current)) {
+        ?.filter((slot) => slot.id === vm.id)
+      if (
+        !possibleTerminalId(vm.id) ||
+        current?.length !== 1 ||
+        !recyclableTerminal(current[0]) ||
+        !recyclableTerminal(vm) ||
+        current[0].mode !== vm.mode ||
+        current[0].platform !== vm.platform ||
+        current[0].name !== vm.name ||
+        current[0].node_id !== vm.node_id ||
+        current[0].proxy_id !== vm.proxy_id ||
+        current[0].since !== vm.since
+      ) {
         throw new Error('槽位状态已变更，请刷新后重试。')
       }
-      await api(terminalPath(vm.id) + '/delete', {
+      const result = await api(terminalPath(vm.id) + '/delete', {
         method: 'POST',
         body: JSON.stringify({ confirm: true }),
         mode: 'same-origin',
         redirect: 'error',
       })
+      checkTerminalWriter(epoch, client)
+      checkTerminalRemoval(vm.id, result)
     },
     onSuccess: async () => {
       await client.cancelQueries({ queryKey: terminalListKey })
-      client.setQueryData<TerminalSlot[]>(terminalListKey, (rows = []) =>
-        rows.filter((slot) => slot.id !== vm.id)
+      if (epoch !== sessionEpoch()) return
+      client.setQueryData<TerminalSlot[] | null>(
+        terminalListKey,
+        (rows) => rows && rows.filter((slot) => slot.id !== vm.id)
       )
       void client.invalidateQueries({ queryKey: terminalListKey })
       void client.invalidateQueries({
         queryKey: apiKeysQueryOptions().queryKey,
       })
-      toast.success('已移除 ' + vm.name + '，磁盘数据和 API Key 已保留')
+      if (linuxTerminals)
+        void client.invalidateQueries({
+          queryKey: terminalTrashKey,
+          refetchType: 'none',
+        })
+      toast.success(
+        linuxTerminals
+          ? vm.name + ' 已移入回收站，磁盘数据和 API Key 已保留'
+          : '已移除 ' + vm.name + '，磁盘数据和 API Key 已保留'
+      )
       onDone()
     },
     onError: (error) => {
+      if (epoch !== sessionEpoch()) return
       void client.invalidateQueries({ queryKey: terminalListKey })
       toast.error(error.message)
     },
@@ -264,23 +313,34 @@ export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
 export function useTerminalWrite(
   request: () => Promise<TerminalSlot>,
   onDone: (slot: TerminalSlot) => void,
-  creating = false
+  intent: TerminalWriteIntent
 ) {
   const client = useQueryClient()
+  const [epoch] = useState(sessionEpoch)
   return useMutation({
+    networkMode: 'always',
     meta: { vmWrite: true },
     gcTime: 0,
     retry: false,
-    mutationFn: request,
+    mutationFn: async () => {
+      checkTerminalWriter(epoch, client)
+      const result = await request()
+      checkTerminalWriter(epoch, client)
+      return checkTerminalReply(intent, result)
+    },
     onSuccess: async (vm) => {
       await client.cancelQueries({ queryKey: terminalListKey })
-      client.setQueryData<TerminalSlot[]>(terminalListKey, (rows = []) =>
-        rows.some((row) => row.id === vm.id)
-          ? rows.map((row) => (row.id === vm.id ? vm : row))
-          : [...rows, vm]
+      if (epoch !== sessionEpoch()) return
+      client.setQueryData<TerminalSlot[] | null>(
+        terminalListKey,
+        (rows) =>
+          rows &&
+          (rows.some((row) => row.id === vm.id)
+            ? rows.map((row) => (row.id === vm.id ? vm : row))
+            : [...rows, vm])
       )
       void client.invalidateQueries({ queryKey: terminalListKey })
-      if (creating) {
+      if (intent.action === 'create') {
         void client.invalidateQueries({
           queryKey: apiKeysQueryOptions().queryKey,
         })
@@ -288,6 +348,10 @@ export function useTerminalWrite(
       }
       onDone(vm)
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => {
+      if (epoch !== sessionEpoch()) return
+      void client.invalidateQueries({ queryKey: terminalListKey })
+      toast.error(error.message)
+    },
   })
 }

@@ -211,7 +211,8 @@ export function TodoPage() {
     <Main fluid className='vm-ed ve-page m-page m-home grow'>
       <QueryGate
         loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        error={vmsQ.data ? null : vmsQ.error}
+        staleError={vmsQ.data ? vmsQ.error : null}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
@@ -220,8 +221,8 @@ export function TodoPage() {
             {todo.length
               ? `${todo.length} 台要你处理`
               : slots.length
-                ? '没有要处理的机器'
-                : '还没有机器'}
+                ? '没有要处理的虚拟机'
+                : '还没有虚拟机'}
           </h1>
           <p>
             {[

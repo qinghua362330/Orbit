@@ -11,8 +11,8 @@
 //!   proxy routes and the lifecycle's [`ExitPort`] ([`ProxyExit`]) — one writer, never a silent
 //!   rebind (boots keep or refuse, only an exit-less slot gets a first exit);
 //! - lifecycle `Deps` with `cluster` = vm2-cluster `ManagerClusterPort`;
-//! - vm2-oauth single-writer refresh (`RefreshCoordinator` → `kin-worker oauth refresh
-//!   --attempt-guard`), the credential lifecycle tracker flushed into vm2-store.
+//! - vm2-oauth single-writer refresh (`RefreshCoordinator`), the credential lifecycle tracker
+//!   flushed into vm2-store.
 //!
 //! The container execution layer (`startSlotReady` / `reloadSlotReady` / destroy / diagnose) is
 //! [`crate::cp_wire::slotexec::EngineSlotRuntime`]; its host half is attached after the
@@ -70,6 +70,8 @@ pub struct SlotPlane {
     pub allow_tcg: bool,
     pub holds: Arc<Holds>,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    /// Restarts billing when a slot or Gemini environment goes to another tenant.
+    pub owner_changes: Arc<super::owner_change::OwnerChanges>,
     pub refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     /// S2b slot identity (traits reset, create body, package import, start-path preparation).
     pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
@@ -276,6 +278,55 @@ impl vm2_oauth::lifecycle::LifecycleStore for FlusherLifecycleStore {
     }
 }
 
+/// Hand the tracker's buffer to the flusher and write it to PG in one transaction, so a swapped
+/// row, its successor and their events land together.
+pub async fn flush_lifecycles(
+    tracker: &vm2_oauth::lifecycle::LifecycleTracker,
+    store: &FlusherLifecycleStore,
+) -> Result<(), String> {
+    tracker.flush(store).await?;
+    store.0.flush().await.map(drop).map_err(|e| e.to_string())
+}
+
+/// The tracker's [`vm2_oauth::lifecycle::ColdLookup`] over PG.
+pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
+    Arc::new(move |c| {
+        let (store, slot) = (store.clone(), c.slot_id.clone());
+        let found = crate::cp_wire::hot::block(async move {
+            store.credential_lifecycles().take_over_active(&slot).await
+        })?;
+        let row = found
+            .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
+            .ok()??;
+        Some(vm2_oauth::lifecycle::LifecycleRow {
+            lifecycle_id: row.lifecycle_id,
+            credential_key: row.credential_key,
+            provider: row.provider,
+            auth_method: row.auth_method,
+            slot_id: row.slot_id,
+            slot_code: row.slot_code,
+            external_account_id: row.external_account_id,
+            email: row.email,
+            owner_user_id: row.owner_user_id,
+            load_source: row.load_source,
+            end_detail: row.end_detail,
+            actor: row.actor,
+            status: row.status,
+            loaded_at: row.loaded_at,
+            ended_at: row.ended_at,
+            end_reason: row.end_reason,
+            active_since: row.active_since,
+            active_ms: row.active_ms,
+            last_state: row.last_state.unwrap_or_else(|| "ok".into()),
+            refresh_count: row.refresh_count,
+            refresh_fail_count: row.refresh_fail_count,
+            last_refreshed_at: row.last_refreshed_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    })
+}
+
 /// The lifecycle's scheduler side effects on the embedded [`SchedulerEngine`].
 pub struct EngineSchedulerPort {
     pub engine: Arc<SchedulerEngine>,
@@ -346,6 +397,9 @@ impl WatchdogPort for HoldsWatchdog {
     }
     fn release(&self, vm_id: &str, tag: &str) {
         self.holds.release(vm_id, tag);
+    }
+    fn is_held(&self, vm_id: &str) -> bool {
+        self.holds.is_held(vm_id)
     }
     fn reset(&self, vm_id: &str) -> bool {
         if let Some(w) = self.watch.get() {
@@ -748,10 +802,9 @@ pub struct NodeSlots {
     pub local_egress: std::sync::OnceLock<Arc<LocalEgressSync>>,
 }
 
-/// `syncNodeLocalEgress()` (server.mjs:1870) at activation and on every cluster change
-/// (`onNodesChanged`, :1913): the node list is read again from PG and the proxy pool gets one
-/// local row per node (`ProxyService::bootstrap`, which also seeds `px-local` on an empty pool and
-/// never moves a slot's binding, vm2-panel P7-4).
+/// Runs at activation and on every cluster change: the node list is read again from PG and the
+/// proxy pool gets one local row per node (`ProxyService::bootstrap`, which also seeds `px-local`
+/// on an empty pool and never moves a slot's binding, vm2-panel P7-4).
 pub struct LocalEgressSync {
     pub store: vm2_store::Store,
     pub nodes: Arc<ClusterNodes>,
@@ -804,7 +857,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
             .collect()
     }
 
-    /// `onNodesChanged: () => syncNodeLocalEgress()` (server.mjs:1913), in the background.
+    /// Resyncs the scheduler, then the per-node local exits in the background.
     fn nodes_changed(&self) {
         (self.on_resync)("cluster_nodes_changed");
         let Some(sync) = self.local_egress.get().cloned() else {
@@ -833,8 +886,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
     }
 }
 
-/// The slot payload a node image is built from (`slotPayload(projectRoot, …)`,
-/// cluster/slot-image.mjs:115): vm2-hostports `slot_payload`.
+/// The slot payload a node image is built from: vm2-hostports `slot_payload`.
 pub fn slot_payload_source(
     env: &EnvMap,
     project_root: &std::path::Path,
@@ -857,7 +909,9 @@ pub fn slot_payload_source(
         package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
         env: env.clone(),
         egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(&env2, &root2, true).0)
+            Ok(crate::cp_wire::egress::resolve_egress_bin(
+                &env2, &root2, true,
+            ))
         }),
         cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
     })
@@ -889,8 +943,8 @@ impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
     }
 }
 
-/// `hostMemoryPressureOf(node.id)`: `{ level, ratio }` once the node was sampled, else null.
-fn host_memory_pressure_of(
+/// `{ level, ratio }` once the machine was sampled, else null.
+pub(crate) fn host_memory_pressure_of(
     hm: Option<&vm2_slotjobs::host_memory::HostMemoryPressure>,
     node_id: &str,
 ) -> Value {
@@ -1028,6 +1082,8 @@ pub struct SlotAssembleInputs<'a> {
     pub data_dir: PathBuf,
     pub store: &'a Store,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    /// The gateway's request costs on their way to the lifecycle rows.
+    pub costs: Arc<gateway_store::GatewayObservabilityStore>,
     pub sched: Arc<SchedulerEngine>,
     pub role: Arc<RoleCell>,
     pub on_resync: ResyncCallback,
@@ -1069,7 +1125,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ),
     );
     let mirror = Arc::new(pg_mirror(store, root.clone(), clock.clone()));
-    // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
+    // Every slot-record
     // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
     // (the store's cache routing). Installed on the plane's store and as the process hook (stores
     // built ad hoc, the S2b identity writers). The hook only queues; it never touches vm.json.
@@ -1169,7 +1225,8 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let (rows, cfg) = PgProxyPersistence::load(store)
         .await
         .map_err(|e| format!("kin-gateway: proxy pool load failed: {e}"))?;
-    let pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
+    let mut pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
+    pool.pool.vm_platform_of = slot_platform_of(vm_store.clone());
     let persistence = Arc::new(PgProxyPersistence::new(
         store.clone(),
         pool.rows(),
@@ -1223,7 +1280,20 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         }),
         clock.clone(),
     ));
-    let tracker = Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new());
+    let tracker = Arc::new(
+        vm2_oauth::lifecycle::LifecycleTracker::new()
+            .with_cold_lookup(stored_lifecycle(store.clone())),
+    );
+    let owner_changes = Arc::new(super::owner_change::OwnerChanges {
+        store: store.clone(),
+        tracker: tracker.clone(),
+        flusher: FlusherLifecycleStore(i.lifecycle_flusher),
+        costs: i.costs,
+    });
+    let on_owner = owner_changes.clone();
+    vm_store.on_owner_change(Box::new(move |before, after| {
+        on_owner.vm_changed(before, after)
+    }));
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),
@@ -1271,16 +1341,12 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ))),
     });
 
-    // Credential refresh: the single writer is kin-worker with --attempt-guard.
     // RFPUB + H11: mirror the refreshed credential metadata to vm.json (triggering PG write-through)
     // and then delegate projection to HostCredentialsService::refresh_publisher() attached in
     // control_plane.rs Step 6a (preserving local UDS, cluster-node SSH 2x retry, and custom-KVM).
     let refresh_publisher: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>> =
         Arc::new(std::sync::OnceLock::new());
     let mut executor = vm2_oauth::worker::WorkerExecutor::new(&project_root);
-    if let Some(bin) = refresh_worker_bin(|k| env.get(k)) {
-        executor.bin = bin;
-    }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
         on_resync: i.on_resync,
         vm_store: vm_store.clone(),
@@ -1297,7 +1363,6 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         Arc::new(executor),
     ));
     let _ = runtime.refresh.set(refresh.clone());
-    let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
     let node_egress = match super::refresh_record::NodeEgress::start(
         &cluster,
@@ -1326,6 +1391,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         allow_tcg,
         holds,
         tracker,
+        owner_changes,
         refresh,
         identity,
         reconcile,
@@ -1346,8 +1412,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
     let mut out = vm2_slot::env::SlotEnv::empty();
     for k in [
         "KIN_COMPUTER_BIN",
-        "KIN_WORKER_BIN",
-        "KIN_CLUSTER_WORKER_BIN",
         "KIN_KERNEL_BIN",
         "KIN_WRAP_CLI_ROOT",
         "PUBLIC_HOST",
@@ -1365,13 +1429,12 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
     out
 }
 
-/// The control plane's refresh worker, in Node's `resolvePanelWorkerBin` order:
-/// `KIN_PANEL_WORKER_BIN` first, then `KIN_WORKER_BIN`; `None` = the executor's own default.
-pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
-    ["KIN_PANEL_WORKER_BIN", "KIN_WORKER_BIN"]
-        .iter()
-        .find_map(|k| get(k).map(str::trim).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+/// The platform of a slot record: every bind path applies the per-proxy limit of that platform.
+fn slot_platform_of(vm_store: Arc<VmStore>) -> vm2_slot::exit::VmPlatformOf {
+    Box::new(move |id| {
+        let vm = vm_store.read(id).ok().flatten()?;
+        Some(vm2_slot::exit_control::slot_bind_platform(&vm))
+    })
 }
 
 #[cfg(test)]

@@ -1295,14 +1295,180 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
     ant_ctx.session_purified = true;
     ant_ctx.needs_signature_strip = true;
 
+    let ant_shared = Arc::new(ant_req);
     let ant_out = AnthropicApiDirectBuilder::default()
-        .fill(&AttemptDraft::from_shared(Arc::new(ant_req)), &ant_ctx)
+        .fill(
+            &AttemptDraft::from_shared(Arc::clone(&ant_shared)),
+            &ant_ctx,
+        )
         .unwrap();
     let ant_json = serde_json::to_string(&ant_out.payload).unwrap();
     assert!(
         !ant_json.contains("sig_unknown_ant_direct_12345678")
             && !ant_json.contains("redacted_unknown_direct_12345678"),
         "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
+    );
+
+    // 2b) On an explicit slot_switched turn, `preserve_thinking_signatures == false` strips even
+    //     same-account signatures, while `preserve_thinking_signatures == true` keeps them.
+    let mut ant_owned_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    ant_owned_req.items.push(FlatItem::user_text(0, "Hi"));
+    ant_owned_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("owned thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("ep-ant-2")),
+                "sig_owned_ant_direct_switch_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    ant_owned_req
+        .items
+        .push(FlatItem::assistant_text(1, "reply"));
+    ant_owned_req.after_parse();
+    let ant_owned_shared = Arc::new(ant_owned_req);
+
+    let mut ant_sw_ctx = ant_ctx.clone();
+    ant_sw_ctx.slot_switched = true;
+
+    let sw_strip_draft = AttemptDraft::from_shared(Arc::clone(&ant_owned_shared));
+    let sw_strip_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&sw_strip_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        !sw_strip_json.contains("sig_owned_ant_direct_switch_1234"),
+        "slot_switched with preserve_thinking_signatures=false must strip even same-account signature: {sw_strip_json}"
+    );
+
+    let mut sw_keep_draft = AttemptDraft::from_shared(ant_owned_shared);
+    sw_keep_draft.preserve_thinking_signatures = true;
+    let sw_keep_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&sw_keep_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        sw_keep_json.contains("sig_owned_ant_direct_switch_1234"),
+        "slot_switched with preserve_thinking_signatures=true must preserve signature: {sw_keep_json}"
+    );
+
+    // 2c) Even with `preserve_thinking_signatures == true`, blocks explicitly owned by a foreign
+    //     account must be rejected while unknown-owner and same-account blocks survive.
+    let mut foreign_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    foreign_req.items.push(FlatItem::user_text(0, "Hi"));
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("foreign thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-foreign")),
+                "sig_foreign_account_reject_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_foreign_account_reject_1234".to_owned(),
+                origin_account_id: Some(CompactString::const_new("acct-foreign")),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("same thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("ep-ant-2")),
+                "sig_same_account_keep_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_unknown_keep_1234".to_owned(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem::assistant_text(1, "reply"));
+    foreign_req.after_parse();
+    let mut foreign_draft = AttemptDraft::from_shared(Arc::new(foreign_req));
+    foreign_draft.preserve_thinking_signatures = true;
+    let foreign_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&foreign_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        !foreign_json.contains("sig_foreign_account_reject_1234")
+            && !foreign_json.contains("redacted_foreign_account_reject_1234"),
+        "foreign-owned thinking/redacted_thinking must be rejected even with preserve_thinking_signatures=true: {foreign_json}"
+    );
+    assert!(
+        foreign_json.contains("sig_same_account_keep_1234")
+            && foreign_json.contains("redacted_unknown_keep_1234"),
+        "same-account and unknown-owner blocks must survive preserve_thinking_signatures=true: {foreign_json}"
     );
 }
 
@@ -2502,4 +2668,253 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
         .unwrap();
     assert_eq!(out_dis.payload.model, "claude-sonnet-5-5");
     assert_eq!(out_dis.payload.context_management, None);
+}
+
+#[test]
+fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_formats() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-4-7",
+        false,
+    ));
+    req.params.thinking = ThinkingMode::Adaptive { display: None };
+    req.items.push(FlatItem::user_text(0, "resume multi-model"));
+    // Opus 4.5 V0 (summarized), Sonnet 4.6 V1-16 (empty ""), Opus 4.7 V1-15 (None), Opus 5 V2 (None),
+    // plus an unsigned block, an empty-signature block, and an empty redacted_thinking block that
+    // must never be emitted on the wire by either AnthropicApiDirectBuilder or CcNativeBuilder.
+    for (text, sig) in [
+        (Some("v0 summary".to_owned()), Some("EvUBGgyfeWS8IC1G_V0")),
+        (Some(String::new()), Some("EoYICosBCBAYAipA_V16_EMPTY")),
+        (None, Some("ErgECokBCA8YAipA_V15_NONE")),
+        (None, Some("CAISrQQKhwEIEBgC_V2_NONE")),
+        (Some("unsigned drop".to_owned()), None),
+        (Some("empty sig drop".to_owned()), Some("")),
+    ] {
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text,
+                signature: sig.map(|s| VendorSignature::new(VendorProto::Anthropic, None, s)),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+    }
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: String::new(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem::assistant_text(1, "answer"));
+    req.items.push(FlatItem::user_text(2, "continue"));
+    req.after_parse();
+
+    let expected = vec![
+        ("v0 summary", "EvUBGgyfeWS8IC1G_V0"),
+        ("", "EoYICosBCBAYAipA_V16_EMPTY"),
+        ("", "ErgECokBCA8YAipA_V15_NONE"),
+        ("", "CAISrQQKhwEIEBgC_V2_NONE"),
+    ];
+
+    let shared_req = Arc::new(req);
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-ant-omitted",
+    );
+    let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_req));
+    draft.preserve_thinking_signatures = true;
+    let built = AnthropicApiDirectBuilder::default()
+        .fill(&draft, &ctx)
+        .unwrap();
+    let wire_blocks = built.payload.messages[1]["content"].as_array().unwrap();
+    let thinking_blocks: Vec<(&str, &str)> = wire_blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .map(|b| {
+            (
+                b.get("thinking").and_then(Value::as_str).unwrap(),
+                b.get("signature").and_then(Value::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        thinking_blocks, expected,
+        "AnthropicApiDirectBuilder must emit omitted empty and None thinking blocks while dropping unsigned/empty-sig blocks"
+    );
+    assert!(
+        !wire_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("redacted_thinking")),
+        "AnthropicApiDirectBuilder must drop empty redacted_thinking blocks"
+    );
+
+    // Verify wire parity on CcNativeBuilder as well.
+    let ctx_cc = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc-omitted");
+    let mut draft_cc = AttemptDraft::from_shared(shared_req);
+    draft_cc.preserve_thinking_signatures = true;
+    let built_cc = crate::cc_native::CcNativeBuilder::new()
+        .fill_with_options(
+            &draft_cc,
+            &ctx_cc,
+            &crate::cc_native::CcNativeBuildOptions::default(),
+        )
+        .unwrap();
+    let cc_asst_blocks = built_cc
+        .payload
+        .messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .unwrap();
+    let cc_thinking_blocks: Vec<(&str, &str)> = cc_asst_blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .map(|b| {
+            (
+                b.get("thinking").and_then(Value::as_str).unwrap(),
+                b.get("signature").and_then(Value::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cc_thinking_blocks, expected,
+        "CcNativeBuilder must match AnthropicApiDirectBuilder parity and drop empty-signature thinking blocks"
+    );
+    assert!(
+        !cc_asst_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("redacted_thinking")),
+        "CcNativeBuilder must drop empty redacted_thinking blocks"
+    );
+}
+
+#[test]
+fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pairs() {
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-dirty",
+    );
+
+    // 1. Non-advisor server tool `model` stripped + root `type: object` + `anyOf` flattened +
+    //    orphan `tool_use` gets synthesized `tool_result` + invalid `server_tool_use.id` normalized.
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        false,
+    ));
+    req.items.push(FlatItem::user_text(0, "go"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": "bad/srv-id",
+                    "name": "web_search",
+                    "input": {}
+                }),
+            }),
+        },
+        cache_ttl: None,
+        cache_scope: None,
+        block_boundary: true,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_direct_orphan".to_owned(),
+            name: "lookup".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        cache_ttl: None,
+        cache_scope: None,
+        block_boundary: true,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    let mut bash = FlatToolDef::function("bash", None, Value::Null);
+    bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
+    bash.raw_server_spec = Some(json!({
+        "type": "bash_20250124",
+        "name": "bash",
+        "model": "group/ds-km"
+    }));
+    req.tools.push(bash);
+    req.tools.push(FlatToolDef::function(
+        "lookup",
+        Some("Lookup item".to_owned()),
+        json!({
+            "type": "object",
+            "anyOf": [
+                { "properties": { "id": { "type": "string" } }, "required": ["id"] },
+                { "properties": { "slug": { "type": "string" } }, "required": ["slug"] }
+            ]
+        }),
+    ));
+    req.after_parse();
+
+    let out = AnthropicApiDirectBuilder::default()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let tools = out.payload.tools.as_ref().unwrap();
+    assert!(tools[0].get("model").is_none());
+    assert!(tools[1]["input_schema"].get("anyOf").is_none());
+    assert!(tools[1]["input_schema"]["properties"].get("id").is_some());
+    assert!(tools[1]["input_schema"]["properties"].get("slug").is_some());
+    let srv_id = out.payload.messages[1]["content"][0]["id"]
+        .as_str()
+        .unwrap();
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(srv_id));
+    let last = out.payload.messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][0]["tool_use_id"], "toolu_direct_orphan");
+
+    // 2. Advisor tool with internal router model `group/ds-km` is rejected locally.
+    let mut bad_adv = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        false,
+    ));
+    bad_adv.items.push(FlatItem::user_text(0, "hi"));
+    let mut adv = FlatToolDef::function("advisor", None, Value::Null);
+    adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km"
+    }));
+    bad_adv.tools.push(adv);
+    bad_adv.after_parse();
+    assert!(
+        AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_adv)), &ctx)
+            .is_err()
+    );
 }

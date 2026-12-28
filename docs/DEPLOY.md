@@ -100,7 +100,7 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 
 保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
-Gemini 宿主支持本地签名载荷（`--gemini-payload-source DIR`）及受控维护更新。CRAGGemini `0.6.49` 将最低及标定 Antigravity CLI 版本绑定为 `1.6.0`；vm2api 新安装默认使用未修改的官方原版 `agy 1.6.0`（不改写认证资格检查），一键安装与一键升级也会根据目标载荷的 `manifest.json` 自动校验并原子升级低于 `min_agy_version` 的旧版 `agy`（已满足要求的宿主直接复用，失败保留原文件）。CRAGGemini 载荷不再公开分发；未安装 Gemini 且未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
+Linux amd64 的一键安装会准备 Gemini 宿主环境（维护服务、宿主依赖和待命的 `vm2api-gemini.service`），不下载闭源的 CRAGGemini 内核；订阅后在「设置 → Google → 宿主」下载安装，也可以用 `--gemini-payload-source DIR` 提供本地签名载荷。CRAGGemini `0.6.49` 将最低及标定 Antigravity CLI 版本绑定为 `1.6.0`；vm2api 新安装默认使用未修改的官方原版 `agy 1.6.0`（不改写认证资格检查），一键安装与一键升级也会根据目标载荷的 `manifest.json` 自动校验并原子升级低于 `min_agy_version` 的旧版 `agy`（已满足要求的宿主直接复用，失败保留原文件）。兑换和续费不需要先安装内核。没有启用过 Gemini 的机器，一键升级不会增加这些服务，需要时执行 `prepare-gemini`。`--no-start` 不准备或启动 Gemini。
 
 首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
 
@@ -129,7 +129,7 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 
 Docker 入口在覆盖共享二进制前加锁，控制面网关在整个进程生命周期持有同一把锁。`KIN_AUTO_SYNC_WRAP=1` 时，共享内核文件有变化才会在该实例开始监听后同步槽位，不向其他控制面发送 HTTP 请求。
 
-KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-worker`、`kin-kernel` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress` 等其它 helper 暴露进槽位 PATH。此后升级 worker/kernel **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
+KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-kernel`、`kin-oauth-auth` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress` 等其它 helper 暴露进槽位 PATH。此后升级 kernel / helper **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
 槽位系统镜像优先 `docker pull ghcr.io/dofastted/kin-os-*`，拉不到时在建槽阶段用仓内 Dockerfile 兜底构建（启动不阻塞）。
 
 **新建槽位的闭源依赖**：`kin-computer` 只分发编译后二进制，不公开源码。它由 `deploy/payload.json` 固定大小与 SHA256，随 Release 和控制面镜像交付；镜像入口自动安装到 `bin/kin-computer`，无需额外挂载私有源码目录。源码直接运行前执行 `npm run fetch:payload`；默认读取仓库的 `bin/kin-computer`，也可用 `KIN_COMPUTER_BIN` 指定绝对路径。二进制为 linux amd64，按 Ubuntu 22.04 / GLIBC 2.35 构建，Debian 12 与 Ubuntu 24.04 可向上兼容；ARM64 控制面通过 QEMU 运行。Docker 与 KVM 槽默认生成 Linux PC 计算机（真实 DMI 档案），不依赖 Bash 或 Python 3；手动 `--os macos` 生成 macOS 人设时才需要两者（控制面镜像已安装）。缺失时面板建槽返回 HTTP 400 `computer_service_missing`，生成失败返回 `computer_create_failed`。已有容器启动不会重新发布身份或改写主机名。
@@ -270,7 +270,7 @@ location / {
 
 ## 不用 Docker 跑控制面
 
-受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-worker`/`kin-egress`/`kin-slot-gate` 为仍在使用的 Go 组件），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
+受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-egress` 现在是 Rust `kin-proxy`，沿用原文件名），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
 
 ## 不停服升级（蓝绿）
 

@@ -77,9 +77,25 @@ impl Settings {
     }
 }
 
-// The guest enforces four simultaneous turns per owner. A tool awaiting
-// client input releases its turn, so the follow-up can use a free place.
+// Older guests and new boots start at four. A short-lived observation can
+// shrink or expand that limit, never the original key's concurrency grant.
+// The guest rechecks memory, session ownership and the plan at dispatch.
 const GUEST_LIMIT: u32 = 4;
+const MAX_TURNS: u32 = 12;
+const RESOURCE_TTL: Duration = Duration::from_secs(120);
+
+struct Resource {
+    target: std::sync::Weak<super::workers::ReadySlot>,
+    since: Instant,
+    turns: u32,
+}
+
+pub(super) fn reported_limit(headers: &HeaderMap) -> Option<u32> {
+    let mut values = headers.get_all("x-orbit-turn-limit").iter();
+    let raw = values.next()?.to_str().ok()?;
+    let n = raw.parse::<u32>().ok()?;
+    (values.next().is_none() && (1..=MAX_TURNS).contains(&n) && n.to_string() == raw).then_some(n)
+}
 
 static QUEUES: LazyLock<Mutex<HashMap<String, Arc<Queue>>>> = LazyLock::new(Default::default);
 
@@ -177,6 +193,7 @@ fn session_key(headers: &HeaderMap, key: &ApiKeyAuthRecord) -> Reply<Option<Sess
 #[derive(Default)]
 struct State {
     key_limit: u32,
+    resource: Option<Resource>,
     limit_revision: u64,
     running: u32,
     sessions: HashMap<SessionKey, u32>,
@@ -188,10 +205,20 @@ struct State {
 }
 
 impl State {
+    fn resource(&self) -> Option<&Resource> {
+        self.resource
+            .as_ref()
+            .filter(|r| r.target.strong_count() > 0 && r.since.elapsed() < RESOURCE_TTL)
+    }
+
+    fn turns(&self) -> u32 {
+        self.resource().map_or(GUEST_LIMIT, |v| v.turns)
+    }
+
     fn limit(&self) -> u32 {
         match self.key_limit {
-            0 => GUEST_LIMIT,
-            n => n.min(GUEST_LIMIT),
+            0 => self.turns(),
+            n => n.min(self.turns()),
         }
     }
 
@@ -228,7 +255,7 @@ impl State {
         if free == 0 {
             return false;
         }
-        let mut selected = [None; GUEST_LIMIT as usize];
+        let mut selected = [None; MAX_TURNS as usize];
         let mut count = 0;
         for &(id, session) in &self.waiting {
             if session.is_some()
@@ -268,6 +295,32 @@ impl State {
             bound: None,
             waited: None,
         }
+    }
+}
+
+/// Accept observations from an already authenticated request or a pinned
+/// background check only. A scheduled read must never allocate a queue.
+pub(super) fn observe(target: &Arc<super::workers::ReadySlot>, turns: u32, since: Instant) {
+    if !(1..=MAX_TURNS).contains(&turns) || since.elapsed() >= RESOURCE_TTL {
+        return;
+    }
+    let Some(queue) = QUEUES.lock().get(&target.id).cloned() else {
+        return;
+    };
+    let mut state = queue.state.lock();
+    if state.resource().is_some_and(|r| r.since > since) {
+        return;
+    }
+    let before = state.limit();
+    state.resource = Some(Resource {
+        target: Arc::downgrade(target),
+        since,
+        turns,
+    });
+    if state.limit() != before {
+        state.limit_revision = state.limit_revision.wrapping_add(1);
+        drop(state);
+        queue.changed.notify_waiters();
     }
 }
 
@@ -407,14 +460,21 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
             let changed = queue.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let revision = {
+            let (revision, expiry) = {
                 let state = queue.state.lock();
-                state
-                    .eligible(pending.ticket)
-                    .then_some(state.limit_revision)
+                (
+                    state
+                        .eligible(pending.ticket)
+                        .then_some(state.limit_revision),
+                    state.resource().map(|r| r.since + RESOURCE_TTL),
+                )
             };
             let Some(revision) = revision else {
-                changed.await;
+                if let Some(at) = expiry {
+                    let _ = tokio::time::timeout_at(at, changed).await;
+                } else {
+                    changed.await;
+                }
                 continue;
             };
             // Keep the ticket in place while rechecking the original token.
@@ -464,6 +524,8 @@ pub(super) async fn snapshot(slot: &str, key_limit: u32, configured: Option<Sett
         "waiting": state.waiting.len(),
         "waiting_session": state.waiting_session(),
         "limit": state.limit(),
+        "guest_limit": state.turns(),
+        "guest_measured": u8::from(state.resource().is_some()),
         "key_limit": state.key_limit,
         "capacity": settings.capacity,
         "timeout_ms": settings.timeout.as_millis(),

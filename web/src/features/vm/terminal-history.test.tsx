@@ -236,6 +236,8 @@ describe('历史会话', () => {
           running: 2,
           limit: 2,
           key_limit: 2,
+          guest_limit: 6,
+          guest_measured: 1,
           waiting: 4,
           capacity: 32,
           timeout_ms: 8000,
@@ -253,6 +255,8 @@ describe('历史会话', () => {
       '2 / 2',
       '4 / 32',
       '最长等待 8 秒',
+      'Key 上限 2',
+      '槽内资源上限 6',
       '队满拒绝 1',
     ])
       expect(html).toContain(text)

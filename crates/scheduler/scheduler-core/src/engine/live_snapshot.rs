@@ -24,10 +24,49 @@ fn queued_root(session_id: CompactString, count: u32) -> LiveSessionEntry {
 }
 
 impl SchedulerEngine {
+    /// A periodic candidate may have recovered, changed owner or entered cooldown while
+    /// earlier reads ran. Only query an expired positive balance on the same live slot.
+    pub fn codex_credit_check_pending(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> bool {
+        let snap = self.config.load();
+        let Some(node) = snap.get_node(key).filter(|n| n.enabled) else {
+            return false;
+        };
+        let Some(rt) = snap.get_node_rt(key) else {
+            return false;
+        };
+        let now = self.now_ms();
+        let st = rt.inner.lock();
+        snap.codex_grant(key).as_ref() == Some(grant)
+            && st.node_cooldown_until_ms <= now
+            && !admission::is_node_state_hard_unavailable(&st, Some(node), now)
+            && admission::temp_park_until_live(&st, Some(node), now).is_none()
+            && admission::codex_credit_expiry(node, Some(&st)).is_some_and(|exp| exp < now)
+            && admission::quota_soft_exhausted_with_state(
+                node,
+                Some(&st),
+                &st.snapshot_metrics_at(&node.capacity, now),
+                &snap.raw.codex_quota,
+                now,
+            )
+    }
+
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
     /// active sessions, queue depths, dry-run pool rankings (restricted sunk to bottom with valid
     /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
+        self.live_snapshot_with_credit_checks(None)
+    }
+
+    /// Collect stale positives under the same node locks as the cooldown scan. The caller
+    /// starts the checks after the snapshot has released all locks.
+    pub fn live_snapshot_with_credit_checks(
+        &self,
+        mut stale: Option<&mut Vec<(CompactString, scheduler_proto::CodexGrant)>>,
+    ) -> LiveSnapshotResponse {
         let now = self.now_ms();
         if self
             .startup_hydration_pending
@@ -96,30 +135,52 @@ impl SchedulerEngine {
         // Until a VM claims a joint wait, display the child once on the first
         // verified parent in pool ID order. An unverified pool cannot consume it.
         let mut seen_tickets = std::collections::HashSet::new();
+        // The only VM that may take a queued request, `None` when there are several.
+        let mut sole_takers = HashMap::<u64, Option<NodeKey>>::new();
         let mut waiting_pools = self.pool_queues.waiting_pool_ids();
         waiting_pools.sort_unstable();
         for pool_id in waiting_pools {
             // Queue entries outlive topology changes. Leave the shared ticket
             // for another pool if this one has no row in the current snapshot.
-            if !snap.get_pool(&pool_id).is_some_and(|pool| {
+            let Some(pool) = snap.get_pool(&pool_id).filter(|pool| {
                 pool.members
                     .iter()
                     .any(|member| member.enabled && snap.get_node(&member.node_key).is_some())
-            }) {
+            }) else {
                 continue;
-            }
+            };
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
+                    if ticket.is_claimed() || ticket.tx.is_closed() {
+                        continue;
+                    }
                     if let Some(root) = &ticket.queued_root
-                        && !ticket.is_claimed()
-                        && !ticket.tx.is_closed()
                         && seen_tickets.insert(ticket.ticket_id)
                     {
                         *queued.entry(root.clone()).or_default() += 1;
                     }
+                    for member in &pool.members {
+                        if !snap
+                            .get_node(&member.node_key)
+                            .is_some_and(|node| ticket.accepts(&snap, pool, member, node))
+                        {
+                            continue;
+                        }
+                        let taker = sole_takers
+                            .entry(ticket.ticket_id)
+                            .or_insert_with(|| Some(member.node_key.clone()));
+                        if taker.as_ref() != Some(&member.node_key) {
+                            *taker = None;
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        let mut node_waiters = node_gate_waiters;
+        for node in sole_takers.into_values().flatten() {
+            *node_waiters.entry(node).or_default() += 1;
         }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
@@ -130,6 +191,7 @@ impl SchedulerEngine {
                 let mut queued_for = |key: &scheduler_proto::ScopedSessionKey| {
                     children.remove(key).unwrap_or(0) + queued.remove(key).unwrap_or(0)
                 };
+                let session_queue_depth = node_waiters.get(&cfg.node_key).copied().unwrap_or(0);
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
                 let max_subagents = cap.max_subagents_per_session;
@@ -154,9 +216,13 @@ impl SchedulerEngine {
                 .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
-                    let weight_tier = cfg
-                        .effective_base_weight_tier_at(st.quota_reset_7d_at_ms, now)
-                        .clamp(1, 10);
+                    let codex = cfg.node_type == NodeType::CodexVm;
+                    let reset = if codex {
+                        st.codex_weight_reset_ms()
+                    } else {
+                        st.quota_reset_7d_at_ms
+                    };
+                    let weight_tier = cfg.effective_base_weight_tier_at(reset, now);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -168,9 +234,16 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
+                    if cls.stale_codex_credits
+                        && let Some(targets) = stale.as_deref_mut()
+                        && let Some(grant) = snap.codex_grant(&cfg.node_key)
+                    {
+                        targets.push((cfg.node_id.clone(), grant));
+                    }
                     let mut sessions: Vec<LiveSessionEntry> = st
                         .active_sessions
                         .iter()
@@ -285,9 +358,9 @@ impl SchedulerEngine {
                         external_in_flight: st.external_in_flight,
                         effective_in_flight: st.effective_in_flight(),
                         max_concurrency: cap.max_concurrency,
-                        effective_max_concurrency: st.effective_max_concurrency(cap),
+                        effective_max_concurrency: st.effective_max_concurrency_at(cap, now),
                         sticky_overflow: cap.sticky_overflow,
-                        sticky_overflow_usable: st.usable_overflow(cfg),
+                        sticky_overflow_usable: st.usable_overflow_at(cfg, now),
                         sticky_overflow_limit: st.overflow_limit(cfg),
                         kernel_busy: st.kernel_busy,
                         kernel_ready_slots: st.kernel_ready_slots_at(now),
@@ -306,12 +379,10 @@ impl SchedulerEngine {
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: node_gate_waiters
-                            .get(&cfg.node_key)
-                            .copied()
-                            .unwrap_or(0),
+                        session_queue_depth,
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
+                        openai_degraded: codex.then(|| st.codex_degraded()),
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
@@ -349,6 +420,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
@@ -379,9 +451,10 @@ impl SchedulerEngine {
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: 0,
+                        session_queue_depth,
                         recent_rpm: 0,
                         weight_tier,
+                        openai_degraded: None,
                         sub_weight,
                         quota_util_5h_pct: 0.0,
                         quota_util_7d_pct: 0.0,

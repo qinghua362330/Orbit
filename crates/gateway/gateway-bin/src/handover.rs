@@ -716,12 +716,14 @@ impl HandoverCoordinator {
         Ok(())
     }
 
+    #[cfg(test)]
     #[cfg(unix)]
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
         Self::flock_retry_eintr(fd, libc::LOCK_EX)
     }
 
+    #[cfg(test)]
     pub async fn handle_sigusr1_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,
@@ -867,6 +869,7 @@ impl HandoverCoordinator {
         unlock_ok
     }
 
+    #[cfg(test)]
     /// Blue-green Step 3 (`SIGUSR2`): acquire `flock` -> re-hydrate scheduler state & promote
     /// `SchedulerEngine` -> emit `standby-activated`.
     pub async fn handle_sigusr2(&self) -> bool {
@@ -1126,7 +1129,7 @@ impl HandoverCoordinator {
 
     /// Post-drain shutdown finalizer called after in-flight streams and background jobs have stopped:
     /// stop `LoadWriter` (removing `handover-load.json`) & `LoadReader` -> drain Billing -> drain
-    /// `LogSink` (including Redis `live:inflight`) -> flush observability -> durably persist `DirtyDeltaRing` -> release `FD=9` flock.
+    /// `LogSink` (including Redis `live:inflight`) -> flush observability and durably persist `DirtyDeltaRing` side by side -> release `FD=9` flock.
     pub async fn finalize_sigterm_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,
@@ -1148,14 +1151,19 @@ impl HandoverCoordinator {
         if let Some(sink) = log_sink {
             report_log_flush("SIGTERM", sink.drain(Duration::from_secs(10)).await);
         }
-        if let Some(obs) = observability {
-            let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
-        }
-        if let Some(eng) = engine {
-            let _ =
-                drain_and_persist_scheduler_state(eng, scheduler_store.map(Arc::as_ref), "SIGTERM")
-                    .await;
-        }
+        // They share no data. The caller's deadline may be shorter than a stuck usage flush.
+        let usage = async {
+            if let Some(obs) = observability {
+                let _ = tokio::time::timeout(Duration::from_secs(10), obs.flush()).await;
+            }
+        };
+        let scheduler = async {
+            if let Some(eng) = engine {
+                let store = scheduler_store.map(Arc::as_ref);
+                let _ = drain_and_persist_scheduler_state(eng, store, "SIGTERM").await;
+            }
+        };
+        tokio::join!(usage, scheduler);
         #[cfg(unix)]
         if let Err(e) = self.unlock_bootstrap_fd() {
             warn!(error = %e, "unlock_bootstrap_fd failed during SIGTERM");

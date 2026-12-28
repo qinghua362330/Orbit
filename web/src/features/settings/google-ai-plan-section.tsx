@@ -17,6 +17,7 @@ import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
+import { publicEndpoint } from '@/lib/deployment'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -54,8 +55,8 @@ export type GoogleAiPlanConfigView = {
   custom_headers: Record<string, string>
   system_prompt_mode: GoogleAiPlanSystemPromptMode
   system_prompt_text: string
-  header_timeout_ms: number
-  stream_idle_timeout_ms: number
+  header_timeout_ms: number | null
+  stream_idle_timeout_ms: number | null
   oauth_timeout_ms: number
 }
 
@@ -168,8 +169,8 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   custom_headers: {},
   system_prompt_mode: 'passthrough',
   system_prompt_text: '',
-  header_timeout_ms: 180_000,
-  stream_idle_timeout_ms: 180_000,
+  header_timeout_ms: null,
+  stream_idle_timeout_ms: null,
   oauth_timeout_ms: 600_000,
 }
 
@@ -348,10 +349,7 @@ function errorMessage(err: unknown, fallback: string): string {
 
 function CopyableEndpoint({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false)
-  const fullValue =
-    typeof window !== 'undefined' && value.startsWith('/')
-      ? `${window.location.origin}${value}`
-      : value
+  const fullValue = publicEndpoint(value)
   const handleCopy = async () => {
     const ok = await copyText(fullValue)
     if (ok) {

@@ -22,12 +22,10 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
-import { dashboardQueryOptions } from '@/features/overview/queries'
-import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { vmsListQueryOptions } from '@/features/vm/queries'
 import { quotaProbeNotice } from '@/features/vm/terminal-quota'
-import { isTerminalPanel, terminalListKey } from '@/features/vm/terminal-slots'
+import { isTerminalPanel } from '@/features/vm/terminal-slots'
 import type { FleetDialogKind } from './fleet-dialogs'
+import { invalidateFleet, refreshFleet, refreshIssue } from './fleet-refresh'
 import { fleetMode, probeFleet } from './terminal-probe'
 
 // 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
@@ -51,22 +49,6 @@ function errorText(value: unknown): string {
     )
   }
   return String(value)
-}
-
-async function invalidateFleet(qc: QueryClient) {
-  await Promise.all([
-    qc.invalidateQueries({ queryKey: terminalListKey }),
-    qc.invalidateQueries({ queryKey: ['panel', 'terminal-usage'] }),
-    qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-    qc.invalidateQueries({
-      predicate: (q) =>
-        Array.isArray(q.queryKey) &&
-        q.queryKey[0] === 'panel' &&
-        q.queryKey[1] === 'vm',
-    }),
-  ])
 }
 
 // 页头只观察已加载的清单。清单未返回时不可把终端槽交给传统批量接口。
@@ -94,7 +76,7 @@ export function FleetActions({
   const mode = useFleetMode(qc, isVmPage)
   const terminalOnly = mode !== 'legacy'
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
-  const canManage = me.data?.role === 'admin'
+  const canManage = me.data?.role === 'admin' && !me.isError && !me.isPaused
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
   const [opened, setOpened] = useState(false)
   const openDialog = (kind: FleetDialogKind) => {
@@ -104,7 +86,11 @@ export function FleetActions({
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const returnFocusRef = useRef<HTMLButtonElement | null>(null)
   const refresh = useMutation({
-    mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
+    mutationFn: () => refreshFleet(qc, onRefresh),
+    networkMode: 'always',
+    retry: false,
+    meta: { silent: true },
+    onError: (error) => toast.error(refreshIssue(error)),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
@@ -177,7 +163,11 @@ export function FleetActions({
         variant='outline'
         size='sm'
         aria-label='刷新'
-        title='刷新'
+        title={
+          terminalOnly
+            ? '刷新当前页面、套餐和额度缓存。查询官方额度请使用「额度探测」。'
+            : '刷新'
+        }
         className='max-md:size-11 max-md:border-0 max-md:bg-transparent max-md:px-0 max-md:shadow-none max-md:dark:bg-transparent'
         onClick={() => refresh.mutate()}
         loading={refresh.isPending}

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from functools import lru_cache
 
 from openai_compat import normalize_format, normalize_schema
 
@@ -45,6 +46,9 @@ MAX_OPTIONS = 96 * 1024
 MAX_EXTRA = 2 * 1024 * 1024
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SEARCH = ("web_search", "web_fetch")
+_TOOL_SEARCH = frozenset(
+    {"tool_search_tool_regex", "tool_search_tool_bm25", "tool_search_tool"}
+)
 _HOSTED = re.compile(
     r"(web_search|web_fetch|code_execution|tool_search_tool_regex|tool_search_tool_bm25)_([0-9]{8})"
 )
@@ -52,6 +56,43 @@ _ADAPTIVE_ONLY = re.compile(
     r"claude-(?:sonnet-5-5|opus-5-5|fable-5(?:-[12])?)(?:-[0-9]{8})?(?:\[[^]]+\])?$"
 )
 _EFFORT = (None, *EFFORTS)
+_CLIENT_BUILTINS = {
+    "bash_20250124": "bash",
+    "computer_20250124": "computer",
+    "computer_20251124": "computer",
+    "memory_20250818": "memory",
+    "text_editor_20250124": "str_replace_editor",
+    "text_editor_20250429": "str_replace_based_edit_tool",
+    "text_editor_20250728": "str_replace_based_edit_tool",
+}
+_CALLERS = frozenset(
+    {
+        "direct",
+        "code_execution_20250825",
+        "code_execution_20260120",
+        "code_execution_20260521",
+    }
+)
+
+
+def caller_version(kind):
+    # The service reports the 20260120 caller for both current tool versions.
+    return "code_execution_20260120" if kind == "code_execution_20260521" else kind
+
+
+def tool_caller(value):
+    if value is None or value == {"type": "direct"}:
+        return None
+    check(
+        isinstance(value, dict)
+        and value.keys() == {"type", "tool_id"}
+        and isinstance(value["type"], str)
+        and value["type"] in _CALLERS - {"direct"}
+        and isinstance(value["tool_id"], str)
+        and re.fullmatch(r"srvtoolu_[A-Za-z0-9_-]{1,160}", value["tool_id"]),
+        "Invalid programmatic tool caller",
+    )
+    return value
 
 
 def check(ok, msg):
@@ -64,14 +105,20 @@ def encode(data):
 
 
 def cache_policy(v):
+    # Official CLI environment blocks can declare global scope. This is
+    # metadata only, never authority to share a prompt across terminals.
+    ttl = v.get("ttl") if isinstance(v, dict) else None
     check(
         isinstance(v, dict)
         and v.get("type") == "ephemeral"
-        and set(v) <= {"type", "ttl"}
-        and v.get("ttl", "5m") in ("5m", "1h"),
+        and set(v) <= {"type", "ttl", "scope"}
+        and ("scope" not in v or v["scope"] == "global")
+        and (ttl is None or isinstance(ttl, str) and ttl.strip() in ("5m", "1h")),
         "Invalid cache_control. Use ephemeral with 5m or 1h TTL.",
     )
-    return v.copy()
+    if ttl is None:
+        return {"type": "ephemeral"}
+    return {"type": "ephemeral", "ttl": ttl.strip()}
 
 
 def _cache_points(body):
@@ -359,9 +406,11 @@ def _hosted(t, kind, name):
     match = _HOSTED.fullmatch(kind)
     check(match is not None, "Unsupported server tool type")
     base = match[1]
-    default = "tool_search_tool" if base.startswith("tool_search_tool_") else base
-    name = name or default
-    check(name == default, "Unexpected server tool name")
+    name = name or base
+    check(
+        name == base or (base in _TOOL_SEARCH and name == "tool_search_tool"),
+        "Unexpected server tool name",
+    )
     allowed = {"name", "type", "cache_control", "allowed_callers", "defer_loading"}
     if base in SEARCH:
         allowed.update(("max_uses", "allowed_domains", "blocked_domains"))
@@ -397,6 +446,204 @@ def _hosted(t, kind, name):
         "Invalid defer_loading",
     )
     return {**t, "type": kind, "name": name}
+
+
+def _client_builtin(t, kind):
+    """Describe a client-run tool to the CLI's MCP bridge, never to a local shell."""
+    name = _CLIENT_BUILTINS[kind]
+    check(t.get("name") == name, f"Expected {name} for {kind}")
+    allowed = {
+        "type",
+        "name",
+        "cache_control",
+        "allowed_callers",
+        "defer_loading",
+        "input_examples",
+    }
+    string = {"type": "string"}
+    required = []
+    if name == "bash":
+        description = (
+            "Ask the client to run command in its shell, or set restart to true."
+        )
+        props = {"command": string, "restart": {"type": "boolean"}}
+    elif name == "computer":
+        allowed.update(("display_width_px", "display_height_px", "display_number"))
+        width, height = t.get("display_width_px"), t.get("display_height_px")
+        check(
+            all(type(v) is int and 0 < v <= 65535 for v in (width, height)),
+            "Computer tool requires positive display dimensions",
+        )
+        display = t.get("display_number")
+        check(
+            "display_number" not in t or (type(display) is int and display >= 0),
+            "Invalid display_number",
+        )
+        description = f"Ask the client to act on its {width} by {height} pixel display"
+        if display is not None:
+            description += f" number {display}"
+        description += ". Coordinates are [x, y] in full screenshot pixels. Use text for keys or typing."
+        actions = [
+            "key",
+            "hold_key",
+            "type",
+            "cursor_position",
+            "mouse_move",
+            "left_mouse_down",
+            "left_mouse_up",
+            "left_click",
+            "left_click_drag",
+            "right_click",
+            "middle_click",
+            "double_click",
+            "triple_click",
+            "scroll",
+            "wait",
+            "screenshot",
+        ]
+        pair = {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0},
+            "minItems": 2,
+            "maxItems": 2,
+        }
+        props = {
+            "action": {"type": "string", "enum": actions},
+            "coordinate": pair,
+            "start_coordinate": pair,
+            "text": string,
+            "duration": {"type": "number", "minimum": 0},
+            "scroll_amount": {"type": "integer", "minimum": 1},
+            "scroll_direction": {
+                "type": "string",
+                "enum": ["up", "down", "left", "right"],
+            },
+        }
+        if kind == "computer_20251124":
+            allowed.add("enable_zoom")
+            check(type(t.get("enable_zoom", False)) is bool, "Invalid enable_zoom")
+            if t.get("enable_zoom"):
+                actions.append("zoom")
+                props["region"] = {**pair, "minItems": 4, "maxItems": 4}
+                description += " For zoom use region [x1, y1, x2, y2]."
+        required = ["action"]
+    else:
+        commands = ["view", "create", "str_replace", "insert"]
+        if kind == "text_editor_20250124":
+            commands.append("undo_edit")
+        description = (
+            "Ask the client to view path, create it with file_text, replace old_str with "
+            "new_str, or insert new_str after insert_line. view_range uses inclusive line numbers."
+        )
+        if kind == "text_editor_20250728":
+            allowed.add("max_characters")
+            if "max_characters" in t:
+                limit = t["max_characters"]
+                check(type(limit) is int and limit > 0, "Invalid max_characters")
+                description += f" Views are limited to {limit} characters."
+        props = {
+            "command": {"type": "string", "enum": commands},
+            "path": {"type": "string", "minLength": 1},
+            "view_range": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+            "file_text": string,
+            "old_str": string,
+            "new_str": string,
+            "insert_line": {"type": "integer", "minimum": 0},
+        }
+        required = ["command", "path"]
+        if name == "memory":
+            commands.extend(["delete", "rename"])
+            description = (
+                "Ask the client to manage memory under /memories. Use file_text to create, "
+                "old_str and new_str for replacement, insert_line and insert_text to insert, "
+                "old_path and new_path to rename. Otherwise specify path."
+            )
+            props.update(insert_text=string, old_path=string, new_path=string)
+            required = ["command"]
+    check(set(t) <= allowed, f"Unsupported fields for {kind}")
+    check(
+        t.get("allowed_callers", ["direct"]) == ["direct"],
+        "Client-side built-ins require direct calls",
+    )
+    schema = {"type": "object", "properties": props, "additionalProperties": False}
+    if required:
+        schema["required"] = required
+    return _client(
+        {
+            **{
+                k: t[k]
+                for k in (
+                    "name",
+                    "cache_control",
+                    "allowed_callers",
+                    "defer_loading",
+                    "input_examples",
+                )
+                if k in t
+            },
+            "description": f"{kind}. {description}",
+            "input_schema": schema,
+        }
+    )
+
+
+def valid_builtin_arguments(tool, args):
+    """Check action-specific fields after the tool's object schema passed."""
+    if tool["name"] == "bash":
+        return bool(args.get("command", "").strip() or args.get("restart"))
+    if tool["name"] == "computer":
+        width, height = tool["display_width_px"], tool["display_height_px"]
+        for pair in ("coordinate", "start_coordinate"):
+            if pair in args:
+                x, y = args[pair]
+                if x >= width or y >= height:
+                    return False
+        action = args["action"]
+        if action == "zoom":
+            if "region" not in args:
+                return False
+            x, y, x2, y2 = args["region"]
+            return x < x2 <= width and y < y2 <= height
+        if action in ("key", "type", "hold_key") and not args.get("text"):
+            return False
+        if action in ("hold_key", "wait") and "duration" not in args:
+            return False
+        if action == "scroll":
+            return "scroll_amount" in args and "scroll_direction" in args
+        return action not in ("mouse_move", "left_click_drag") or "coordinate" in args
+    needed = {
+        "create": ("file_text",),
+        "str_replace": ("old_str",),
+        "insert": ("insert_line", "new_str"),
+    }
+    if tool["name"] == "memory":
+        needed["insert"] = ("insert_line", "insert_text")
+        paths = {"old_path", "new_path"} if args["command"] == "rename" else {"path"}
+        if args.keys() & {"path", "old_path", "new_path"} != paths:
+            return False
+        for key in paths:
+            path = args[key]
+            if args["command"] == "view" and path in ("/memories", "/memories/"):
+                continue
+            if not path.startswith("/memories/") or not path.isprintable():
+                return False
+            if any(c in path for c in ("\\", "%", ":")) or any(
+                segment.rstrip(" .") == "" for segment in path.split("/")[2:]
+            ):
+                return False
+    return all(field in args for field in needed.get(args["command"], ()))
+
+
+@lru_cache(maxsize=16)
+def _builtin_contract(spec):
+    # These schemas come exclusively from _client_builtin. Do not share
+    # caller-supplied schemas, examples, arguments or output between requests.
+    return contracts.prepare(json.loads(spec))
 
 
 def _client(t):
@@ -449,10 +696,15 @@ def _client(t):
             and all(isinstance(x, dict) for x in t["input_examples"]),
             "Invalid input_examples",
         )
-    check(
-        t.get("allowed_callers", ["direct"]) == ["direct"],
-        "Client functions support direct calls only",
-    )
+    if "allowed_callers" in t:
+        callers = t["allowed_callers"]
+        check(
+            isinstance(callers, list)
+            and 1 <= len(callers) <= len(_CALLERS)
+            and all(isinstance(x, str) and x in _CALLERS for x in callers)
+            and len(set(callers)) == len(callers),
+            "Invalid allowed_callers",
+        )
     if t.get("strict"):
         schema = normalize_schema(schema)
     return {k: v for k, v in t.items() if k not in ("type", "input_schema")} | {
@@ -462,15 +714,22 @@ def _client(t):
 
 def _definitions(body):
     tools = body.get("tools", [])
-    check(isinstance(tools, list) and len(tools) <= 256, "Invalid tools (limit 256)")
+    check(
+        isinstance(tools, list) and len(tools) <= contracts.MAX_TOOL_DEFINITIONS,
+        f"Invalid tools (limit {contracts.MAX_TOOL_DEFINITIONS})",
+    )
     functions, definitions, strict, hosted = {}, {}, {}, set()
     advanced = False
     for t in tools:
         check(isinstance(t, dict), "Invalid tool")
         kind = t.get("type", "custom")
         check(isinstance(kind, str), "Invalid tool type")
-        local = kind in ("custom", "function")
-        v = _client(t) if local else _hosted(t, kind, t.get("name"))
+        builtin = kind in _CLIENT_BUILTINS
+        local = builtin or kind in ("custom", "function")
+        if builtin:
+            v = _client_builtin(t, kind)
+        else:
+            v = _client(t) if local else _hosted(t, kind, t.get("name"))
         name = v.get("name")
         check(
             isinstance(name, str)
@@ -486,7 +745,7 @@ def _definitions(body):
                 "description": v.get("description", ""),
                 "inputSchema": v["input_schema"],
             }
-            if v.get("strict"):
+            if builtin or v.get("strict"):
                 strict[name] = v["input_schema"]
             advanced |= bool(set(v) - {"name", "description", "input_schema"})
         else:
@@ -497,7 +756,7 @@ def _definitions(body):
         # The unmodified Claude Code client supplies a local ToolSearch
         # function and a deferred placeholder, without a hosted search tool.
         check(
-            "tool_search_tool" in hosted or "ToolSearch" in functions,
+            _TOOL_SEARCH & hosted or "ToolSearch" in functions,
             "defer_loading requires a search tool",
         )
     return functions, definitions, strict, hosted, advanced
@@ -545,8 +804,15 @@ def _choice(body, names, extra, model, effort):
     return c
 
 
-def configure(req, body, fmt, deepseek, declared_tools=None):
+def configure(
+    req, body, fmt, deepseek, declared_tools=None, *, removed_tools=frozenset()
+):
     extra = _controls(body, req.tokens, deepseek)
+    container = extra.get("container")
+    req.container_id = container.get("id") if isinstance(container, dict) else container
+    req.container_skills = (
+        container.get("skills") if isinstance(container, dict) else None
+    )
     if fmt:
         extra["output_config"] = {"format": fmt}
     budget = body.get("output_config", {}).get("task_budget")
@@ -594,15 +860,50 @@ def configure(req, body, fmt, deepseek, declared_tools=None):
                 original == {k: v for k, v in spec.items() if k != "cache_control"},
                 "Allowed tool definition changed",
             )
+    # Keep the original session/strict schemas but make the provider mirror
+    # and the independent runtime call check use the same reduced set. A
+    # removed tool may still finish its previous, ID-bound handoff.
+    restricted = not selected.keys().isdisjoint(removed_tools)
+    if restricted:
+        selected = {k: v for k, v in selected.items() if k not in removed_tools}
+        if any(t.get("defer_loading") for t in selected.values()):
+            check(
+                _TOOL_SEARCH & req.hosted & selected.keys()
+                or ("ToolSearch" in selected and "ToolSearch" in req.tools),
+                "Active deferred tools require a search tool",
+            )
     req.allowed_tools = frozenset(selected)
+    req.builtins = {
+        tool["name"]: tool
+        for tool in catalog.get("tools", [])
+        if tool.get("type") in _CLIENT_BUILTINS
+    }
+    req.callers = {}
+    provider = selected.get("code_execution", {}).get("type")
+    for name, tool in selected.items():
+        permitted = tool.get("allowed_callers")
+        if not permitted or permitted == ["direct"] or name not in req.tools:
+            continue
+        callers = frozenset(caller_version(kind) for kind in permitted)
+        check(
+            not deepseek
+            and provider
+            and callers - {"direct"} == {caller_version(provider)},
+            "Programmatic tools require a matching code_execution declaration",
+        )
+        req.callers[name] = callers
     req.public_names = {bridge_name(n): n for n in req.tools}
     check(len(req.public_names) == len(req.tools), "Ambiguous MCP tool names")
     req.choice = _choice(body, selected, extra, req.model, req.effort)
     if req.choice["type"] == "tool" and req.choice["name"] in req.tools:
+        check(
+            "direct" in req.callers.get(req.choice["name"], ("direct",)),
+            "tool_choice cannot force a programmatic-only tool",
+        )
         extra["tool_choice"]["name"] = PREFIX + bridge_name(req.choice["name"])
     # The CLI registers only MCP tools. When the wire schema needs provider
     # fields absent from MCP, mirror that same list with the exact MCP names.
-    if advanced or declared_tools is not None:
+    if advanced or declared_tools is not None or restricted:
         extra["tools"] = [
             {**t, "name": PREFIX + bridge_name(name)} if name in req.tools else t
             for name, t in selected.items()
@@ -614,9 +915,13 @@ def configure(req, body, fmt, deepseek, declared_tools=None):
             name: {k: x for k, x in t.items() if k != "cache_control"}
             for name, t in definitions.items()
         }
-        if advanced
+        if advanced or req.builtins
         else {}
     )
+    # Keep a versioned built-in distinct from a custom function with the
+    # same generated schema. Its action checks must survive a handoff.
+    for name, tool in req.builtins.items():
+        stable[name]["type"] = tool["type"]
     req.definitions = (
         stable
         if req.hosted
@@ -642,5 +947,10 @@ def configure(req, body, fmt, deepseek, declared_tools=None):
         contracts.prepare(req.output_schema) if req.output_schema is not None else None
     )
     req.strict = {
-        name: contracts.prepare(schema) for name, schema in req.strict.items()
+        name: (
+            _builtin_contract(encode(schema))
+            if name in req.builtins
+            else contracts.prepare(schema)
+        )
+        for name, schema in req.strict.items()
     }

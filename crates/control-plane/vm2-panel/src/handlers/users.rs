@@ -152,26 +152,6 @@ pub fn public_user_view(rec: &UserRecord) -> Value {
     })
 }
 
-fn input_from(rec: &UserRecord) -> UserInput {
-    UserInput {
-        id: rec.id.clone(),
-        email: Some(rec.email.clone()),
-        username: rec.username.clone(),
-        password_hash: Some(rec.password_hash.clone()),
-        role: Some(rec.role.clone()),
-        balance: Some(rec.balance),
-        concurrency: Some(rec.concurrency),
-        vm_create_quota: Some(rec.vm_create_quota),
-        status: Some(rec.status.clone()),
-        enabled: Some(rec.enabled),
-        notes: Some(rec.notes.clone()),
-        last_login_at: rec.last_login_at.clone(),
-        last_active_at: rec.last_active_at.clone(),
-        created_at: rec.created_at.clone(),
-        updated_at: rec.updated_at.clone(),
-    }
-}
-
 fn store_failure(e: impl std::fmt::Display, code: &'static str) -> Response {
     json(
         StatusCode::BAD_REQUEST,
@@ -326,7 +306,9 @@ async fn create(
     } else {
         clamp_vm_create_quota(quota_in, 0.0)
     };
-    let hash = crate::password::hash_password(&assert_password(password)?);
+    let hash = crate::password_work::hash(&assert_password(password)?)
+        .await
+        .map_err(|_| UserError::new("create_failed", "密码处理暂不可用"))?;
     let role = assert_role(state, Some(&role_value))?;
     let now = svc.store.now_iso();
     let input = UserInput {
@@ -380,7 +362,15 @@ async fn update_user(
         Ok(b) => b,
         Err(e) => return store_failure(e, "update_failed"),
     };
-    let rec = match update(&state, svc, &id, &patch_body, auth.user_id.as_deref()).await {
+    let rec = match update(
+        &state,
+        svc,
+        before.as_ref(),
+        &patch_body,
+        auth.user_id.as_deref(),
+    )
+    .await
+    {
         Ok(Some(rec)) => rec,
         Ok(None) => {
             return json(
@@ -389,7 +379,7 @@ async fn update_user(
             );
         }
         Err(e) => {
-            let status = if e.code == "last_admin" || e.code == "self_disable" {
+            let status = if matches!(e.code, "last_admin" | "self_disable" | "user_changed") {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
@@ -420,15 +410,24 @@ async fn update_user(
 async fn update(
     state: &PanelState,
     svc: &crate::services::PanelData,
-    id: &str,
+    before: Option<&UserRecord>,
     patch: &Value,
     actor_id: Option<&str>,
 ) -> Result<Option<UserRecord>, UserError> {
     let users = svc.store.users();
     let fail = |e: vm2_store::StoreError| UserError::new("update_failed", e.to_string());
-    let Some(rec) = users.get_by_id(id).await.map_err(fail)? else {
+    let Some(rec) = before else {
         return Ok(None);
     };
+    let mut next = UserInput::default();
+    let password_in = prop(patch, "password");
+    if !is_nullish(password_in) && !js_string(password_in).is_empty() {
+        next.password_hash = Some(
+            crate::password_work::hash(&assert_password(password_in)?)
+                .await
+                .map_err(|_| UserError::new("update_failed", "密码处理暂不可用"))?,
+        );
+    }
     let role_in = prop(patch, "role");
     let enabled_in = prop(patch, "enabled");
     let needs_admin_count = (!is_nullish(role_in) && rec.role == "admin")
@@ -438,7 +437,6 @@ async fn update(
     } else {
         2
     };
-    let mut next = input_from(&rec);
     if !is_nullish(role_in) {
         let role = assert_role(state, role_in)?;
         if rec.role == "admin" && role != "admin" && enabled_admins <= 1 {
@@ -456,12 +454,6 @@ async fn update(
         }
         next.enabled = Some(enabled);
     }
-    let password_in = prop(patch, "password");
-    if !is_nullish(password_in) && !js_string(password_in).is_empty() {
-        next.password_hash = Some(crate::password::hash_password(&assert_password(
-            password_in,
-        )?));
-    }
     let quota_in = prop(patch, "vm_create_quota");
     if !is_nullish(quota_in) {
         next.vm_create_quota =
@@ -472,7 +464,12 @@ async fn update(
         next.concurrency = Some(assert_concurrency(conc_in)?);
     }
     next.updated_at = Some(svc.store.now_iso());
-    users.update(&next).await.map_err(fail)
+    users
+        .update_access_if_current(rec, &next)
+        .await
+        .map_err(fail)?
+        .map(Some)
+        .ok_or_else(|| UserError::new("user_changed", "用户资料已变化，请刷新后重新提交"))
 }
 
 /// `DELETE /api/panel/users/:id`.

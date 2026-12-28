@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tierVisual } from '@/lib/tier-visual'
 import { claudeTier, vmBuckets } from '@/lib/vm-status'
 import { SlotRouteDetail } from './slot-route-detail'
+import { terminalDayStart } from './terminal-day'
 import { TerminalLoginSession } from './terminal-login-session'
 import {
   discardTerminalQuota,
@@ -25,11 +26,12 @@ import {
   subscriptionKey,
   terminalSubscriptionOptions,
 } from './terminal-subscription'
+import { terminalUsageScope } from './terminal-summary'
 import { terminalRow, terminalTierLabel, terminalVm } from './terminal-vm'
 import { fleetSummary, slotAction, slotReason } from './vm-brief-model'
 import { TierBadge } from './vm-brief-parts'
 import { VmPosture } from './vm-posture'
-import { vmListState } from './vm-rack-model'
+import { needsAttention, vmListState } from './vm-rack-model'
 import { filterVms } from './vm-table'
 
 const { panelUrl, tokenKey } = await vi.hoisted(
@@ -78,6 +80,22 @@ const vm = (data: unknown, value = slot) =>
   terminalVm(value, undefined, undefined, parseSubscription(data))
 let client: QueryClient
 
+it('只采用当前绑定的出口结论，保留电源开关并分开显示待确认状态', () => {
+  const failed = vm(pro, { ...slot, egress_check: 'failed' })
+  expect(failed.status).toBe('running')
+  expect(vmListState(failed)).toBe('unavailable')
+  expect(needsAttention(failed)).toBe(true)
+  expect(slotReason(failed, Date.now())).toContain('出口检查未通过')
+  const pending = vm(pro, { ...slot, egress_check: 'pending' })
+  expect(vmListState(pending)).toBe('restricted')
+  expect(slotReason(pending, Date.now())).toContain('出口待确认')
+  const ready = { ...slot, egress_check: 'ok' as const }
+  expect(vmListState(terminalVm(ready))).toBe('restricted')
+  expect(vmListState(vm(pro, ready))).toBe('normal')
+  expect(vmListState(vm({ status: 'signed_out' }, ready))).toBe('unavailable')
+  expect(vmListState(vm(pro))).toBe('normal')
+})
+
 beforeEach(() => {
   client = new QueryClient()
   vi.stubGlobal('location', new URL('http://127.0.0.1:8787'))
@@ -93,6 +111,41 @@ afterEach(() => {
 })
 
 describe('原生 Claude 套餐', () => {
+  it('管理员日志深链沿用本次用量的接单开关，普通用户和无权限快照不显示', () => {
+    client.setQueryData(terminalListKey, [slot])
+    const key = [
+      'panel',
+      'terminal-usage',
+      terminalPath(slot.id),
+      true,
+      terminalDayStart(),
+      ...terminalUsageScope(slot),
+    ]
+    const today = { requests: 0, errors: 0, total_tokens: 0 }
+    const report = {
+      today,
+      totals: today,
+      recent: [],
+      dispatch: { enabled: false, revision: 41 },
+    }
+    client.setQueryData(key, report)
+    const view = () =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <SlotRouteDetail id={slot.id} source='terminal'>
+            托管槽
+          </SlotRouteDetail>
+        </QueryClientProvider>
+      )
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    expect(view()).toContain('恢复接单 原生槽')
+    client.setQueryData(key, { ...report, snapshot_ms: 111 })
+    expect(view()).not.toContain('恢复接单 原生槽')
+    client.setQueryData(key, report)
+    client.setQueryData(['panel', 'me'], { role: 'user' })
+    expect(view()).not.toContain('恢复接单 原生槽')
+    expect(read).not.toHaveBeenCalled()
+  })
   it.each([
     ['free', null, null, 'Free'],
     ['pro', null, null, 'Pro'],

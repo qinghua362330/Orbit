@@ -1,4 +1,10 @@
-import { act, useLayoutEffect, type ReactNode } from 'react'
+import {
+  act,
+  Children,
+  isValidElement,
+  useLayoutEffect,
+  type ReactNode,
+} from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import {
   environmentManager,
@@ -10,6 +16,8 @@ import type { Vm } from '@/types/panel-vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
 import type { TerminalCommand } from './terminal-commands'
+import { TerminalDispatch } from './terminal-dispatch'
+import { TerminalProxyDialog } from './terminal-proxy-dialog'
 import {
   discardTerminalQuota,
   probeTerminalQuota,
@@ -25,6 +33,7 @@ import {
   terminalListKey,
   terminalPath,
   useTerminalSlots,
+  useTerminalWrite,
   type TerminalSlot,
 } from './terminal-slots'
 import { refreshTerminalSubscription } from './terminal-subscription'
@@ -40,6 +49,25 @@ const ui = vi.hoisted(() => ({
   click: vi.fn<() => void>(),
   toggle: vi.fn<(checked: boolean) => void>(),
   checked: false,
+  confirm: vi.fn<() => void>(),
+  confirmOpen: false,
+  confirmDisabled: false,
+}))
+vi.mock('@/components/confirm-dialog', () => ({
+  ConfirmDialog: ({
+    open,
+    disabled,
+    handleConfirm,
+  }: {
+    open: boolean
+    disabled?: boolean
+    handleConfirm?: () => void
+  }) => {
+    ui.confirmOpen = open
+    ui.confirmDisabled = !!disabled
+    ui.confirm.mockImplementation(handleConfirm ?? (() => {}))
+    return null
+  },
 }))
 vi.mock('@/lib/api', async (original) => ({
   ...(await original<typeof import('@/lib/api')>()),
@@ -174,6 +202,87 @@ function render(child: ReactNode) {
     )
   )
 }
+it('离线点击不排队，2xx 空回执不污染列表，只有已确认的新槽才进入后续步骤', async () => {
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(terminalListKey, [])
+  const next = vi.fn()
+  const submit = vi.fn<() => Promise<TerminalSlot>>()
+  let send!: () => void
+  function Create() {
+    const write = useTerminalWrite(submit, next, {
+      action: 'create',
+      slot,
+      existing: [],
+    })
+    useLayoutEffect(() => {
+      send = write.mutate
+    }, [write.mutate])
+    return null
+  }
+  await render(<Create />)
+  await tick(0, () => onlineManager.setOnline(false))
+  await tick(0, send)
+  await tick(0, () => onlineManager.setOnline(true))
+  expect(submit).not.toHaveBeenCalled()
+  submit.mockResolvedValueOnce({} as TerminalSlot)
+  await tick(0, send)
+  expect(next).not.toHaveBeenCalled()
+  expect(client.getQueryData(terminalListKey)).toEqual([])
+  submit.mockResolvedValueOnce(slot)
+  await tick(0, send)
+  expect(next).toHaveBeenCalledExactlyOnceWith(slot)
+  expect(client.getQueryData(terminalListKey)).toEqual([slot])
+  client.setQueryData(['panel', 'me'], { role: 'user' })
+  await tick(0, send)
+  expect(submit).toHaveBeenCalledTimes(2)
+})
+it('接单切换必须确认，失效版本和离线不发请求，连点也只写一次', async () => {
+  const current = { enabled: true, revision: 40 }
+  client.setQueryData(terminalListKey, [{ ...slot, dispatch: current }])
+  await render(<TerminalDispatch slot={slot} current={current} />)
+  await tick(0, () => ui.toggle(false))
+  expect(ui.confirmOpen).toBe(true)
+  expect(posts()).toHaveLength(0)
+  await render(
+    <TerminalDispatch slot={slot} current={{ ...current, revision: 41 }} />
+  )
+  expect(ui.confirmDisabled).toBe(true)
+  await tick(0, ui.confirm)
+  expect(posts()).toHaveLength(0)
+  await render(<TerminalDispatch key='fresh' slot={slot} current={current} />)
+  await tick(0, () => ui.toggle(false))
+  await tick(0, () => onlineManager.setOnline(false))
+  await tick(0, ui.confirm)
+  await tick(0, () => onlineManager.setOnline(true))
+  expect(posts()).toHaveLength(0)
+  let finish!: (value: unknown) => void
+  vi.mocked(api).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      })
+  )
+  await tick(0, () => {
+    ui.confirm()
+    ui.confirm()
+  })
+  expect(ui.confirmDisabled).toBe(true)
+  expect(posts()).toEqual([
+    [
+      terminalPath(slot.id) + '/dispatch',
+      expect.objectContaining({
+        body: JSON.stringify({ enabled: false, revision: 40 }),
+      }),
+    ],
+  ])
+  await tick(0, () => finish({ enabled: false, revision: 41 }))
+  expect(ui.confirmOpen).toBe(false)
+  expect(client.getQueryData(terminalListKey)).toEqual([
+    { ...slot, dispatch: { enabled: false, revision: 41 } },
+  ])
+  expect(posts()).toHaveLength(1)
+})
+
 it('槽列表后台刷新失败时保留旧行并报错，重新获取成功后解除告警', async () => {
   let view: ReturnType<typeof useTerminalSlots>
   function Inventory() {
@@ -199,6 +308,42 @@ it('槽列表后台刷新失败时保留旧行并报错，重新获取成功后�
 })
 
 describe('列表中的套餐查询不触发额度探测', () => {
+  it('隐藏页按列表缓存区分接单和暂停，切页不主动刷新隐藏槽的用量或探测额度', async () => {
+    let snapshot!: Vm[]
+    const sample = Array.from({ length: 40 }, (_, i) => ({
+      ...slot,
+      id: 'slot' + (i + 10),
+      dispatch: { enabled: i % 2 === 0, revision: i + 1 },
+    }))
+    function Grid() {
+      const { slots, watch } = useTerminalInventory([], sample)
+      useLayoutEffect(() => {
+        snapshot = slots
+        watch([terminalSelectionId(sample[0].id)])
+      }, [slots, watch])
+      return null
+    }
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (url.endsWith('/subscription'))
+        return { status: 'ok', subscription_type: 'team' }
+      if (url.endsWith('/quota')) return empty
+      return { today: { requests: 0 } }
+    })
+    await render(<Grid />)
+    await tick(15_100)
+    expect(snapshot.filter((vm) => vm.schedulable === false)).toHaveLength(20)
+    expect(
+      snapshot.filter((vm) => vm.availability_state === 'unavailable')
+    ).toHaveLength(20)
+    const active = vi
+      .mocked(api)
+      .mock.calls.filter(([url]) => !url.endsWith('/subscription'))
+    expect(active.length).toBeGreaterThan(0)
+    expect(
+      active.every(([url]) => url.startsWith(terminalPath(sample[0].id) + '/'))
+    ).toBe(true)
+    expect(posts()).toHaveLength(0)
+  })
   const plan = terminalPath(slot.id) + '/subscription'
   const reads = () =>
     vi.mocked(api).mock.calls.filter(([path]) => path === plan)
@@ -347,15 +492,18 @@ describe('列表中的套餐查询不触发额度探测', () => {
     await render(<List />)
     await tick(5)
     expect(current.health_24h?.[0]).toEqual([7, 0])
+    expect(terminalRow(current)?.usageState).toBeUndefined()
     requests = 0
     await tick(15_100)
     expect(current.health_24h).toBeUndefined()
+    expect(terminalRow(current)?.usageState).toBe('unavailable')
     expect(current.today_requests).toBeUndefined()
     expect(terminalTierLabel(current)).toBe('Max')
     expect(terminalRow(current)?.quota?.five_hour?.used_percentage).toBe(15)
     requests = 9
     await tick(15_100)
     expect(current.health_24h?.[0]).toEqual([9, 0])
+    expect(terminalRow(current)?.usageState).toBeUndefined()
     expect(current.today_requests).toBe(9)
     expect(posts()).toHaveLength(0)
   })
@@ -532,7 +680,11 @@ describe('前台同步原生槽额度快照', () => {
     let requests = 2
     vi.mocked(api).mockImplementation(async (url) => {
       if (url === path) return snapshot(requests)
-      return { today: { requests, errors: 0, cancelled: 0 }, recent: [] }
+      return {
+        today: { requests, errors: 0, cancelled: 0 },
+        totals: { requests },
+        recent: [],
+      }
     })
     await render(
       <>
@@ -613,6 +765,24 @@ describe('原生额度的主动探测必须由用户明确触发', () => {
     expect(ui.checked).toBe(false)
     await tick(quotaLife)
     expect(posts()).toHaveLength(2)
+  })
+  it('代理菜单只打开代理配置，不加载用量抽屉或发送测试请求', async () => {
+    let command!: TerminalCommand
+    let dialogs: ReactNode
+    function Menu() {
+      const { act: run, dialogs: content } = useTerminalInventory([], [slot])
+      useLayoutEffect(() => {
+        command = run
+        dialogs = content.props.children
+      }, [run, content])
+      return null
+    }
+    await render(<Menu />)
+    await tick(0, () => command('proxy', [slot]))
+    const open = Children.toArray(dialogs)
+    expect(open).toHaveLength(1)
+    expect(isValidElement(open[0]) && open[0].type).toBe(TerminalProxyDialog)
+    expect(posts()).toHaveLength(0)
   })
   it('列表的查看统计和代理菜单不探测，探测用量直接提交一次', async () => {
     let command!: TerminalCommand

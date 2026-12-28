@@ -24,6 +24,7 @@ TIMEOUT = 12
 MAX_OUTPUT = 2 * 1024 * 1024
 WINDOWS = ("five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus")
 _FRESH_MS = 300_000
+PLAN_TTL = 300
 _PLANS = ("free", "pro", "max", "team", "enterprise")
 _MAX_TIERS = ("default_claude_max_5x", "default_claude_max_20x")
 _PROFILE_LIMIT = 256 * 1024
@@ -151,14 +152,18 @@ def login_status(report):
     return "ok"
 
 
-def subscription(report, home, version):
+def subscription(report, home, version, *, allow_local=True):
     """Project the CLI report onto the public plan vocabulary, never a default."""
     status = login_status(report)
     if status != "ok":
         return {"status": status}
     plan = report.get("subscriptionType")
     tier = report.get("rateLimitTier")
-    if version[-1] and (plan is None or (plan == "max" and tier is None)):
+    if (
+        allow_local
+        and version[-1]
+        and (plan is None or (plan == "max" and tier is None))
+    ):
         local, local_tier = _local_plan(home, version, report)
         if plan is not None and local not in (None, plan):
             return {"status": "unknown"}
@@ -197,6 +202,11 @@ OPTIONS = (
 
 def _empty(status):
     return {"status": status, **dict.fromkeys(WINDOWS)}
+
+
+def inactive_capacity(status="busy"):
+    window = status if status in ("busy", "signed_out", "unsupported") else "empty"
+    return {"status": status}, {**_empty(window), "checked_at_ms": None, "stale": False}
 
 
 class _Observer:
@@ -273,6 +283,7 @@ class Cache:
         self._generation = object()
         self._last = _empty(status)
         self._bound = None
+        self._plan = None
         self._active_at = None
         self._observations = {}
         self._next = 0
@@ -341,6 +352,42 @@ class Cache:
         with self._lock:
             self._sync_profile()
             return self._view(status)
+
+    def project(self, epoch, version, plan, *, partial=False):
+        """Retain only the validated, identity-free plan of an existing probe."""
+        with self._lock:
+            source = version[-1][:4] if version[-1] else None
+            if self._version != source or self._bound not in (None, version):
+                self._reset()
+            self._version = source
+            self._bound = version
+            old = self._plan
+            now = time.monotonic()
+            if partial and old and old[0] == epoch and now < old[1]:
+                # The scheduled CLI status can lack the detailed tier. Do not
+                # discard, or extend, an earlier verified multiplier for it.
+                same = old[2].get("subscription_type") == plan.get("subscription_type")
+                if same and old[2].keys() - plan.keys():
+                    return
+            self._plan = epoch, now + PLAN_TTL, plan.copy()
+
+    def capacity(self, epoch):
+        """Memory only. Never wait for an account check or touch guest HOME."""
+        if not self._lock.acquire(blocking=False):
+            return inactive_capacity()
+        try:
+            if self._plan:
+                observed, expires, plan = self._plan
+                if epoch != observed:
+                    return inactive_capacity("unknown")
+                if time.monotonic() < expires:
+                    return plan.copy(), self._view()
+            status = self._last["status"]
+            if status not in ("signed_out", "unsupported"):
+                status = "unknown"
+            return {"status": status}, self._view()
+        finally:
+            self._lock.release()
 
     def passive(self, home, session_id):
         """Pin this process before launch. No CLI call or credential read."""

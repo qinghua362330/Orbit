@@ -77,6 +77,7 @@ export function TerminalTelemetryEditor({
   const [edit, setEdit] = useState<TerminalPolicy>()
   const locked = useIsMutating({ mutationKey: policyWrites }) > 0
   const save = useMutation({
+    networkMode: 'always',
     mutationKey: policyWrites,
     retry: false,
     gcTime: 0,

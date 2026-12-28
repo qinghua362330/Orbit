@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from email.message import Message
 from http.client import HTTPConnection
@@ -10,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import admission
 import mock_model
 import resident
 import runtime
@@ -17,8 +19,10 @@ from demo_files import pdf
 from gateway import Gateway, Handler, selectors, start_gateway
 from runtime import Failure
 from schema import Request, digest
+from test_admission import wire
 from test_gateway import ALMA_BASH, TOOL, A, assistant, result, text_of, user
 from test_media import IMAGE, block
+from test_preclaim import channel, packet, receive
 
 
 SEARCH = {
@@ -81,6 +85,94 @@ class OfflineHistoryCase(unittest.TestCase):
         req.chat = False
         req.previous_id = req.response_id = None
         return req
+
+
+class HistoryImportTests(OfflineHistoryCase):
+    @staticmethod
+    def call(key):
+        return {
+            "type": "tool_use",
+            "name": TOOL["name"],
+            "id": key,
+            "input": {"id": "42"},
+        }
+
+    def test_repair_is_confined_to_new_history_not_delivery_or_retries(self):
+        past = [
+            user("previous question"),
+            assistant({"content": [self.call("one"), self.call("two")]}),
+            result("one", "first receipt"),
+            result("one", "duplicate"),
+            result("unknown", "<system-reminder>orphan</system-reminder>"),
+            {"role": "assistant", "content": "finished"},
+            user("new question"),
+        ]
+        for route in ("/v1/messages", "/v1/chat/completions", "/v1/responses"):
+            with self.subTest(route=route):
+                req = self.messages_request(past)
+                req.path = route
+                original = digest(req.messages)
+                slot = self.g.claim(self.owner, req)
+                self.assertTrue(req.import_history)
+                self.assertFalse(req.live_results)
+                self.assertEqual(req.prompt, "new question")
+                self.assertEqual(digest(req.messages), original)
+                paired, missing, duplicate, orphan = req.import_seed[2]["content"]
+                self.assertEqual(paired["content"], "first receipt")
+                self.assertEqual(missing["tool_use_id"], "two")
+                self.assertTrue(missing["is_error"])
+                for block, label in ((duplicate, "duplicate"), (orphan, "orphan")):
+                    self.assertEqual(block["type"], "text")
+                    self.assertIn(label, block["text"])
+                    self.assertNotIn("<system-reminder>", block["text"])
+                self.g.keep(slot, req, self.reply(1, signed=False))
+                retry = self.messages_request(past)
+                retry.path = route
+                with self.assertRaisesRegex(Failure, "already submitted"):
+                    self.g.claim(self.owner, retry)
+                more = self.messages_request(
+                    [*past, assistant(self.reply(1, signed=False)), user("again")]
+                )
+                more.path = route
+                self.assertIs(self.g.claim(self.owner, more), slot)
+                self.assertFalse(more.import_history)
+                self.g.keep(slot, more, self.reply(2, signed=False))
+
+    def test_unmatched_results_and_pending_process_are_never_imported(self):
+        first = self.messages_request([user("pending")])
+        slot = self.g.claim(self.owner, first)
+        slot.pending = {"one": None, "two": None}
+        slot.terminal = Mock()
+        slot.events = Mock()
+        slot.terminal.process.poll.return_value = None
+        reply = {"content": [self.call("one"), self.call("two")]}
+        self.g.keep(slot, first, reply)
+        history = [user("pending"), assistant(reply)]
+        for tail, opts in (
+            ([user("new question")], {}),
+            ([user("new question")], {"model": "sonnet"}),
+            ([result("one", "partial")], {}),
+            ([result("one", "partial"), result("other", "foreign")], {}),
+            ([result("one", "partial"), user("and question")], {"model": "sonnet"}),
+        ):
+            req = self.messages_request([*history, *tail], **opts)
+            with self.assertRaises(Failure) as error:
+                self.g.claim(self.owner, req)
+            self.assertEqual(error.exception.code, 409)
+            self.assertIsNone(req.import_seed)
+            self.assertEqual(slot.phase, "waiting_tool")
+        missing = self.messages_request(
+            [user("unknown"), assistant(reply), user("new")]
+        )
+        missing.previous_id = "resp_unknown"
+        with self.assertRaises(ValueError):
+            self.g.claim(self.owner, missing)
+        req = self.messages_request(
+            [*history, result("two", "two"), result("one", "one")]
+        )
+        self.assertIs(self.g.claim(self.owner, req), slot)
+        self.assertFalse(req.import_history)
+        self.assertEqual(req.live_results.keys(), slot.pending.keys())
 
 
 class SearchHandoffTests(OfflineHistoryCase):
@@ -227,7 +319,13 @@ class SearchHandoffTests(OfflineHistoryCase):
         req = self.messages_request([self.data], tools=tools)
         self.assertIs(self.g.claim(self.owner, req, self.slot.id), self.slot)
         self.assertEqual(req.references, {"toolu_search": {DISCOVERED["name"]}})
-        self.assertEqual(len(req.results["toolu_search"]["content"]), 1)
+        self.assertEqual(
+            req.results["toolu_search"]["content"],
+            [
+                {"type": "text", "text": "mcp__slot__" + DISCOVERED["name"]},
+                {"type": "text", "text": "[tool_reference: unknown]"},
+            ],
+        )
         for turn in (req, self.messages_request([user("again")], tools=tools)):
             api = json.loads(self.slot.turn_extra(turn))
             flags = {t["name"]: t.get("defer_loading") for t in api["tools"]}
@@ -285,6 +383,192 @@ class PoolAdmissionTests(OfflineHistoryCase):
             )
         )
         self.assertFalse(self.g.running or self.g.saved)
+
+
+class ManagedPolicyTests(OfflineHistoryCase):
+    def setUp(self):
+        super().setUp()
+        self.g.passive_quota = self.g.quota
+        self.g.resident = self.owner
+        self.g.pool = resident.ResidentPool()
+        self.g.pool.resources = 12
+        self.g.pool.check_memory(8000)
+        self.g.refresh_after = float("inf")
+        self.g.quota.project(
+            self.g.login.plan_epoch,
+            (1, None, None),
+            {
+                "status": "ok",
+                "subscription_type": "max",
+                "rate_limit_tier": "default_claude_max_20x",
+            },
+        )
+        self.policy = admission.parse([wire()])
+
+    def request(self, n):
+        req = self.messages_request([user(f"synthetic {n}")])
+        req.admission = self.policy
+        return req
+
+    def test_concurrent_claims_honor_verified_class_and_live_downshift(self):
+        def attempt(i):
+            try:
+                return self.g.claim(self.owner, self.request(i))
+            except Failure as exc:
+                self.assertEqual(exc.code, 429)
+                return None
+
+        with ThreadPoolExecutor(max_workers=15) as executor:
+            accepted = list(executor.map(attempt, range(15)))
+        self.assertEqual(sum(s is not None for s in accepted), 12)
+        self.assertEqual(len(self.g.running), 12)
+        self.assertEqual(len(self.g.pool.members), 12)
+        self.assertEqual(self.g.pool.blanks, 4)
+        self.g.pool.check_memory(100)
+        self.assertIsNone(attempt("low pressure"))
+        self.assertEqual(len(self.g.running), 12)
+        for s in tuple(self.g.running):
+            self.g.drop(s)
+        self.g.pool.check_memory(8000)
+        self.g.quota.clear()
+        self.assertEqual(sum(attempt(i + 20) is not None for i in range(6)), 4)
+
+    def test_missing_policy_or_unmanaged_guest_cannot_enable_extra_turns(self):
+        for managed in (True, False):
+            if not managed:
+                self.g.passive_quota = None
+            for i in range(5):
+                req = self.request(f"{managed} {i}")
+                if managed:
+                    req.admission = None
+                if i < 4:
+                    self.g.claim(self.owner, req)
+                    self.assertFalse(hasattr(req, "turn_limit"))
+                else:
+                    with self.assertRaises(Failure) as blocked:
+                        self.g.claim(self.owner, req)
+                    self.assertEqual(blocked.exception.code, 429)
+            for s in tuple(self.g.running):
+                self.g.drop(s)
+
+    def test_no_charge_on_drain_or_standby_and_admission_counter_is_guest_local(self):
+        self.policy["tiers"]["max_20x"]["hourly"] = 1
+        with (
+            patch.object(self.g.pool, "has_room", return_value=False),
+            patch.object(resident, "DRAIN_TIMEOUT", 0),
+            self.assertRaises(Failure) as unavailable,
+        ):
+            self.g.claim(self.owner, self.request("draining"))
+        self.assertEqual(unavailable.exception.code, 503)
+        blank = self.g.claim(
+            self.owner, self.request("warm"), preparing=True, standby=True
+        )
+        self.assertFalse(hasattr(self.g, "_admission_rpm"))
+        self.g.drop(blank)
+        self.g.claim(self.owner, self.request("first admission"))
+        with self.assertRaisesRegex(Failure, "Hourly") as blocked:
+            self.g.claim(self.owner, self.request("second admission"))
+        self.assertEqual(blocked.exception.code, 429)
+        self.assertEqual(len(self.g._admission_rpm), 1)
+        self.assertEqual(len(self.g.running), 1)
+
+    def test_authorized_usage_limit_cannot_be_bypassed_by_lock_contention(self):
+        self.g.quota.refresh(
+            lambda: {
+                "status": "ok",
+                "five_hour": {"used_percentage": 100, "resets_at": None},
+            }
+        )
+        with self.assertRaisesRegex(Failure, "usage limit") as blocked:
+            self.g.claim(self.owner, self.request("usage stop"))
+        self.assertEqual(blocked.exception.code, 429)
+        with self.g.quota._lock, self.assertRaisesRegex(Failure, "being updated"):
+            self.g.claim(self.owner, self.request("cache busy"))
+        self.assertFalse(self.g.running)
+        self.assertFalse(hasattr(self.g, "_admission_rpm"))
+
+    def test_legacy_caller_respects_lower_machine_ceiling(self):
+        self.g.pool.check_memory(100)
+        first, second = self.request("first"), self.request("second")
+        first.admission = second.admission = None
+        self.g.claim(self.owner, first)
+        with self.assertRaises(Failure) as pressure:
+            self.g.claim(self.owner, second)
+        self.assertEqual(pressure.exception.code, 429)
+        self.assertEqual(len(self.g.running), 1)
+
+    def test_live_delivery_survives_shrink_and_cant_be_replayed(self):
+        first = self.request("pending")
+        waiting = self.g.claim(self.owner, first)
+        key = "toolu_" + "a" * 32
+        waiting.pending = {key: None}
+        waiting.terminal = Mock()
+        waiting.terminal.process.poll.return_value = None
+        waiting.events = Mock()
+        reply = {"content": [HistoryImportTests.call(key)]}
+        self.g.keep(waiting, first, reply)
+        for n in range(5):
+            self.g.claim(self.owner, self.request(n))
+        self.g.pool.check_memory(100)
+        self.policy["tiers"]["max_20x"]["rpm"] = 1
+        with self.assertRaises(Failure) as blocked:
+            self.g.claim(self.owner, self.request("new"))
+        self.assertEqual(blocked.exception.code, 429)
+        followup = self.messages_request(
+            [*first.messages, assistant(reply), result(key, "reply")]
+        )
+        followup.admission = self.policy
+        with self.g.quota._lock:
+            self.assertIs(self.g.claim(self.owner, followup), waiting)
+        self.assertEqual(followup.turn_limit, 1)
+        self.assertEqual(len(self.g.running), 6)
+        with self.assertRaises(Failure) as duplicate:
+            self.g.claim(self.owner, followup)
+        self.assertEqual(duplicate.exception.code, 409)
+
+    def test_authenticated_wire_enforces_policy_and_reports_only_successful_turns(self):
+        fields = f"X-Orbit-Admission: {wire()}\r\n"
+        stub = {
+            "content": [{"type": "text", "text": "OK"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {},
+        }
+        with (
+            patch.object(runtime.Slot, "launch"),
+            patch.object(runtime.Slot, "turn", return_value=stub) as turn,
+            channel(self.g) as sock,
+        ):
+            for stream in (False, True):
+                body = json.dumps(
+                    {
+                        "model": "opus",
+                        "messages": [user(f"wire {stream}")],
+                        "stream": stream,
+                    }
+                ).encode()
+                sock.sendall(packet(key=A, fields=fields, body=body))
+                status, headers, response = receive(sock)
+                self.assertEqual(status, 200, response)
+                self.assertEqual(headers.get_all("X-Orbit-Turn-Limit"), ["12"])
+                self.assertNotIn("X-Orbit-Admission", headers)
+                self.assertNotIn(b"max_20x", response)
+                req = turn.call_args.args[0]
+                self.assertEqual(req.admission, self.policy)
+                self.assertNotIn("max_20x", req.extra)
+            sock.sendall(packet(key=A))
+            status, headers, _ = receive(sock)
+            self.assertEqual(status, 200)
+            self.assertNotIn("X-Orbit-Turn-Limit", headers)
+            self.assertIsNone(turn.call_args.args[0].admission)
+            sock.sendall(packet(key=A, fields=fields + fields))
+            status, headers, response = receive(sock)
+            self.assertEqual(status, 400, response)
+            self.assertNotIn("X-Orbit-Turn-Limit", headers)
+            self.assertIn(b"Invalid admission policy", response)
+            self.assertNotIn(b"max_20x", response)
+            self.assertEqual(turn.call_count, 3)
+        self.assertNotIn("max_20x", json.dumps(self.g.overview(self.owner)))
 
 
 class ThoughtHistoryTests(OfflineHistoryCase):
@@ -684,10 +968,12 @@ class RecoveryTests(unittest.TestCase):
             history_dir=self.root / "history",
         )
 
-    def call(self, path, body=None, *, sid=None, status=200):
+    def call(self, path, body=None, *, sid=None, label=None, status=200):
         headers = {"Content-Type": "application/json", "x-api-key": A}
         if sid:
             headers["x-session-id"] = sid
+        if label:
+            headers["x-conversation-id"] = label
         with closing(HTTPConnection("127.0.0.1", self.g.server_port, timeout=35)) as c:
             c.request(
                 "GET" if body is None else "POST",
@@ -932,6 +1218,39 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(flags["mcp__slot__" + hidden["name"]])
         self.assertIsNone(flags["mcp__slot__" + name])
 
+    def test_native_renamed_client_tool_pair_reaches_the_same_cli_once(self):
+        # Real process + synthetic model. Only the client sees the new ID.
+        self.g.mode = self.g.archive.mode = "live"
+        base = {"model": "sonnet", "max_tokens": 512, "tools": [TOOL]}
+        history = [user("lookup")]
+        label = "cli-roundtrip"
+        first = self.call("messages", {**base, "messages": history}, label=label)
+        original = self.sid
+        (call,) = first["content"]
+        self.assertTrue(call["id"].startswith("toolu_"))
+        alias = "call_client_1"
+        changed = assistant({"content": [{**call, "id": alias}]})
+        history = [*history, changed, result(alias, "client-receipt")]
+        follow = {**base, "messages": history}
+        self.call("messages", follow, label="another-client", status=409)
+        self.call("messages", follow, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        final = self.call("messages", follow, label=label)
+        self.assertEqual((self.sid, self.history_mode), (original, "tool"))
+        self.assertEqual(text_of(final), "result: client-receipt")
+        self.call("messages", follow, label=label, status=409)
+        self.assertEqual(self.calls.call_count, 2)
+        self.restart()
+        self.call("messages", follow, label=label, status=409)
+        reply = self.call(
+            "messages",
+            {**base, "messages": [*history, assistant(final), user("after")]},
+            label=label,
+        )
+        self.assertEqual(self.sid, original)
+        self.assertEqual(text_of(reply), "echo: after")
+        self.assertEqual(self.calls.call_count, 3)
+
     def test_native_tool_echo_can_add_declared_defaults_then_resume(self):
         # Alma expands optional defaults in its echoed tool_use, even when
         # the provider streamed only the required properties.
@@ -1171,6 +1490,94 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.sid, slot)
         self.assertEqual(self.calls.call_count, 3)
 
+    def test_short_parallel_results_rejoin_the_original_labeled_process_once(self):
+        self.g.mode = self.g.archive.mode = "live"
+        body = {
+            "model": "sonnet",
+            "max_tokens": 512,
+            "tools": [TOOL],
+            "messages": [user("lookup batch")],
+        }
+        reply = self.call("messages", body, label="same-client")
+        original = self.sid
+        ids = [b["id"] for b in reply["content"] if b["type"] == "tool_use"]
+        self.assertEqual(len(ids), 2)
+        returned = {
+            **body,
+            "messages": [
+                result(key, "receipt-" + str(i)) for i, key in enumerate(reversed(ids))
+            ],
+        }
+        self.call("messages", returned, status=409)
+        self.call("messages", returned, label="other-client", status=409)
+        self.call(
+            "messages",
+            {**returned, "messages": [*returned["messages"], user("extra")]},
+            label="same-client",
+            status=409,
+        )
+        self.assertEqual(self.calls.call_count, 1)
+        answer = self.call("messages", returned, label="same-client")
+        self.assertEqual((self.sid, self.history_mode), (original, "tool"))
+        for i in range(2):
+            self.assertEqual(text_of(answer).count("receipt-" + str(i)), 1)
+        self.call("messages", returned, label="same-client", status=409)
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_short_results_keep_chat_and_responses_distinct_under_one_label(self):
+        self.g.mode = self.g.archive.mode = "live"
+        fn = {
+            "name": TOOL["name"],
+            "description": TOOL["description"],
+            "parameters": TOOL["input_schema"],
+        }
+        chat = {"model": "sonnet", "tools": [{"type": "function", "function": fn}]}
+        responses = {"model": "sonnet", "tools": [{"type": "function", **fn}]}
+        label = "same-client"
+        first = self.call(
+            "chat/completions", {**chat, "messages": [user("lookup")]}, label=label
+        )
+        chat_id = self.sid
+        first_id = first["choices"][0]["message"]["tool_calls"][0]["id"]
+        second = self.call("responses", {**responses, "input": "lookup"}, label=label)
+        responses_id = self.sid
+        second_id = next(
+            v["call_id"] for v in second["output"] if v["type"] == "function_call"
+        )
+        self.assertNotEqual(chat_id, responses_id)
+        self.assertNotEqual(first_id, second_id)
+
+        def chat_reply(key, status):
+            item = {"role": "tool", "tool_call_id": key, "content": "received"}
+            return self.call(
+                "chat/completions",
+                {**chat, "messages": [item]},
+                label=label,
+                status=status,
+            )
+
+        def responses_reply(key, status):
+            item = {
+                "type": "function_call_output",
+                "call_id": key,
+                "output": "received",
+            }
+            return self.call(
+                "responses", {**responses, "input": [item]}, label=label, status=status
+            )
+
+        chat_reply(second_id, 409)
+        responses_reply(first_id, 409)
+        self.assertEqual(self.calls.call_count, 2)
+        for deliver, key, expected in (
+            (responses_reply, second_id, responses_id),
+            (chat_reply, first_id, chat_id),
+        ):
+            self.assertIn("received", json.dumps(deliver(key, 200)))
+            self.assertEqual((self.sid, self.history_mode), (expected, "tool"))
+            deliver(key, 409)
+        self.assertEqual(self.calls.call_count, 4)
+
     def test_native_completed_tool_pairs_import_as_data_never_bridge_events(self):
         self.g.mode = self.g.archive.mode = "live"
 
@@ -1215,6 +1622,31 @@ class RecoveryTests(unittest.TestCase):
         self.send(
             result("toolu_a", "receipt-a")["content"], history=history[:2], status=409
         )
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_import_closes_missing_historical_results_without_running_tools(self):
+        self.g.mode = self.g.archive.mode = "live"
+        past = [
+            user("previous task"),
+            assistant({"content": [HistoryImportTests.call("toolu_import")]}),
+        ]
+        self.send("new question", tools=[TOOL], history=past)
+        self.assertEqual(self.history_mode, "imported")
+        self.assertEqual(self.calls.call_count, 1)
+        self.assertFalse(self.g.saved[self.sid].pending)
+        wire = self.native_dialog()
+        parts = [
+            block
+            for row in wire
+            if isinstance(row["content"], list)
+            for block in row["content"]
+        ]
+        tool_results = [block for block in parts if block["type"] == "tool_result"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertEqual(tool_results[0]["tool_use_id"], "toolu_import")
+        self.assertTrue(tool_results[0]["is_error"])
+        self.assertEqual(json.dumps(wire).count("new question"), 1)
+        self.send("new question", tools=[TOOL], history=past, status=409)
         self.assertEqual(self.calls.call_count, 1)
 
     def test_native_resumed_client_with_a_new_effort_marker(self):
@@ -1296,6 +1728,51 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(report["history"]["resumed"], 2)
         self.assertEqual(self.calls.call_count, 3)
 
+    def test_import_complete_openai_histories_preserves_client_ids_and_receipts(self):
+        self.g.mode = self.g.archive.mode = "live"
+        for path, key in (("chat/completions", "messages"), ("responses", "input")):
+            with self.subTest(path=path):
+                rows = [
+                    user("external"),
+                    {"role": "assistant", "content": "existing answer"},
+                    user("history?"),
+                ]
+                body = {"model": "sonnet", key: rows}
+                reply = self.call(path, body)
+                self.assertEqual(self.history_mode, "imported")
+                sid = self.sid
+                result = (
+                    reply["choices"][0]["message"]["content"]
+                    if path == "chat/completions"
+                    else reply["output"][0]["content"][0]["text"]
+                )
+                self.assertEqual(result, "external\nhistory?")
+                self.call(path, body, status=409)
+                if path == "responses":
+                    self.call(
+                        path,
+                        {
+                            "model": "sonnet",
+                            "input": "next",
+                            "previous_response_id": "resp_unknown",
+                        },
+                        status=409,
+                    )
+                self.call(
+                    path,
+                    {
+                        **body,
+                        key: [
+                            *rows,
+                            {"role": "assistant", "content": result},
+                            user("next"),
+                        ],
+                    },
+                )
+                self.assertEqual(self.sid, sid)
+                self.assertEqual(self.history_mode, "warm")
+        self.assertEqual(self.calls.call_count, 4)
+
     def test_chat_and_responses_resume_and_consumed_response_is_not_replayed(self):
         chat = "chat/completions"
         a = self.call(chat, {"model": "sonnet", "messages": [user("chartreuse")]})
@@ -1343,6 +1820,124 @@ class RecoveryTests(unittest.TestCase):
         self.call("responses", query, status=409)
         self.send("wrong protocol", sid=first, status=409)
         self.assertEqual(self.calls.call_count, 4)
+
+    def test_responses_omitted_catalog_is_live_only_and_cannot_change_owner_or_label(
+        self,
+    ):
+        tools = [
+            {"type": "function", "name": "lookup", "parameters": TOOL["input_schema"]}
+        ]
+        label = "synthetic-history"
+        result = self.call(
+            "responses",
+            {"input": "initial", "tools": tools, "model": "sonnet"},
+            label=label,
+        )
+        identity = self.sid
+        slot = self.g.saved[identity]
+        previous = result["id"]
+        self.assertEqual(
+            json.loads(
+                self.g.response_catalog(slot.owner, slot.affinity, previous, {})
+            ),
+            tools,
+        )
+        for owner, binding in (
+            (digest("wrong-owner"), slot.affinity),
+            (slot.owner, None),
+            (slot.owner, digest("different-label")),
+        ):
+            self.assertIsNone(self.g.response_catalog(owner, binding, previous, {}))
+        with patch.object(self.g, "login_epoch", self.g.login_epoch + 1):
+            self.assertIsNone(
+                self.g.response_catalog(slot.owner, slot.affinity, previous, {})
+            )
+        with patch.object(slot, "deadline", 0):
+            self.assertIsNone(
+                self.g.response_catalog(slot.owner, slot.affinity, previous, {})
+            )
+        query = {"input": "history?", "previous_response_id": previous}
+        self.call("responses", query, label="changed", status=409)
+        self.call("responses", query, status=409)
+        self.assertEqual(self.calls.call_count, 1)
+        reply = self.call("responses", query, label=label)
+        self.assertEqual(self.sid, identity)
+        self.assertEqual(reply["tools"], tools)
+        query["previous_response_id"] = reply["id"]
+        self.restart()
+        self.call("responses", query, label=label, status=409)
+        self.assertEqual(self.calls.call_count, 2)
+        reply = self.call("responses", {**query, "tools": tools}, label=label)
+        self.assertEqual(self.sid, identity)
+        self.assertIn("initial", reply["output"][0]["content"][0]["text"])
+        self.assertEqual(self.calls.call_count, 3)
+
+    def test_responses_catalog_is_fenced_on_real_login_refresh_and_late_completion(
+        self,
+    ):
+        self.g.mode = self.g.archive.mode = "live"
+        tools = [
+            {"type": "function", "name": "lookup", "parameters": TOOL["input_schema"]}
+        ]
+        body = {"model": "sonnet", "input": "scope", "tools": tools}
+        response = self.call("responses", body)
+        slot = self.g.saved[self.sid]
+        self.assertIsNotNone(slot.response_catalog)
+        self.g._refresh_signed_in_standby()
+        self.assertEqual(slot.login_epoch, self.g.login_epoch)
+        self.assertIsNone(slot.response_catalog)
+        self.call(
+            "responses",
+            {"input": "test", "previous_response_id": response["id"]},
+            status=409,
+        )
+        keep = self.g.keep
+
+        def before_commit(*args, **kwargs):
+            self.g._refresh_signed_in_standby()
+            return keep(*args, **kwargs)
+
+        with patch.object(self.g, "keep", side_effect=before_commit):
+            response = self.call("responses", body)
+        self.assertIsNone(self.g.saved[self.sid].response_catalog)
+        self.call(
+            "responses",
+            {"input": "test", "previous_response_id": response["id"]},
+            status=409,
+        )
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_responses_catalog_pressure_does_not_remove_a_pending_tool(self):
+        tools = [
+            {"type": "function", "name": "lookup", "parameters": TOOL["input_schema"]}
+        ]
+        with patch("gateway.MAX_RESPONSE_CATALOGS", 1):
+            first = self.call("responses", {"input": "lookup", "tools": tools})
+            original = self.sid
+            call = next(v for v in first["output"] if v["type"] == "function_call")
+            other = self.call("responses", {"input": "other", "tools": tools})
+            self.assertNotEqual(self.sid, original)
+            latest = self.g.saved[self.sid]
+            self.assertEqual(json.loads(latest.response_catalog), tools)
+            self.assertEqual(latest.response_id, other["id"])
+            self.assertIsNone(self.g.saved[original].response_catalog)
+            follow = {
+                "previous_response_id": first["id"],
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": call["call_id"],
+                        "output": "original only",
+                    }
+                ],
+            }
+            self.call("responses", follow, status=409)
+            self.assertTrue(self.g.saved[original].pending)
+            reply = self.call("responses", {**follow, "tools": tools})
+            self.assertEqual(self.sid, original)
+            self.assertIn("result: original only", json.dumps(reply))
+            self.assertIsNone(latest.response_catalog)
+            self.assertEqual(self.calls.call_count, 3)
 
     def test_probe_requires_exact_plain_profile_for_each_route(self):
         chat = "chat/completions"

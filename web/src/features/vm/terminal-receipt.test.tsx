@@ -16,7 +16,7 @@ const { panelUrl, tokenKey } = await vi.hoisted(
 )
 
 const root = terminalPath('slot2')
-const since = new Date(2026, 11, 25).getTime()
+const since = Date.parse('2026-12-25T00:00:00+08:00')
 const receipt = 'req_' + 'ab'.repeat(16)
 const row: UsageRow = {
   request_id: receipt,
@@ -86,7 +86,7 @@ describe('按请求 ID 查终端用量', () => {
     const html = render(new QueryClient(), { report: { recent: rows } })
     expect(html).toContain('最近请求 · 1 条')
     expect(html).toContain('aria-label="按请求 ID 筛选最近记录"')
-    expect(html).toContain(new Date(row.created_ms).toLocaleString('zh-CN'))
+    expect(html).toContain('2026/12/24 23:59:00')
     expect(html).not.toContain(other.request_id)
   })
 
@@ -129,7 +129,7 @@ describe('按请求 ID 查终端用量', () => {
     ])
     const html = render(client)
     expect(html).toContain('单笔用量')
-    expect(html).toContain(new Date(row.created_ms).toLocaleString('zh-CN'))
+    expect(html).toContain('2026/12/24 23:59:00')
     expect(html).toContain('title="' + receipt + '"')
     for (const label of [
       '未缓存输入',

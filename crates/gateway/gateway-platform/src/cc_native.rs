@@ -45,6 +45,7 @@ pub use persona_audit::{
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
     ensure_additional_properties_false, has_assistant_without_signed_thinking_in_open_loop,
+    has_unsigned_thinking_block_in_open_loop, sanitize_inline_anthropic_tool_definition,
     supports_adaptive_thinking_model,
 };
 #[cfg(test)]
@@ -72,9 +73,9 @@ use messages::{
     extract_caller_pwd_from_env_directives, strip_caller_region,
 };
 use protocol::{
-    build_cc_thinking_value, build_cc_tools_array, build_top_level_output_config,
-    first_real_user_text_from_draft, model_rejects_per_turn_control, normalize_effort,
-    resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
+    OpenLoopThinkingState, build_cc_thinking_value, build_cc_tools_array,
+    build_top_level_output_config, first_real_user_text_from_draft, model_rejects_per_turn_control,
+    normalize_effort, resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
 };
 use session_envelope::{build_cc_metadata, build_cc_transport_envelope, resolve_cc_session_uuid};
 use system_prompt::{
@@ -176,15 +177,42 @@ fn normalize_cc_preset_name(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn resolve_cc_prompt_mode(_draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
+fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
     // Zero passthrough: every inbound CC and non-CC request on CRAG / CC slot traffic is
     // rebuilt into `2.1.337` interactive `cli` structure (never `Passthrough`).
-    match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
+    let base_mode = match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
         "zero" => CcPromptMode::Zero,
         "custom" => CcPromptMode::Custom,
         "official" => CcPromptMode::Official,
         _ => CcPromptMode::OfficialFull,
+    };
+    // When `AnthropicPreSanitizer` detected and scrubbed an explicit third-party coding agent
+    // system header (Codex / OpenCode / CodeBuddy / LightAI / OpenClaw / T3 Code / etc.) on an
+    // Anthropic OAuth/CRAG slot running `Zero` or `Custom` mode, upgrade the outbound prompt
+    // envelope to official Claude Code (`CcPromptMode::Official`) so scrubbed third-party
+    // instructions are parked in `messages[0]` `<system-reminder>` and official Claude Code
+    // identity occupies `system[]` (WAF-equivalent) while preserving PR #5300 zero-inject
+    // thinking-signature replacement semantics upstream of this builder.
+    let requested_model = draft.facts().requested_model.trim();
+    let is_anthropic_model = gateway_proto::is_anthropic_claude_model(draft.effective_model())
+        && (requested_model.is_empty()
+            || gateway_proto::is_anthropic_claude_model(requested_model));
+    if matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && matches!(base_mode, CcPromptMode::Zero | CcPromptMode::Custom)
+        && !draft.facts().client_origin.is_verified_official_cc()
+        && is_anthropic_model
+        && draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return CcPromptMode::Official;
     }
+    base_mode
 }
 
 /// Environment sub-section toggles for CRAG `prompt_spec` v1 (`sections.environment`).
@@ -639,8 +667,10 @@ impl CcNativeBuilder {
             draft.params().max_tokens,
             &draft.params().thinking,
         );
-        let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let open_loop_thinking = OpenLoopThinkingState {
+            unsigned_assistant: has_assistant_without_signed_thinking_in_open_loop(draft, ctx),
+            unsigned_thinking_block: has_unsigned_thinking_block_in_open_loop(draft),
+        };
         let forced_tool_choice =
             !draft.tools().is_empty() && crate::is_forced_tool_choice(draft.tool_choice());
         let mut thinking_val = if is_non_main_class || forced_tool_choice {
@@ -652,7 +682,7 @@ impl CcNativeBuilder {
                 draft.params().effort.as_deref(),
                 max_tokens,
                 is_official_cc_inbound,
-                has_unsigned_open_loop_assistant,
+                open_loop_thinking,
                 is_count_tokens,
             )
         };
@@ -766,7 +796,7 @@ impl CcNativeBuilder {
         {
             active_betas.push(BETA_TASK_BUDGETS.to_owned());
         }
-        if (has_unsigned_open_loop_assistant || is_non_main_class || forced_tool_choice)
+        if (open_loop_thinking.unsigned_assistant || is_non_main_class || forced_tool_choice)
             && thinking_val.is_none()
         {
             active_betas.retain(|b| {
@@ -940,6 +970,10 @@ impl CcNativeBuilder {
                 "content": [{"type": "text", "text": CONTINUE_FALLBACK_TEXT}]
             }));
         }
+
+        // Final structural closure: guarantee zero orphan `tool_use` / `tool_result` blocks reach
+        // Anthropic even if upstream turns were truncated or mid-conversation turns shifted.
+        crate::repair_outbound_anthropic_tool_pairs(&mut messages);
 
         // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
         // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).

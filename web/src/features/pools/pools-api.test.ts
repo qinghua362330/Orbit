@@ -13,9 +13,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import type { GeminiInventory } from '@/features/import/gemini-environments'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   listSchedulerPools,
   POOLS_BACKEND_NOT_READY,
+  replacePoolMembers,
   updateSchedulerPool,
 } from './api'
 import { PoolDetailPage } from './detail-page'
@@ -436,6 +438,45 @@ describe('listSchedulerPools', () => {
     expect(updated.unbound_idle_first_window_seconds).toBe(180)
   })
 
+  it('asks before moving old accounts into zero inject and resends only once confirmed', async () => {
+    const confirm = vi.fn<(message?: string) => boolean>()
+    vi.stubGlobal('window', { confirm })
+    const sent: Array<Record<string, unknown>> = []
+    next = (_path?: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body))
+      sent.push(body)
+      if (body.confirm_legacy_persona_switch !== true)
+        throw new ApiError('blocked', 409, 'legacy_persona_switch_blocked')
+      return { pool: { id: 'p-zero', provider_scope: 'anthropic' } }
+    }
+    try {
+      confirm.mockReturnValueOnce(false)
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('已取消')
+      expect(sent).toEqual([{ members: [] }])
+
+      sent.length = 0
+      confirm.mockReturnValue(true)
+      const patch = { system_prompt_mode: 'zero_inject' }
+      await replacePoolMembers('p-zero', [])
+      await updateSchedulerPool('p-zero', patch)
+      expect(sent).toEqual([
+        { members: [] },
+        { members: [], confirm_legacy_persona_switch: true },
+        patch,
+        { ...patch, confirm_legacy_persona_switch: true },
+      ])
+
+      confirm.mockClear()
+      next = () => {
+        throw new ApiError('conflict', 409, 'pool_member_conflict')
+      }
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('conflict')
+      expect(confirm).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('preserves foreign-session overrides and restores inheritance with null', async () => {
     for (const mode of ['off', 'observe', 'enforce', null]) {
       next = (_path?: string, init?: RequestInit) => {
@@ -693,6 +734,49 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
     expect(html).not.toContain('5H 0.42%')
     expect(html).not.toContain('不可用（已隔离，不接流量）')
   })
+
+  it.each([
+    { weekly: 1, utilization: 0.35 },
+    { weekly: null, utilization: 0.01 },
+  ])(
+    'renders 1% weekly usage when the pool reports $weekly and VM utilization is $utilization',
+    ({ weekly, utilization }) => {
+      const qc = new QueryClient()
+      qc.setQueryData(vmsListQueryOptions().queryKey, {
+        pool_queue: undefined,
+        main_pools: undefined,
+        viewer_usage: null,
+        items: [
+          {
+            id: 'vm-1',
+            platform: 'openai',
+            utilization_5h: 1,
+            utilization_7d: utilization,
+          },
+        ],
+      })
+      const pool = {
+        id: 'pool-codex',
+        members: [
+          {
+            node_type: 'codex_vm',
+            node_id: 'vm-1',
+            enabled: true,
+            quota_util_7d_pct: weekly,
+          },
+        ],
+      } as unknown as SchedulerPool
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolMembersTab, { pool, allPools: [pool] })
+        )
+      )
+      expect(html).toContain('5H 100%')
+      expect(html).toContain('7D 1%')
+    }
+  )
 
   it('shows Google members with the machine-page account status while other members keep scheduler reasons', () => {
     const qc = new QueryClient({

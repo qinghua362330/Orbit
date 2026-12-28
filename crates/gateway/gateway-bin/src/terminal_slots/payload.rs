@@ -2,8 +2,8 @@
 //! Hold a bounded byte reservation across upload, queueing and dispatch.
 use super::{
     ApiKeyAuthRecord, Bytes, HeaderValue, Method, Parts, Reply, Response, StatusCode, Value,
-    WireProtocol, failure, header, invalid, keys, local_client, private, session_header,
-    unavailable,
+    WireProtocol, client_admission, failure, header, invalid, keys, local_client, private,
+    session_header, unavailable,
 };
 use crate::proxy::{localized_error_response, rendered_to_axum_response};
 use gateway_proto::{
@@ -16,6 +16,18 @@ use gateway_proto::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit};
+
+pub(super) mod history;
+pub(crate) mod legacy;
+mod media;
+pub(super) use media::materialize_images;
+
+pub(super) fn remote_images(routing: &Value) -> bool {
+    routing
+        .pointer("/compatibility/materialize_remote_images")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
 
 const MAX_UPLOAD: usize = 32 * 1024 * 1024;
 static UPLOADS: Semaphore = Semaphore::const_new(4 * MAX_UPLOAD);
@@ -36,7 +48,9 @@ pub(crate) fn endpoint(method: &Method, path: &str) -> Option<InboundEndpointKin
     use InboundEndpointKind::*;
     match path {
         "/v1/messages" | "/messages" => Some(AnthropicMessages),
-        "/v1/chat/completions" | "/chat/completions" => Some(OpenAiChatCompletions),
+        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" => {
+            Some(OpenAiChatCompletions)
+        }
         "/v1/responses" | "/responses" => Some(OpenAiResponsesHttp),
         "/v1/messages/count_tokens" | "/messages/count_tokens" => Some(AnthropicCountTokens),
         "/v1/responses/input_tokens" | "/responses/input_tokens" => {
@@ -57,7 +71,19 @@ pub(super) fn canonical_inference(method: &Method, path: &str) -> Option<&'stati
 
 pub(crate) struct Reservation {
     pub limit: usize,
+    expanded_limit: usize,
+    budget: &'static Semaphore,
     permit: Option<SemaphorePermit<'static>>,
+}
+
+// The configured limit is distinct from the often much smaller Content-Length
+// of an upload containing a URL. Both buffers can live until worker dispatch.
+#[derive(Clone)]
+struct Upload {
+    limit: usize,
+    budget: &'static Semaphore,
+    _original: Arc<SemaphorePermit<'static>>,
+    expanded: Option<Arc<SemaphorePermit<'static>>>,
 }
 
 impl Reservation {
@@ -70,7 +96,12 @@ impl Reservation {
             if excess > 0 {
                 drop(permit.split(excess));
             }
-            parts.extensions.insert(Arc::new(permit));
+            parts.extensions.insert(Upload {
+                limit: self.expanded_limit,
+                budget: self.budget,
+                _original: Arc::new(permit),
+                expanded: None,
+            });
         }
     }
 }
@@ -92,6 +123,8 @@ fn reserve_in(
     {
         return Ok(Reservation {
             limit,
+            expanded_limit: limit,
+            budget,
             permit: None,
         });
     }
@@ -119,6 +152,7 @@ fn reserve_in(
     // For encoded and chunked uploads we cannot infer a smaller maximum.
     // Applying the same cap to to_bytes and the decoder prevents underpayment
     // for malformed bodies and for requests compressed on the wire.
+    let expanded_limit = limit;
     let limit = if parts.headers.contains_key(header::CONTENT_ENCODING)
         || parts.headers.contains_key(header::TRANSFER_ENCODING)
     {
@@ -126,21 +160,27 @@ fn reserve_in(
     } else {
         size.unwrap_or(limit)
     };
-    let permit = budget.try_acquire_many(limit as u32).map_err(|_| {
-        let mut r = localized_error_response(
-            proto,
-            429,
-            "terminal_upload_busy",
-            "本机附件请求过多，请稍后重试。",
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        r
-    })?;
+    let permit = budget
+        .try_acquire_many(limit as u32)
+        .map_err(|_| upload_busy(proto))?;
     Ok(Reservation {
         limit,
+        expanded_limit,
+        budget,
         permit: Some(permit),
     })
+}
+
+fn upload_busy(proto: WireProtocol) -> Response {
+    let mut r = localized_error_response(
+        proto,
+        429,
+        "terminal_upload_busy",
+        "本机附件请求过多，请稍后重试。",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
 }
 
 /// Uses vm2api's normal wire parser, estimator and response types after the
@@ -149,16 +189,16 @@ pub(crate) async fn count(
     key: ApiKeyAuthRecord,
     parts: Parts,
     body: Bytes,
-    kind: InboundEndpointKind,
-    routing: &Value,
+    clients: client_admission::Policy,
 ) -> Response {
+    let kind = clients.kind.clone();
     if !local_client(&parts)
         || endpoint(&parts.method, parts.uri.path()).as_ref() != Some(&kind)
         || !kind.is_count_tokens()
     {
         return private();
     }
-    if !is_count_tokens_enabled(routing) {
+    if !is_count_tokens_enabled(&clients.routing.raw) {
         return failure(
             StatusCode::NOT_FOUND,
             "count_tokens_disabled",
@@ -168,8 +208,11 @@ pub(crate) async fn count(
     // The parser can be CPU-intensive for attachments. Move the reservation
     // with the work so cancellation cannot create unbounded background jobs.
     tokio::task::spawn_blocking(move || {
-        let _upload = parts.extensions;
-        let Ok(request) = parse_inbound_normalized(&kind, &body, &parts.headers) else {
+        let Some(request) = (if kind == InboundEndpointKind::OpenAiResponsesInputTokens {
+            history::parse(&body, &parts.headers)
+        } else {
+            parse_inbound_normalized(&kind, &body, &parts.headers).ok()
+        }) else {
             return invalid();
         };
         let model = request.facts.requested_model.trim();
@@ -185,14 +228,28 @@ pub(crate) async fn count(
                 "该密钥不允许此模型。",
             );
         }
-        if request.passthrough.previous_response_id.is_some() {
+        if let Some(response) = clients.check(&key, &parts, &body, model) {
+            return response;
+        }
+        let has_history = request.passthrough.previous_response_id.is_some();
+        let tokens = if kind == InboundEndpointKind::OpenAiResponsesInputTokens {
+            let Some(tokens) = history::count(&key, model, &parts.headers, &body, &request) else {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "count_requires_history",
+                    "上次响应不可用、已过期或与当前会话不匹配。请传完整历史并移除 previous_response_id。",
+                );
+            };
+            tokens
+        } else if has_history {
             return failure(
                 StatusCode::BAD_REQUEST,
                 "count_requires_history",
-                "本地估算仅统计本次输入，请传完整历史，不要传 previous_response_id。",
+                "请传完整历史，不要传 previous_response_id。",
             );
-        }
-        let tokens = estimate_calibrated_flat_input_tokens(&request, false);
+        } else {
+            estimate_calibrated_flat_input_tokens(&request, false)
+        };
         let rendered = match kind {
             InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
             InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -207,6 +264,12 @@ pub(crate) async fn count(
         response
             .headers_mut()
             .insert("x-token-count-mode", HeaderValue::from_static("local"));
+        if has_history {
+            response.headers_mut().insert(
+                "x-orbit-token-history",
+                HeaderValue::from_static("estimated"),
+            );
+        }
         response
     })
     .await

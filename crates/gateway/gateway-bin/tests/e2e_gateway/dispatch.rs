@@ -161,6 +161,11 @@ impl<S: Subscriber> Layer<S> for Probe {
         };
         let mut f = Fields::default();
         e.record(&mut f);
+        // Batch, lease and commit events carry other identities. They are not
+        // phases of one request, and would all collide on the empty ID.
+        if f.request_id.is_empty() {
+            return;
+        }
         self.mark(std::mem::take(&mut f.request_id), phase, now, f);
     }
 }
@@ -218,6 +223,7 @@ async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
 }
 
+#[track_caller]
 fn us(t: Instant, start: Instant) -> u64 {
     t.checked_duration_since(start).unwrap().as_micros() as u64
 }
@@ -290,7 +296,7 @@ async fn one(
         // A local pool rejection has no upstream body and will never signal EOF.
         // Do not infer a refund from an ambiguous timeout or transport error.
         let rejected =
-            status == StatusCode::SERVICE_UNAVAILABLE && text.contains("pool_exhausted") && {
+            status == StatusCode::TOO_MANY_REQUESTS && text.contains("pool_overloaded") && {
                 let timelines = probe.0.lock();
                 timelines
                     .get(&ingress_id)
@@ -342,15 +348,46 @@ async fn one(
     let t = probe.0.lock().remove(&ingress_id).unwrap();
     let mut m = t.marks;
     m.extend(probe.0.lock().remove(&id).unwrap().marks);
-    assert_eq!(m.len(), 16, "{m:?}");
-    assert!(m["wire"] <= m["upstream_eof"] && m["upstream_eof"] <= end);
-    assert!(
-        ingress <= m["pg_start"]
-            && m["pg_end"] <= m["scheduler_start"]
-            && m["scheduler_end"] <= m["handoff"]
-            && m["handoff"] <= m["wire"]
-            && m["wire"] <= token.unwrap_or(end)
-    );
+    // Cache hits, quota batches and policy checks add different substeps.
+    // Require the actual milestones in order, independently of extra spans.
+    let mut previous = ingress;
+    for phase in [
+        "http",
+        "read_start",
+        "body_read",
+        "decoded",
+        "auth_start",
+        "authenticated",
+        "rpm_start",
+        "admitted",
+        "conc_start",
+        "conc_end",
+        "context_start",
+        "unified",
+        "parsed",
+        "gated",
+        "quota_start",
+        "pg_start",
+        "pg_connected",
+        "pg_prepared",
+        "pg_locked",
+        "pg_written",
+        "pg_end",
+        "scheduler_start",
+        "scheduler_end",
+        "slot_ready",
+        "materialized",
+        "handoff",
+        "wire",
+        "upstream_eof",
+    ] {
+        let at = m
+            .get(phase)
+            .unwrap_or_else(|| panic!("missing phase {phase}"));
+        assert!(previous <= *at, "out of order phase {phase}");
+        previous = *at;
+    }
+    assert!(previous <= end && m["wire"] <= token.unwrap_or(end));
     let mut row = json!({"id":id,"ingress_id":ingress_id,"stream":stream,"ingress":us(ingress,start),
         "offer_delay":us(ingress,offer),"offered_wire":us(m["wire"],offer),
         "upstream_eof":us(m["upstream_eof"],ingress),

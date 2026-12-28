@@ -538,10 +538,12 @@ impl FileSlotData {
             }
             None => (None, None, None),
         };
+        let (lifecycles, billing_restarted) = lifecycles.unzip();
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
             routing: (self.routing)(),
             lifecycles,
+            billing_restarted: billing_restarted.unwrap_or_default(),
             slot_identities,
             phase_ms: phases,
             supplier_tags: self
@@ -1161,6 +1163,7 @@ pub struct PanelInputs<'a> {
     pub engine: Arc<SchedulerEngine>,
     pub role: Arc<RoleCell>,
     pub on_resync: ResyncCallback,
+    pub(crate) pool_activation: Option<crate::wiring::pool_activation::Activation>,
     pub restoring: Arc<AtomicBool>,
     pub routing: Arc<RoutingRuntime>,
     pub routing_doc: Value,
@@ -1173,6 +1176,7 @@ pub struct PanelInputs<'a> {
     pub credentials: Arc<HostCredentialsService>,
     pub price_catalog: Arc<PriceCatalog>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
     pub distill_factory: Option<vm2_review::distill::DistillRules>,
@@ -1192,8 +1196,9 @@ pub struct PanelInputs<'a> {
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
-    pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1380,6 +1385,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
+            client_releases: i.client_releases.clone(),
         }),
         proxies: Some(i.slots.proxies.clone()),
         cluster: Some(Arc::new(vm2_panel::handlers::cluster_manager::ManagerApi {
@@ -1438,7 +1444,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         gemini_host: gemini_inventory,
         kernel_sync: ksync.clone(),
         on_change: i.on_resync.clone(),
-        http_client: i.http_client.clone(),
     });
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),
@@ -1447,6 +1452,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
+        engine: i.engine.clone(),
+        fleet: i.gateway_store.clone(),
     }));
     p10.accounts = Arc::new(ProcessAccountQuota {
         rt: i.p6r.clone(),
@@ -1464,15 +1471,18 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
-    p10.pool_live = Arc::new(ProcessPoolLive::new(
+    let mut pool_live = ProcessPoolLive::new(
         i.engine.clone(),
         i.store.clone(),
         i.live_routing.clone(),
         i.gemini_host.clone(),
         i.gemini_prefs.clone(),
         i.on_resync.clone(),
-    ));
+    );
+    pool_live.pool_activation = i.pool_activation.clone();
+    p10.pool_live = Arc::new(pool_live);
 
     // Shared BillingStats for dashboard, usage, Gemini panel, and slot list.
     let billing = i.billing.clone();
@@ -1636,6 +1646,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     let state = match i.extension {
         Some(ext) => state.extension(ext),
+        None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
         None => state,
     }
     .build();

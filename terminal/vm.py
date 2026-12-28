@@ -211,6 +211,7 @@ test -x {remote}
             )
     data = io.BytesIO()
     files = (
+        "admission",
         "attach",
         "archive",
         "bridge",
@@ -239,6 +240,16 @@ test -x {remote}
         "bench",
         "bench_native",
         "deepseek_check",
+        "test_admission",
+        "test_cli_compat",
+        "test_cli_sandbox",
+        "test_legacy_chat",
+        "test_reordered_tools",
+        "test_tool_delta",
+        "test_native_tool_content",
+        "test_dispatch",
+        "test_meter_windows",
+        "test_preclaim",
         "test_gateway",
         "test_demo_tools",
         "test_media",
@@ -274,6 +285,10 @@ test -x {remote}
             if not f.is_file() or f.is_symlink():
                 raise SystemExit(f"缺少源码 {name}.py")
             tar.add(f, arcname=f.name, recursive=False)
+        policy = BASE / "slot" / "fixtures" / "admission-v1.json"
+        if not policy.is_file() or policy.is_symlink() or policy.parent.is_symlink():
+            raise SystemExit("缺少测试用的调度策略样本")
+        tar.add(policy, arcname="fixtures/admission-v1.json", recursive=False)
     guest(
         "set -eu; umask 077; mkdir -p /home/slot/api; tar -xzf - -C /home/slot/api; "
         "test -x /home/slot/api/kin-terminal-guest; test ! -L /home/slot/api/kin-terminal-guest; "

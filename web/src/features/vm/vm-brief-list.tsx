@@ -38,7 +38,7 @@ import { useTerminalCommand } from './terminal-commands'
 import { managementUnavailable } from './terminal-management'
 import { canCheckQuota, quotaProbeNotice } from './terminal-quota'
 import { terminalRow, terminalTip } from './terminal-vm'
-import { TerminalPower, TerminalToday } from './terminal-vm-cells'
+import { TerminalColumn, TerminalToday } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
@@ -341,7 +341,7 @@ const BriefRow = memo(function BriefRow({
       <div className='ve-ops'>
         {native ? (
           !readOnly ? (
-            <TerminalPower slot={native.slot} />
+            <TerminalColumn id='sched' row={native} />
           ) : null
         ) : action.kind === 'switch' ? (
           <span className='flex items-center gap-2 text-xs text-muted-foreground'>
@@ -374,6 +374,8 @@ function groupNote(
   { state, attention, vms }: SlotGroup,
   readOnly: boolean
 ): string {
+  if (state === 'restricted' && vms.some((vm) => terminalRow(vm)))
+    return '等待恢复，请查看各槽位状态'
   if (vms.every((vm) => terminalRow(vm)))
     return state === 'normal'
       ? '槽位运行中'

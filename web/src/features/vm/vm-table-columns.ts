@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import type { Vm } from '@/types/panel-vm'
+import { terminalDispatchStatus, terminalRow } from './terminal-vm'
 
 /** 顺序始终包含全部列；隐藏列只过滤渲染，不改顺序。 */
 export const COL_ORDER_STORAGE_KEY = 'kin.vm.col-order'
@@ -93,7 +95,23 @@ const COL_LABELS: Readonly<Record<string, string>> = {
   expiry: '订阅到期',
   supplier: '供应商 · 分组',
 }
-export function colLabel(id: string, scope: string): string {
+export function colLabel(
+  id: string,
+  scope: string,
+  rows?: readonly Vm[]
+): string {
+  if (id === 'sched' && rows?.some((vm) => terminalRow(vm))) {
+    const controls = rows
+      .map(terminalRow)
+      .filter((row) => !!row)
+      .map(terminalDispatchStatus)
+    const managed = controls.length < rows.length
+    if (controls.every(Boolean))
+      return managed ? '调度 · 优先级 / 接单' : '调度 · 接单'
+    if (controls.some(Boolean))
+      return managed ? '调度 · 优先级 / 接单 / 电源' : '调度 · 接单 / 电源'
+    return managed ? '调度 · 优先级 / 原生槽电源' : '运行状态 · 电源'
+  }
   return id === 'fable'
     ? (PLATFORM_COL_LABEL[scope] ?? PLATFORM_COL_LABEL.all)
     : (COL_LABELS[id] ?? id)

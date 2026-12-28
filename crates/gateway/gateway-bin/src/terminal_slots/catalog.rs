@@ -2,7 +2,7 @@
 //! guest or turn the VM catalog into an authorization grant.
 use super::*;
 use std::collections::HashSet;
-use vm2_sched_helpers::dataplane::catalog::canonical_worker_id;
+use vm2_sched_helpers::dataplane::catalog::{DOTTED_IDS, canonical_worker_id};
 
 fn policy_id(id: &str) -> &str {
     canonical_worker_id(id.strip_suffix("[1m]").unwrap_or(id))
@@ -190,6 +190,22 @@ pub(super) async fn response(
     ([(header::CACHE_CONTROL, "no-store")], Json(reply)).into_response()
 }
 
+/// Only vm2api's explicitly equivalent version spellings can share discovery
+/// evidence. The caller must still be allowed to send the exact published ID.
+fn public_id<'a>(id: &'a str, key: &ApiKeyAuthRecord, detail: Option<&'a str>) -> Option<&'a str> {
+    let canonical = canonical_worker_id(id);
+    if let Some(requested) = detail {
+        return (canonical_worker_id(requested) == canonical && key.allows_model(requested))
+            .then_some(requested);
+    }
+    if key.allows_model(canonical) {
+        return Some(canonical);
+    }
+    DOTTED_IDS.iter().find_map(|&(name, legacy)| {
+        (name == canonical && key.allows_model(legacy)).then_some(legacy)
+    })
+}
+
 fn select(
     rows: &[Value],
     key: &ApiKeyAuthRecord,
@@ -199,34 +215,42 @@ fn select(
     let disabled = disabled_ids(setting.as_ref());
     let mut visible = Vec::new();
     let mut seen = HashSet::new();
-    let accepts = |id: &str| {
-        key.allows_model(id)
-            && !disabled.contains(policy_id(id))
-            && detail.is_none_or(|name| name == id)
+    let advertised = |id: &str| {
+        rows.iter().any(|row| {
+            row["owned_by"] == "anthropic"
+                && row["id"]
+                    .as_str()
+                    .is_some_and(|actual| canonical_worker_id(actual) == canonical_worker_id(id))
+        })
     };
     // The policy supplies metadata, not evidence of account access. Do not
     // advertise historical models that this CLI did not actually offer.
-    for item in crate::p2_routes::claude_policy_models(setting) {
-        let Some(id) = item["id"].as_str() else {
+    for mut item in crate::p2_routes::claude_policy_models(setting) {
+        let Some(id) = item["id"]
+            .as_str()
+            .and_then(|id| public_id(id, key, detail))
+        else {
             continue;
         };
         if id.starts_with("claude-")
-            && accepts(id)
-            && rows
-                .iter()
-                .any(|r| r["id"] == id && r["owned_by"] == "anthropic")
+            && !disabled.contains(policy_id(id))
+            && advertised(id)
             && seen.insert(id.to_owned())
         {
+            item["id"] = Value::String(id.to_owned());
             visible.push(item);
         }
     }
     // A newer CLI may know a model before the local policy does. Retain
     // legacy alias lookup for existing clients and alias-only key scopes.
     for item in rows {
-        let Some(id) = item["id"].as_str() else {
+        let Some(id) = item["id"]
+            .as_str()
+            .and_then(|id| public_id(id, key, detail))
+        else {
             continue;
         };
-        if !accepts(id) || seen.contains(id) {
+        if disabled.contains(policy_id(id)) || seen.contains(id) {
             continue;
         }
         let native = item["owned_by"] == "anthropic";
@@ -248,10 +272,8 @@ fn select(
                 && let Some(target) = item["resolved_model"].as_str()
                 && (disabled.contains(policy_id(target))
                     || (detail.is_none()
-                        && key.allows_model(target)
-                        && rows
-                            .iter()
-                            .any(|r| r["id"] == target && r["owned_by"] == "anthropic")))
+                        && public_id(target, key, None).is_some()
+                        && advertised(target)))
             {
                 continue;
             }
@@ -304,6 +326,56 @@ mod tests {
             &models[1..]
         );
         assert!(select(&rows(), &key(&[]), None, Some("claude-opus-5")).is_empty());
+    }
+
+    #[test]
+    fn dotted_versions_share_model_evidence_never_key_authorization() {
+        for (canonical, legacy) in DOTTED_IDS {
+            for discovered in [canonical, legacy] {
+                let rows = [json!({"id":discovered, "owned_by":"anthropic", "account":"private"})];
+                for (allowed, denied) in [(canonical, legacy), (legacy, canonical)] {
+                    let k = key(&[allowed]);
+                    let listing = select(&rows, &k, None, None);
+                    assert_eq!(listing.len(), 1);
+                    assert_eq!(listing[0]["id"], allowed);
+                    assert!(listing[0].get("account").is_none());
+                    assert_eq!(select(&rows, &k, None, Some(allowed)), listing);
+                    assert!(select(&rows, &k, None, Some(denied)).is_empty());
+                    assert!(select(&rows, &k, None, Some("opus")).is_empty());
+                }
+                assert!(select(&rows, &key(&["haiku"]), None, None).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dotted_aliases_are_deduplicated_enriched_and_cannot_restore_disabled_models() {
+        let legacy = "claude-opus-5.6";
+        let canonical = "claude-opus-5-6";
+        let mut rows = vec![
+            json!({"id": legacy, "owned_by":"anthropic"}),
+            json!({"id":"opus", "owned_by":"anthropic", "resolved_model":legacy}),
+        ];
+        let listing = select(&rows, &key(&[]), None, None);
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0]["id"], canonical);
+        assert_eq!(listing[0]["capabilities"]["image_input"]["supported"], true);
+        rows.push(json!({"id":canonical,"owned_by":"anthropic"}));
+        assert_eq!(select(&rows, &key(&[]), None, None), listing);
+        assert_eq!(select(&rows, &key(&["opus"]), None, None)[0]["id"], "opus");
+        for disabled in [canonical, legacy] {
+            let setting = json!({"models":{(disabled):{"enabled":false}}});
+            for detail in [None, Some(legacy), Some(canonical), Some("opus")] {
+                assert!(select(&rows, &key(&[]), Some(setting.clone()), detail).is_empty());
+            }
+        }
+        for row in [
+            json!({"id":legacy,"owned_by":"other"}),
+            json!({"id":"claude-opus-5.60","owned_by":"anthropic"}),
+            json!({"id":"opus","owned_by":"anthropic","resolved_model":legacy}),
+        ] {
+            assert!(select(&[row], &key(&[canonical]), None, None).is_empty());
+        }
     }
 
     #[test]

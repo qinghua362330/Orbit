@@ -54,6 +54,8 @@ export type SystemPromptPreset = 'official_full' | 'official'
 
 export type PromptMaskMode = 'inherit' | 'on' | 'off'
 
+export type ThinkingSignatureReplaceMode = 'inherit' | 'on' | 'off'
+
 export type ClientSystemPolicy =
   'prepend_pool' | 'append_pool' | 'replace_client'
 
@@ -67,7 +69,7 @@ export type MemberRole = 'active' | 'standby'
 
 export type PoolBindingMode = 'strict_pool' | 'legacy_scope'
 
-export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto'
+export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto' | 'fixed'
 
 export type SchedulerPoolMember = {
   pool_id?: string
@@ -188,6 +190,7 @@ export type SchedulerPool = {
   required_runtime_capabilities?: string[]
   allowed_models?: string[]
   prompt_mask_mode?: PromptMaskMode
+  thinking_signature_replace_mode?: ThinkingSignatureReplaceMode
   config_version?: number
   created_at?: string
   updated_at?: string
@@ -237,6 +240,7 @@ export type SchedulerPoolDraft = {
   required_runtime_capabilities?: string[]
   allowed_models: string[]
   prompt_mask_mode: PromptMaskMode
+  thinking_signature_replace_mode: ThinkingSignatureReplaceMode
 }
 
 export type SchedulerExplainRequest = {

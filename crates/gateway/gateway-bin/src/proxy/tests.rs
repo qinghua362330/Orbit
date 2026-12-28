@@ -7,9 +7,10 @@ use super::unified_http::{
     PreCommitRace, PreCommitTail, canonical_from_rendered, race_pre_commit_keepalive,
 };
 use super::ws_codec::{
-    WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_extract_request_defaults,
-    ws_frame_body_session_fields, ws_http_error_to_frame,
+    CodexWindow, WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame,
+    is_ws_protocol_warmup, normalize_ws_responses_input, peek_ws_control_frame_kind,
+    response_interrupt_accepted_frame, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_http_error_to_frame, ws_rendered_error_frame,
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
@@ -746,6 +747,189 @@ fn ws_protocol_warmup_checks_generate_false_and_store_not_true() {
     assert!(!is_ws_protocol_warmup(&normal));
 }
 
+fn codex_frame(window: u64) -> serde_json::Value {
+    let thread = "01234567-89ab-7cde-8fab-0123456789ab";
+    json!({
+        "model": "gpt-5.4",
+        "prompt_cache_key": thread,
+        "client_metadata": {
+            "thread_id": thread, "session_id": thread,
+            "x-codex-window-id": format!("{thread}:{window}")
+        },
+        "input": [
+            {"type":"additional_tools","role":"developer","tools":[]},
+            {"type":"message","role":"developer","content":"developer instructions"},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"new summary"}]}
+        ]
+    })
+}
+
+fn remember_codex_frame(
+    replay: &mut WsConnectionReplay,
+    from_store: bool,
+    id: &str,
+    body: &serde_json::Value,
+    metadata: gateway_upstream::ResponseMetadata,
+) {
+    let map = body.as_object().unwrap();
+    remember_ws_turn_replay(
+        replay,
+        from_store,
+        id,
+        body["input"].clone(),
+        vec![json!({"type":"message","role":"assistant","content":id})],
+        ws_frame_body_session_fields(map),
+        ws_extract_request_defaults(map),
+        Some("chain".to_owned()),
+        false,
+        CodexWindow::from_frame(map),
+        metadata,
+    );
+}
+
+#[test]
+fn ws_local_codex_compaction_keeps_owner_and_replaces_only_implicit_history() {
+    use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let owner = ResponseMetadata {
+        api_key_id: "key".into(),
+        root_session_id: Some("chain".into()),
+        codex_owner: Some(CodexResponseOwner {
+            node_key: "codex_vm:slot".into(),
+            account_id: Some("account".into()),
+            kernel_account: None,
+        }),
+        ..Default::default()
+    };
+    let resolve = |replay: &WsConnectionReplay, body: &mut serde_json::Value, account: &str| {
+        resolve_ws_turn_replay(
+            replay,
+            &store,
+            body.as_object_mut().unwrap(),
+            false,
+            "key",
+            |_| Some(account.into()),
+        )
+    };
+    // Codex summarizes on a separate socket. The original socket sees only the
+    // next numbered window, with no structured compaction or assistant items.
+    for global in [false, true] {
+        let mut replay = WsConnectionReplay::new(4, 65536);
+        let mut old = codex_frame(0);
+        old["input"] = json!("old transcript");
+        old["instructions"] = json!("old instructions");
+        if global {
+            store.record_turn_with_metadata(
+                "resp_old",
+                vec![],
+                vec![],
+                vec![],
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                owner.clone(),
+                true,
+            );
+        }
+        remember_codex_frame(&mut replay, global, "resp_old", &old, owner.clone());
+        let mut body = codex_frame(1);
+        let expected = body.clone();
+        let err = resolve(&replay, &mut body, "other-account").unwrap_err();
+        assert_eq!(err["error"]["code"], "previous_response_not_found");
+        let resolved = resolve(&replay, &mut body, "account").unwrap();
+        assert_eq!(body, expected);
+        assert_eq!(resolved.ws_chain_session_id.as_deref(), Some("chain"));
+        assert_eq!(resolved.metadata.as_ref(), Some(&owner));
+        assert!(!resolved.used_prev_store_fallback);
+
+        // Only a completed response advances the snapshot. An implicit delta
+        // must see the new window exactly once, including after a global restore.
+        let mut retry = expected.clone();
+        resolve(&replay, &mut retry, "account").unwrap();
+        assert_eq!(retry, expected);
+        remember_codex_frame(
+            &mut replay,
+            resolved.used_prev_store_fallback,
+            "resp_new",
+            &body,
+            owner.clone(),
+        );
+        let mut delta = json!({"input":"continue"});
+        let next = resolve(&replay, &mut delta, "account").unwrap();
+        assert_eq!(next.metadata.as_ref(), Some(&owner));
+        let items = delta["input"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(&items[..3], expected["input"].as_array().unwrap());
+        assert_eq!(items[3]["content"], "resp_new");
+        assert_eq!(items[4]["content"], "continue");
+    }
+}
+
+#[test]
+fn ws_codex_window_keeps_explicit_ids_warmups_and_ordinary_deltas() {
+    use gateway_upstream::{PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let mut replay = WsConnectionReplay::new(4, 65536);
+    let mut old = codex_frame(2);
+    old["input"] = json!("original");
+    remember_codex_frame(
+        &mut replay,
+        false,
+        "resp_prev",
+        &old,
+        ResponseMetadata {
+            api_key_id: "key".into(),
+            ..Default::default()
+        },
+    );
+    let resolve = |body: &mut serde_json::Value, warmup| {
+        resolve_ws_turn_replay(
+            &replay,
+            &store,
+            body.as_object_mut().unwrap(),
+            warmup,
+            "key",
+            |_| None,
+        )
+    };
+    let mut explicit = codex_frame(3);
+    explicit["previous_response_id"] = json!("resp_prev");
+    let mut single = codex_frame(3);
+    single["input"] = json!([{"role":"user", "content":"continue"}]);
+    let mut tool = codex_frame(3);
+    tool["input"] = json!([{"type":"function_call_output","call_id":"call_1","output":"ok"}]);
+    let mut missing = codex_frame(3);
+    missing.as_object_mut().unwrap().remove("client_metadata");
+    let mut different = codex_frame(3);
+    different["client_metadata"] = json!({
+        "thread_id": "01234567-89ab-7cde-8fab-0123456789ac",
+        "x-codex-window-id": "01234567-89ab-7cde-8fab-0123456789ac:3"
+    });
+    for mut delta in [
+        codex_frame(2),
+        codex_frame(1),
+        explicit,
+        single,
+        tool,
+        missing,
+        different,
+    ] {
+        resolve(&mut delta, false).unwrap();
+        assert_eq!(delta["input"][0]["content"], "original");
+        assert_eq!(delta["input"][1]["content"], "resp_prev");
+    }
+    let mut reset = codex_frame(3);
+    reset["previous_response_id"] = json!(null);
+    let mut warm = codex_frame(3);
+    warm["generate"] = json!(false);
+    for (mut new, warmup) in [(reset, false), (warm, true)] {
+        let expected = new.clone();
+        let result = resolve(&mut new, warmup).unwrap();
+        assert!(result.metadata.is_none());
+        assert_eq!(new, expected);
+    }
+}
+
 #[test]
 fn ws_compacted_history_replaces_previous_snapshot() {
     let mut replay = WsConnectionReplay::new(4, 65536);
@@ -1083,6 +1267,7 @@ fn ws_global_restore_replaces_local_chain_and_never_forwards_evicted_warmup() {
             None,
             restored.ws_chain_session_id,
             warmup,
+            None,
             restored.metadata.unwrap(),
         );
         let mut next = json!({"input":"next"});
@@ -1178,6 +1363,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         .get("input")
         .cloned()
         .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let turn2_window = CodexWindow::from_frame(&turn2_body);
     let turn2_sf = ws_frame_body_session_fields(&turn2_body);
     let turn2_defaults = ws_extract_request_defaults(&turn2_body);
     let turn2_bytes = serde_json::to_vec(&serde_json::Value::Object(turn2_body)).unwrap();
@@ -1225,6 +1411,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         turn2_defaults,
         res2.ws_chain_session_id,
         false,
+        turn2_window,
         metadata,
     );
 
@@ -1684,4 +1871,68 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     assert_eq!(expanded.len(), 3);
     assert_eq!(expanded[1]["type"], "tool_search_call");
     assert_eq!(expanded[2]["type"], "tool_search_output");
+}
+
+#[test]
+fn ws_retry_after_only_carries_one_bounded_numeric_hint() {
+    use http::{HeaderMap, HeaderValue, StatusCode};
+    let make = |status, values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for v in values {
+            headers.append(http::header::RETRY_AFTER, HeaderValue::from_str(v).unwrap());
+        }
+        ws_rendered_error_frame(&gateway_proto::wire::RenderedClientResponse {
+            status,
+            headers,
+            body: bytes::Bytes::from_static(br#"{"error":{"code":"overloaded","message":"busy"}}"#),
+        })
+    };
+    assert_eq!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12"])["headers"]["retry-after"],
+        "12"
+    );
+    assert_eq!(
+        make(StatusCode::SERVICE_UNAVAILABLE, &["605100"])["headers"]["retry-after"],
+        "605100"
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["0"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["605101"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12", "34"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::BAD_GATEWAY, &["12"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(
+            StatusCode::TOO_MANY_REQUESTS,
+            &["Wed, 21 Oct 2026 07:28:00 GMT"]
+        )
+        .get("headers")
+        .is_none()
+    );
+}
+
+#[test]
+fn normalize_ws_responses_input_borrows_arrays_without_cloning() {
+    let arr = serde_json::json!([{ "type": "message", "role": "user", "content": "hi" }]);
+    let norm = normalize_ws_responses_input(Some(&arr));
+    assert!(matches!(norm, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(norm.len(), 1);
+    let txt = serde_json::json!("hello");
+    let norm_txt = normalize_ws_responses_input(Some(&txt));
+    assert!(matches!(norm_txt, std::borrow::Cow::Owned(_)));
+    assert_eq!(norm_txt.len(), 1);
 }

@@ -11,7 +11,12 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { useTerminalCommand } from './terminal-commands'
+import { terminalUsageTime, useTerminalDay } from './terminal-day'
+import { TerminalDispatch } from './terminal-dispatch'
 import type { ProbeTarget } from './terminal-history'
+import { currentDispatch } from './terminal-live'
+import { TerminalProcessPool } from './terminal-process-pool'
 import { syncQuotaAfterActivity } from './terminal-quota'
 import {
   isReceipt,
@@ -23,11 +28,15 @@ import {
 import { TerminalSessionList } from './terminal-session-list'
 import { terminalPath, type TerminalSlot } from './terminal-slots'
 import {
+  checkUsageReport,
   terminalUsageScope,
   type TerminalHistory,
   type TerminalQueue,
   type TerminalSession,
+  type TerminalSummary,
+  type TerminalWindows,
 } from './terminal-summary'
+import { TerminalWindowsPanel } from './terminal-windows'
 
 type Totals = UsageCounters & {
   requests: number
@@ -48,6 +57,7 @@ const usageColumns = [
   ['elapsed_ms', '槽内耗时', ' ms'],
 ] as const
 type Report = {
+  dispatch?: TerminalSummary['dispatch']
   today: Totals
   totals: Totals
   record_errors?: number
@@ -55,6 +65,8 @@ type Report = {
   sessions?: TerminalSession[]
   history?: TerminalHistory
   queue?: TerminalQueue
+  process_pool?: unknown
+  windows?: TerminalWindows
   recent: UsageRow[]
 }
 
@@ -69,11 +81,14 @@ export function TerminalSlotUsage({
   onResume,
   busy,
   active = true,
+  allowDispatch,
 }: {
   vm: TerminalSlot
   onResume?: (target: ProbeTarget) => void
   busy?: boolean
   active?: boolean
+  /** 日志深链经过管理员及槽位来源核验，单独授权接单开关。 */
+  allowDispatch?: boolean
 }) {
   const [today, setToday] = useState(true)
   const [filter, setFilter] = useState('')
@@ -88,7 +103,8 @@ export function TerminalSlotUsage({
     searchRef.current?.scrollIntoView({ block: 'center', inline: 'nearest' })
   }
   const online = vm.state === 'ready'
-  const since = new Date().setHours(0, 0, 0, 0)
+  const command = useTerminalCommand()
+  const since = useTerminalDay()
   const root = terminalPath(vm.id)
   const query = useQuery({
     queryKey: [
@@ -108,6 +124,7 @@ export function TerminalSlotUsage({
             signal,
           }
         )
+        checkUsageReport(report, true)
         if (!signal.aborted) syncQuotaAfterActivity(client, vm, report?.today)
         return report
       }
@@ -115,6 +132,7 @@ export function TerminalSlotUsage({
         root + '/snapshot',
         { signal }
       )
+      if (snapshot?.report !== null) checkUsageReport(snapshot?.report, true)
       return snapshot.report
     },
     staleTime: 0,
@@ -122,7 +140,12 @@ export function TerminalSlotUsage({
     refetchInterval: online ? 5000 : false,
   })
   const report = query.data
-  if (query.isPending) return <p role='status'>正在读取用量…</p>
+  if (query.isPending)
+    return (
+      <p role='status'>
+        {query.isPaused ? '当前离线，联网后读取用量。' : '正在读取用量…'}
+      </p>
+    )
   if (!report)
     return query.isError ? (
       <Button variant='outline' onClick={() => void query.refetch()}>
@@ -133,6 +156,12 @@ export function TerminalSlotUsage({
         暂无离线记录，启动后可查看用量。
       </p>
     )
+  // The mobile list enters this same view via 查看统计. Reuse its current
+  // overview rather than opening a second subscription to the row summary.
+  const dispatch =
+    (allowDispatch ?? !!command) && active && !query.isPaused && !query.isError
+      ? currentDispatch(vm, report)
+      : null
   const stats = today ? report.today : report.totals
   const count = (n: number | null) =>
     stats.requests && stats.requests === stats.unknown_usage && !n
@@ -164,10 +193,24 @@ export function TerminalSlotUsage({
           </button>
         </div>
       </div>
-      {query.isError ? <p role='alert'>更新失败，显示上次数据。</p> : null}
-      {report.snapshot_ms ? (
+      {query.isError ? (
+        <p role='alert'>更新失败，显示上次数据。</p>
+      ) : query.isPaused ? (
+        <p role='status'>当前离线，显示上次数据。</p>
+      ) : null}
+      {dispatch ? (
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <h3 className='text-sm font-medium'>API 接单</h3>
+          <TerminalDispatch slot={vm} current={dispatch} />
+        </div>
+      ) : null}
+      {!online ? (
         <p className='text-xs text-muted-foreground'>
-          离线记录 · 截至 {new Date(report.snapshot_ms).toLocaleString('zh-CN')}
+          {report.snapshot_ms && terminalUsageTime(report.snapshot_ms) !== '—'
+            ? '离线记录 · 截至 ' +
+              terminalUsageTime(report.snapshot_ms) +
+              '（北京时间）'
+            : '离线记录 · 快照时间未知'}
         </p>
       ) : null}
       {!online && report.history?.enabled ? (
@@ -193,6 +236,7 @@ export function TerminalSlotUsage({
         ))}
       </dl>
       <p className='text-xs text-muted-foreground'>
+        今日用量按北京时间统计。
         {vm.mode === 'demo' ? '离线演示使用模拟计数。' : ''}
         {vm.mode === 'native'
           ? '只统计经过接口的请求，手动终端对话不计入。'
@@ -203,6 +247,16 @@ export function TerminalSlotUsage({
           ? stats.unknown_usage + ' 条用量不完整，仅合计已知值。'
           : ''}
       </p>
+      {online && vm.mode === 'native' ? (
+        <TerminalProcessPool
+          value={
+            query.isError || query.isPaused ? undefined : report.process_pool
+          }
+        />
+      ) : null}
+      {vm.mode === 'native' ? (
+        <TerminalWindowsPanel report={report} online={online} />
+      ) : null}
       {online && (report.sessions || report.queue || report.history) ? (
         <TerminalSessionList
           id={vm.id}
@@ -315,7 +369,7 @@ export function TerminalRequestList({
           <TableHeader className='max-sm:sr-only'>
             <TableRow>
               {[
-                '时间 / 请求 ID',
+                '北京时间 / 请求 ID',
                 '接口',
                 '状态',
                 ...usageColumns.map(([, label]) => label),
@@ -331,9 +385,7 @@ export function TerminalRequestList({
                 className='max-sm:grid max-sm:grid-cols-4 max-sm:items-center max-sm:gap-x-2 max-sm:gap-y-2 max-sm:py-3 max-sm:first:pt-0 max-sm:[&>td]:min-w-0 max-sm:[&>td]:p-0 max-sm:[&>td]:wrap-anywhere max-sm:[&>td]:whitespace-normal'
               >
                 <TableCell className='max-sm:col-span-2'>
-                  {since != null && !receipt
-                    ? new Date(row.created_ms).toTimeString().slice(0, 8)
-                    : new Date(row.created_ms).toLocaleString('zh-CN')}
+                  {terminalUsageTime(row.created_ms, since != null && !receipt)}
                   <code
                     className='block text-[11px] text-muted-foreground'
                     title={row.request_id}

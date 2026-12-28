@@ -227,7 +227,7 @@ pub fn format_account(
         }
     }
     let mut o = Map::new();
-    for k in ["account_id", "vm_id", "email"] {
+    for k in ["account_id", "vm_id", "email", "org_uuid"] {
         put_some(&mut o, k, a.get(k));
     }
     o.insert("inflight".into(), n(inflight));
@@ -566,8 +566,11 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         s.insert("rpm".into(), json!(rpm));
     }
     for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
         "online_sessions",
         "held_sessions",
+        "effective_max_concurrency",
         "sticky_overflow",
         "sticky_overflow_usable",
         "sticky_overflow_limit",
@@ -1019,6 +1022,7 @@ pub struct ProcessPoolLive {
     pub gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi>,
     pub gemini_prefs: Option<Arc<vm2_gemini_admin::prefs::SlotPrefs>>,
     pub on_resync: ResyncCallback,
+    pub(crate) pool_activation: Option<crate::wiring::pool_activation::Activation>,
     gemini_cache: parking_lot::Mutex<(Option<std::time::Instant>, Vec<Value>)>,
 }
 
@@ -1038,6 +1042,7 @@ impl ProcessPoolLive {
             gemini_host,
             gemini_prefs,
             on_resync,
+            pool_activation: None,
             gemini_cache: parking_lot::Mutex::new((None, Vec::new())),
         }
     }
@@ -1107,11 +1112,22 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
     async fn sync_config(&self, reason: &str) {
         (self.on_resync)(reason);
     }
+
+    async fn publish_created_pool(&self, id: &str) -> bool {
+        let wake = || (self.on_resync)("panel_pool_create");
+        if let Some(owner) = &self.pool_activation {
+            owner.confirm(wake).await && self.engine.has_pool(id)
+        } else {
+            // External topology owners do not share the in-process receipt.
+            wake();
+            true
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------ dashboard facts
 
-/// Host / gateway / proxy facts of `/api/panel/dashboard`, and its per-slot view.
+/// Host / proxy facts of `/api/panel/dashboard`, and its per-slot view.
 pub struct ProcessDashboardFacts {
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     pub slots: Arc<dyn vm2_panel::services::SlotDirectory>,
@@ -1604,6 +1620,8 @@ fn cpu_stats_for_load(
     (cpus, cpu_pct)
 }
 
+/// Local host figures from `/proc`. `cpu_pct` is the 1-minute load per CPU, not a measured CPU
+/// share; `memory_pressure` is null until this machine was sampled.
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
     let [l1, l5, l15] = loadavg();
     let (cpus, cpu_pct) = host_cpu_stats(l1);
@@ -1615,18 +1633,10 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         0.0
     };
     let rss = rss_bytes();
-    let memory_pressure = match host_memory {
-        Some(hm) => {
-            let cfg = hm.config();
-            json!({
-                "enabled": cfg.enabled,
-                "level": hm.level_of(vm2_slotjobs::host_memory::LOCAL).as_str(),
-                "tight_available_ratio": cfg.tight_available_ratio,
-                "critical_available_ratio": cfg.critical_available_ratio,
-            })
-        }
-        None => Value::Null,
-    };
+    let memory_pressure = crate::cp_wire::slots::host_memory_pressure_of(
+        host_memory,
+        vm2_slotjobs::host_memory::LOCAL,
+    );
     json!({
         "cpu_count": n(cpus),
         "load1": n(l1),
@@ -1638,8 +1648,6 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": memory_pressure,
@@ -1705,13 +1713,6 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
 
     fn host_stats(&self) -> Value {
         host_stats(self.started, self.host_memory.as_deref())
-    }
-
-    fn gateway_stats(&self) -> Value {
-        json!({
-            "requests": 0, "passthrough": 0, "convert": 0, "rewrite": 0,
-            "stream": 0, "errors": 0, "by_route": {},
-        })
     }
 
     fn proxy_snapshot(&self) -> Option<Value> {
@@ -1797,6 +1798,27 @@ fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
     let parallelism = || 2;
     assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
     assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
+}
+
+#[test]
+fn host_memory_pressure_carries_the_ratio_the_panel_prints() {
+    use vm2_slot::jscompat_local::json::JsValue;
+    struct NoNodes;
+    impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+    let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+        "host_memory_pressure": { "enabled": true }
+    })));
+    let hm = HostMemoryPressure::new(
+        Arc::new(move || routing.clone()),
+        Arc::new(|| Some((100.0, 5.0))),
+        Arc::new(NoNodes),
+        Arc::new(|| 1_800_000_000_000),
+    );
+    hm.refresh();
+    assert_eq!(
+        host_stats(std::time::Instant::now(), Some(&hm))["memory_pressure"],
+        json!({ "level": "critical", "ratio": 0.05 })
+    );
 }
 
 #[cfg(test)]
@@ -1967,6 +1989,7 @@ mod codex_routing_summary_tests {
                     "active_sessions": 1,
                     "max_sessions": 4,
                     "max_concurrency": 8,
+                    "effective_max_concurrency": 7,
                     "max_subagents_per_session": 3,
                     "sessions": [
                         {
@@ -1987,6 +2010,7 @@ mod codex_routing_summary_tests {
         assert_eq!(p1["subagents_queued"], json!(2));
         assert_eq!(snap["seats"]["vm-1"]["online_sessions"], 1);
         assert_eq!(snap["seats"]["vm-1"]["held_sessions"], 0);
+        assert_eq!(snap["seats"]["vm-1"]["effective_max_concurrency"], 7);
         assert_eq!(p1["subagents_max"], json!(3));
     }
 }

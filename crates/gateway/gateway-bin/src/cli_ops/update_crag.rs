@@ -136,6 +136,11 @@ fn parse(args: &[String], env: &SlotEnv) -> Cli {
 /// What the command looks at inside a running local slot.
 #[async_trait::async_trait]
 trait Slots: Sync {
+    /// Package selection is a fact about the host running these slots.
+    fn package_env(&self, root: &Path) -> PackageEnv {
+        PackageEnv::from_process(root.to_path_buf())
+    }
+
     /// SHA-256 of every running `crag-v2-core`; empty when none has spawned yet.
     async fn core_hashes(&self, vm: &Value) -> Result<Vec<String>, String>;
     async fn health(&self, vm: &Value) -> Value;
@@ -610,7 +615,7 @@ async fn update(
         return Err("panel_api_key_missing: provide VM2API_API_KEY or KIN_API_KEY".into());
     }
     let _lock = Lock::take(&cli.root)?;
-    let mut package_env = PackageEnv::from_process(cli.root.clone());
+    let mut package_env = slots.package_env(&cli.root);
     for (key, field) in [
         (
             "DOCKER_DEFAULT_PLATFORM",

@@ -132,6 +132,103 @@ class ArchiveTests(unittest.TestCase):
         self.assertNotIn(clean.id, matching)
         self.g.keep(clean, fresh, REPLY)
 
+    def test_short_delivery_requires_exact_batch_owner_label_and_a_single_live_process(
+        self,
+    ):
+        self.g.mode = self.g.archive.mode = "live"
+        label = digest("same thread")
+        group = ["toolu_" + letter * 32 for letter in ("a", "b", "c", "d")]
+
+        def pending(prompt, keys):
+            req = request(prompt, tools=[TOOL])
+            req.affinity = label
+            slot = self.g.claim(OWNER, req)
+            slot.pending = dict.fromkeys(keys)
+            slot.terminal = Mock()
+            slot.terminal.process.poll.return_value = None
+            slot.events = Mock()
+            self.g.keep(
+                slot,
+                req,
+                {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": key,
+                            "name": TOOL["name"],
+                            "input": {"id": str(i)},
+                        }
+                        for i, key in enumerate(keys)
+                    ]
+                },
+            )
+            return slot
+
+        def response(keys, **opts):
+            blocks = [result(key, "done")["content"][0] for key in keys]
+            req = request(blocks, tools=[TOOL], **opts)
+            req.affinity = label
+            return req
+
+        a, b, c, d = group
+        one = pending("a", [a, b])
+        two = pending("b", [c, d])
+        self.blocked(response([a, b]), owner=OTHER)
+        self.blocked(response([a, b]), sid=two.id)
+        self.blocked(response([a, b], history=[user("other"), assistant(REPLY)]))
+        self.blocked(response([a, b], system="new"))
+        self.blocked(response([a, b], metadata={"user_id": "other"}))
+        self.blocked(response([a]))
+        self.blocked(response([a, c]))
+        self.blocked(response([a, b, d]))
+        for key, val in (
+            ("affinity", None),
+            ("affinity", digest("other")),
+            ("path", "/v1/responses"),
+            ("prompt", "also run this"),
+            ("tokens", 1024),
+            ("previous_id", "resp_missing"),
+        ):
+            req = response([a, b])
+            setattr(req, key, val)
+            self.blocked(req)
+        for key, value in (
+            ("login_epoch", one.login_epoch - 1),
+            ("pending_search", ((), None, None)),
+            ("pending_programs", {a: "srvtoolu_abc"}),
+            ("phase", "delivering"),
+        ):
+            with patch.object(one, key, value):
+                self.blocked(response([a, b]))
+        with patch.object(two, "pending", one.pending.copy()):
+            self.blocked(response([a, b]))
+        with patch.object(one, "pending", {"toolu_legacy": None}):
+            self.blocked(response(["toolu_legacy"]))
+        self.assertEqual((one.phase, two.phase), ("waiting_tool", "waiting_tool"))
+
+        def deliver(_):
+            req = response([b, a])
+            try:
+                return self.g.claim(OWNER, req), req
+            except Failure as err:
+                self.assertEqual(err.code, 409)
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            accepted = [r for r in pool.map(deliver, range(8)) if r is not None]
+        ((winner, req),) = accepted
+        self.assertIs(winner, one)
+        self.assertEqual((one.phase, two.phase), ("delivering", "waiting_tool"))
+        one.pending.clear()
+        self.g.keep(one, req, REPLY)
+        self.blocked(response([a, b]))
+        two.deadline = 0
+        self.blocked(response([c, d]))
+        self.restart()
+        self.g.mode = self.g.archive.mode = "live"
+        self.blocked(response([a, b]))
+        self.blocked(response([c, d]))
+
     def test_label_validation_and_internal_selector(self):
         identity = self.finish("original").id
         for name, value, valid in (

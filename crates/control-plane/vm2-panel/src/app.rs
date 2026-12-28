@@ -976,7 +976,13 @@ mod mutation_cache_tests {
         fn proxy_row(&self, _: &str) -> Option<Value> {
             Some(json!({"enabled":true}))
         }
-        async fn rebind_exit(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        async fn rebind_exit(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            degraded_switch: bool,
+        ) -> Result<(), String> {
+            assert!(!degraded_switch, "a manual rebind is not held to the list");
             Err("rebind_failed".into())
         }
         fn user_exists(&self, _: &str) -> bool {
@@ -1032,6 +1038,46 @@ mod mutation_cache_tests {
         }
     }
 
+    #[tokio::test]
+    async fn slot_session_limits_follow_the_vendor_range() {
+        use crate::handlers::slots::{
+            SlotsService, credw::refresh::admin_refresh_tests::test_lifecycle,
+        };
+        let root = std::env::temp_dir().join(format!("slot-limits-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let svc = SlotsService::new(Arc::new(FailedExit), Arc::new(|| 12345))
+            .with_lifecycle(test_lifecycle(&root))
+            .with_patch_runtime(Arc::new(FailedExit));
+        let app = panel_app(builder(Arc::default()).slots(Arc::new(svc)).build());
+        for (platform, max) in [("openai", 256), ("anthropic", 20)] {
+            let file = root.join(format!("vms/{platform}.json"));
+            let vm = json!({"id":platform,"platform":platform});
+            std::fs::write(&file, vm.to_string()).unwrap();
+            for (key, field) in [
+                ("max_primary_sessions", "maxPrimarySessions"),
+                ("max_subagents_per_session", "maxSubagentsPerSession"),
+            ] {
+                for value in [max, max + 1] {
+                    let req = Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/panel/vms/{platform}"))
+                        .header("content-type", "application/json")
+                        .extension(IntegrationDelegated)
+                        .body(Body::from(json!({(key):value}).to_string()))
+                        .unwrap();
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    // This stub lists no slots, so a saved patch answers 404 instead of the slot.
+                    let refused = res.status() == StatusCode::BAD_REQUEST;
+                    assert_eq!(refused, value > max, "{platform} {key} {value}");
+                    let saved: Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    assert_eq!(saved["policy"][field], max, "{platform} {key} {value}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
     /// look at the method, the path and the response status, and the real handlers need the slot
     /// and proxy services a framework state does not have.
@@ -1052,6 +1098,49 @@ mod mutation_cache_tests {
             ],
             |r| r,
         )
+    }
+
+    struct EchoRecovery;
+
+    #[async_trait::async_trait]
+    impl crate::handlers::remediation::RemediationRecoveryHook for EchoRecovery {
+        async fn recover(
+            &self,
+            platform: &str,
+            node_id: &str,
+            _: bool,
+            _: bool,
+        ) -> Result<Value, (StatusCode, &'static str, String)> {
+            Ok(json!({ "platform": platform, "node_id": node_id }))
+        }
+    }
+
+    #[tokio::test]
+    async fn remediation_recovery_accepts_every_platform_it_can_recover() {
+        let app = panel_app(
+            builder(Arc::default())
+                .remediation_recovery(Arc::new(EchoRecovery))
+                .build(),
+        );
+        for (platform, status) in [
+            ("claude", StatusCode::OK),
+            ("gemini", StatusCode::OK),
+            ("codex", StatusCode::OK),
+            ("openai", StatusCode::OK),
+            ("grok", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/panel/remediation/recover")
+                .header("x-api-key", "test-master-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "platform": platform, "node_id": "n1" }).to_string(),
+                ))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status, "{platform}");
+        }
     }
 
     async fn send(app: &axum::Router, method: &str, uri: &str) -> Response {

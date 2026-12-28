@@ -203,9 +203,8 @@ pub fn normalize_image_edit_body(
         let text = std::str::from_utf8(part_bytes)
             .map_err(|_| "Image edit multipart body is invalid".to_owned())?;
         if matches!(name.as_str(), "n" | "output_compression" | "partial_images") {
-            if name == "n"
-                && let Ok(n) = serde_json::from_str::<u64>(text)
-            {
+            // Keep integers as integers: later checks read these fields with `as_u64`.
+            if let Ok(n) = serde_json::from_str::<u64>(text) {
                 body.insert(name, Value::from(n));
                 continue;
             }
@@ -475,10 +474,16 @@ struct CodexImageStreamEnvelope<'a> {
     error: Option<serde::de::IgnoredAny>,
 }
 
+pub(super) fn payload_image_count(payload: &Value) -> u32 {
+    payload["data"]
+        .as_array()
+        .map_or(0, |rows| rows.len() as u32)
+}
+
 #[derive(Default)]
 pub(super) struct CodexImageStreamEvidence {
     pub(super) usage: Option<Value>,
-    completed: bool,
+    pub(super) completed: u32,
     failed: bool,
 }
 
@@ -502,7 +507,7 @@ impl CodexImageStreamEvidence {
                 .flatten()
                 .any(|s| !s.0.trim().is_empty())
         {
-            self.completed = true;
+            self.completed += 1;
         }
         if let Some(usage) = env.usage.filter(Value::is_object) {
             self.usage = Some(usage);
@@ -510,7 +515,7 @@ impl CodexImageStreamEvidence {
     }
 
     pub(super) fn delivered(&self) -> bool {
-        self.completed && !self.failed
+        self.completed > 0 && !self.failed
     }
 }
 

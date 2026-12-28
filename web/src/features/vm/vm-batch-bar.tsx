@@ -70,6 +70,7 @@ export function VmBatchBar({
 
   const restrictedIds = quickSelectIds(visibleVms, 'restricted')
   const deadIds = quickSelectIds(visibleVms, 'dead')
+  const hasTerminals = visibleVms.some((vm) => terminalRow(vm))
 
   const recoverCount = partitionBatchTargets('recover', selectedVms).eligible
     .length
@@ -139,7 +140,11 @@ export function VmBatchBar({
           variant='ghost'
           className='h-7 px-2 text-xs'
           disabled={restrictedIds.length === 0}
-          title='勾选当前列表中所有冷却、熔断或降智受限的槽位'
+          title={
+            hasTerminals
+              ? '勾选受限槽位，包括出口或登录待确认的原生槽'
+              : '勾选当前列表中所有冷却、熔断或降智受限的槽位'
+          }
           onClick={() => onSelectIds(restrictedIds, 'replace')}
         >
           勾选受限 ({restrictedIds.length})
@@ -150,7 +155,11 @@ export function VmBatchBar({
           variant='ghost'
           className='h-7 px-2 text-xs'
           disabled={deadIds.length === 0}
-          title='勾选当前列表中所有不可调度或无效凭证的槽位'
+          title={
+            hasTerminals
+              ? '勾选异常槽位，包括启动异常、出口失败或已退出登录的原生槽'
+              : '勾选当前列表中所有不可调度或无效凭证的槽位'
+          }
           onClick={() => onSelectIds(deadIds, 'replace')}
         >
           勾选异常 ({deadIds.length})

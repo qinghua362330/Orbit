@@ -7,8 +7,12 @@
 
 pub mod api_endpoints;
 pub mod artifacts;
+mod codex_batch;
 pub mod codex_catalog;
 pub mod codex_cred_runtime;
+mod codex_media;
+pub mod codex_siwc;
+mod codex_sound;
 pub mod codex_video;
 pub mod inference_extra;
 pub mod integration_v1;

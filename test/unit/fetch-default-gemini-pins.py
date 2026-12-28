@@ -64,11 +64,12 @@ def test_shipped_manifest_is_local_only_and_keeps_public_key_trust():
 
 
 def test_missing_default_exits_with_local_source_guidance_without_traceback():
+    # Keep the real child process and exit code. A mock in the parent would
+    # not reach it, and inherited download settings could hide this failure.
     with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts/fetch-default-gemini.py"),
-             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload"),
-             "--subscription-dir", str(Path(directory) / "no-sub")],
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--missing-default-fixture"],
+            cwd=directory, env={},
             capture_output=True, text=True, timeout=10,
         )
     assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
@@ -362,6 +363,42 @@ def test_pinned_agy_download_retries_transient_failure_with_same_url():
         assert opener.requests == [pin["url"], pin["url"]]
 
 
+def _run_amd64_fixture():
+    # The CLI tests below use offline linux-amd64 fixtures regardless of
+    # the machine on which the test suite itself is running.
+    with patch.object(impl.platform, "machine", return_value="x86_64"):
+        return impl.main()
+
+
+def _missing_default_fixture():
+    # The subprocess has an empty working directory and no inherited token.
+    root = Path.cwd()
+    argv = [
+        str(impl.__file__), "--manifest", str(MANIFEST), "--dest", str(root / "payload"),
+        "--subscription-dir", str(root / "no-sub"),
+    ]
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(impl, "DEFAULT_TOKEN_FILE", root / "no-token"),
+        patch.object(impl, "build_opener", side_effect=AssertionError("unexpected network access")),
+    ):
+        return _run_amd64_fixture()
+
+
+def test_arm64_rejected_before_install_or_artifact_access():
+    argv = [str(impl.__file__), "--agy-only", "--dest", "/unused-agy"]
+    stderr = io.StringIO()
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(sys, "stderr", stderr),
+        patch.object(impl.platform, "machine", return_value="aarch64"),
+        patch.object(impl, "install_pinned_agy", side_effect=AssertionError("unexpected install")),
+        patch.object(impl, "build_opener", side_effect=AssertionError("unexpected network access")),
+    ):
+        assert impl.main() == 1
+    assert "requires Linux amd64" in stderr.getvalue()
+
+
 def test_agy_only_cli_uses_requested_version_and_offline_archive():
     default_pin, _, _, _ = _agy_fixture(impl.AGY_DEFAULT_VERSION)
     for requested in ("1.5.20", "1.5.31", impl.AGY_DEFAULT_VERSION):
@@ -386,7 +423,7 @@ def test_agy_only_cli_uses_requested_version_and_offline_archive():
             ):
                 old_umask = os.umask(0o077)
                 try:
-                    assert impl.main() == 0
+                    assert _run_amd64_fixture() == 0
                 finally:
                     os.umask(old_umask)
             assert dest.read_bytes() == patched
@@ -430,7 +467,7 @@ def test_payload_cli_passes_agy_options_to_all_prepare_paths():
                 patch.object(impl, "prepare") as prepare,
                 patch.object(impl, "prepare_remote_tag", return_value="9.8.8") as prepare_remote,
             ):
-                assert impl.main() == 0
+                assert _run_amd64_fixture() == 0
                 prepare_path = prepare_remote if is_remote else prepare
                 prepare_path.assert_called_once()
                 assert prepare_path.call_args.kwargs == {
@@ -922,7 +959,7 @@ def test_explicit_agy_version_below_payload_min_is_rejected():
         ]
         stderr_buf = io.StringIO()
         with patch.object(sys, "argv", argv), patch.object(sys, "stderr", stderr_buf):
-            assert impl.main() == 1
+            assert _run_amd64_fixture() == 1
         assert "below payload min_agy_version 1.6.0" in stderr_buf.getvalue()
 
 
@@ -989,7 +1026,7 @@ def test_sync_payload_agy_check_only_exit_codes():
             old_umask = os.umask(0o077)
             try:
                 with patch.object(sys, "argv", argv):
-                    return impl.main()
+                    return _run_amd64_fixture()
             finally:
                 os.umask(old_umask)
 
@@ -1030,6 +1067,8 @@ def test_malformed_grant_token_is_reported_as_a_grant_error():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--missing-default-fixture"]:
+        sys.exit(_missing_default_fixture())
     for name, case in sorted(globals().items()):
         if name.startswith("test_"):
             case()

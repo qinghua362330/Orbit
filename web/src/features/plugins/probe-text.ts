@@ -146,10 +146,11 @@ export function actionText(slot: PluginSlotState, threshold: number): string {
     text = counted
   } else if (/^SWAPPED \(.*\)$/.test(main)) text = '已换代理，次数清零'
   else if (main.startsWith('SWAP_ERR: ')) {
-    text = `换代理失败：${main.slice(10)}`
+    const code = main.slice(10)
+    text = `换代理失败：${code === 'degraded_pool_changed' ? '选中的节点已不在专属代理池里，下次再选' : code}`
   }
   if (!text) return raw
-  // 受限账号再次被动降级、还没到阈值时，后端不更新 last_action，留着的是更早的动作。
+  // 旧记录中受限账号再次被动命中时，last_action 可能仍是更早的动作。
   if (
     slot.restricted &&
     result === 'degraded' &&

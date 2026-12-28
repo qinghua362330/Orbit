@@ -10,11 +10,25 @@ import re
 import struct
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def wait_for_file_tick(path):
+    # In-place writes to these tiny fixtures can hit the same filesystem
+    # timestamp as creation. Wait for a real tick without touching the target.
+    previous = path.stat().st_mtime_ns
+    deadline = time.monotonic() + 2
+    with tempfile.TemporaryFile(dir=path.parent, buffering=0) as probe:
+        while os.fstat(probe.fileno()).st_mtime_ns <= previous:
+            if time.monotonic() >= deadline:
+                raise AssertionError("fixture filesystem clock did not advance")
+            time.sleep(0.01)
+            probe.write(b"x")
 
 
 def load_module(name, relative_path):
@@ -465,6 +479,7 @@ class AgyCliPatchTests(unittest.TestCase):
                     daemon.assess_agy_patch(),
                     ("fail", "gemini_maintenance_agy_patch_missing"),
                 )
+                wait_for_file_tick(agy)
                 changed = daemon.ensure_staged_agy_patched(current)
                 self.assertTrue(changed)
                 self.assertEqual(daemon.assess_agy_patch(), ("pass", None))
@@ -487,6 +502,7 @@ class AgyCliPatchTests(unittest.TestCase):
             host.payload = payload
             self.assertEqual(host.agy_patch_status()["state"], "unpatched")
 
+            wait_for_file_tick(agy)
             patcher.patch_agy(agy, create_backup=False)
             self.assertEqual(host.agy_patch_status()["state"], "patched")
 

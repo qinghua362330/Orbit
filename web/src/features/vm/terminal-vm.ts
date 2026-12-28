@@ -1,6 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { terminalVmSource as source } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
+import { currentDispatch } from './terminal-live'
 import { terminalManagement } from './terminal-management'
 import { signedOutQuota, type TerminalQuota } from './terminal-quota'
 import {
@@ -23,6 +24,8 @@ import {
 export type TerminalRow = {
   slot: TerminalSlot
   usage?: TerminalSummary | null
+  usageState?: 'loading' | 'unavailable'
+  previousDispatch?: TerminalSummary['dispatch']
   quota?: TerminalQuota
   subscription?: TerminalSubscription
 }
@@ -32,13 +35,50 @@ export function terminalRow(vm: Vm | undefined | null) {
   return (vm as InventoryVm | undefined | null)?.[source]
 }
 
+// A failed poll or a stale snapshot must not replace the dispatch switch
+// under the operator's pointer with a button that shuts down the guest.
+export function terminalDispatchStatus({
+  slot,
+  usage,
+  usageState,
+  previousDispatch,
+}: TerminalRow) {
+  if (slot.mode !== 'native' || slot.state !== 'ready') return null
+  if (usageState === 'unavailable') {
+    const previous = currentDispatch(slot, { dispatch: previousDispatch })
+    return previous?.enabled === false ? 'paused-stale' : 'unavailable'
+  }
+  const current = currentDispatch(slot, usage)
+  if (current) return current
+  if (usageState) return usageState
+  if (
+    usage === null ||
+    usage?.snapshot_ms ||
+    usage?.dispatch !== undefined ||
+    slot.dispatch !== undefined
+  )
+    return 'unavailable'
+  // Older nodes can report perfectly valid counters without this feature.
+  return null
+}
+
+export function terminalDispatchNotice(row: TerminalRow) {
+  const state = terminalDispatchStatus(row)
+  if (state === 'loading') return '读取接单状态…'
+  if (state === 'paused-stale') return '上次已暂停接单，当前状态待确认'
+  if (state === 'unavailable') return '接单状态暂不可用'
+  return state?.enabled === false ? '已暂停接单' : null
+}
+
 export const terminalSelectionId = (id: string) => 'terminal/' + id
 
 export function terminalVm(
   slot: TerminalSlot,
   usage?: TerminalSummary | null,
   quota?: TerminalQuota,
-  reading?: TerminalSubscription
+  reading?: TerminalSubscription,
+  usageState?: TerminalRow['usageState'],
+  previousDispatch?: TerminalSummary['dispatch']
 ): Vm {
   const subscription = canReadSubscription(slot) ? reading : undefined
   const verified =
@@ -53,6 +93,16 @@ export function terminalVm(
       : undefined
   const sequence = Number(/^slot(\d+)$/.exec(slot.id)?.[1])
   const today = usage?.today
+  const row: TerminalRow = {
+    slot,
+    usage,
+    usageState,
+    previousDispatch,
+    quota: subscription?.status === 'signed_out' ? signedOutQuota : quota,
+    subscription,
+  }
+  const dispatch = terminalDispatchStatus(row)
+  const paused = typeof dispatch !== 'string' && dispatch?.enabled === false
   const note = terminalManagement(slot)
   const supplier = note?.supplier
   // The shared filter reserves all and untagged. Escape only those labels
@@ -69,12 +119,7 @@ export function terminalVm(
   // The internal selection key contains a separator forbidden in VM IDs.
   // Never send it to a service. Keep the guest's public ID in slot_code.
   const vm: InventoryVm = {
-    [source]: {
-      slot,
-      usage,
-      quota: subscription?.status === 'signed_out' ? signedOutQuota : quota,
-      subscription,
-    },
+    [source]: row,
     id: terminalSelectionId(slot.id),
     slot_code: slot.id,
     slot_seq:
@@ -97,10 +142,16 @@ export function terminalVm(
         : undefined,
     plan_hidden: !verified,
     verified_subscription: verified,
-    // Keep the power state and terminal controls intact. Only an explicit
-    // sign-out changes the list's availability, never a failed plan read.
+    ...(paused ? { schedulable: false, schedule_state: 'off' as const } : {}),
+    // Power and dispatch are independent. A pending check is still visible
+    // to the operator, but a failed exit or signed-out CLI cannot take turns.
     availability_state:
-      slot.state === 'ready' && subscription?.status !== 'signed_out'
+      slot.state === 'ready' &&
+      !paused &&
+      dispatch !== 'paused-stale' &&
+      slot.egress_check !== 'failed' &&
+      subscription?.status !== 'signed_out' &&
+      quota?.status !== 'signed_out'
         ? 'available'
         : 'unavailable',
     cache_hit_rate: today?.cache_hit_rate,

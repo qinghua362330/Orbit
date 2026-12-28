@@ -22,7 +22,7 @@ import { terminalMenuGroups } from './vm-action-menu'
 import { partitionBatchTargets, runVmBatchOperation } from './vm-batch-model'
 import { sortVms } from './vm-table'
 
-const { panelUrl, tokenKey } = await vi.hoisted(
+const { panelUrl, tokenKey, linux } = await vi.hoisted(
   () => import('./terminal-panel.fixture')
 )
 
@@ -99,7 +99,7 @@ describe('终端槽位列表', () => {
     })
     const html = renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <Page />
+        <Page onPlatformChange={() => {}} />
       </QueryClientProvider>
     )
     if (kind === '电脑') expect(html).toContain('探测用量 独立终端')
@@ -122,7 +122,7 @@ describe('终端槽位列表', () => {
     client.setQueryData(terminalListKey, [vm])
     const html = renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <Page />
+        <Page onPlatformChange={() => {}} />
       </QueryClientProvider>
     )
     expect(html).toContain('筛选槽位')
@@ -130,6 +130,7 @@ describe('终端槽位列表', () => {
     expect(html).not.toContain('搜索终端槽位')
     expect(html).not.toContain('还没有虚拟机')
     if (_kind === '电脑') {
+      expect(html.includes('终端槽回收站')).toBe(linux)
       for (const text of [
         '创建槽位',
         '简明巡检',
@@ -143,7 +144,7 @@ describe('终端槽位列表', () => {
         expect(html).toContain(text)
       expect(html).not.toContain('还没有凭证')
     } else {
-      expect(html).toContain('搜索虚拟机')
+      expect(html).toContain('aria-label="搜索槽位"')
       expect(html).toContain('平台')
       expect(html).toContain('独立终端')
     }
@@ -211,11 +212,13 @@ describe('终端槽位列表', () => {
       [{ ...vm, node_id: 'moved' }],
       [vm, { ...vm, node_id: 'duplicate' }],
       [{ ...vm, active: 1 }],
+      [{ ...vm, since: 123 }],
+      [{ ...vm, proxy_id: 'px-changed' }],
     ]) {
       fetch.mockResolvedValueOnce(Response.json({ ok: true, data: list }))
       await expect(runTerminalAction(vm, 'stop')).rejects.toThrow('槽位')
     }
-    expect(fetch.mock.calls).toHaveLength(4)
+    expect(fetch.mock.calls).toHaveLength(6)
     for (const [url, init] of fetch.mock.calls) {
       expect(url).toBe(panelUrl('/api/panel/terminal-slots'))
       expect(init?.method ?? 'GET').toBe('GET')
@@ -254,13 +257,53 @@ describe('终端槽位列表', () => {
       ])
     ).toMatchObject({ partial: true, read: null })
   })
+  it('未收到有效用量回执时不把 2xx 当成空记录，停机无快照则为合法空值', async () => {
+    local()
+    const client = new QueryClient()
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ ok: true, data: {} }))
+      .mockResolvedValueOnce(
+        Response.json({
+          ok: true,
+          data: {
+            report: {
+              today: { requests: 0 },
+              totals: { requests: 0 },
+              recent: [null],
+            },
+          },
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, data: { report: null } })
+      )
+    vi.stubGlobal('fetch', fetch)
+    const stopped = terminalSummaryOptions(
+      { ...vm, state: 'stopped' },
+      123,
+      false
+    )
+    await expect(
+      client.fetchQuery(terminalSummaryOptions(vm, 123, false))
+    ).rejects.toThrow('用量')
+    await expect(client.fetchQuery(stopped)).rejects.toThrow('用量')
+    await expect(client.fetchQuery(stopped)).resolves.toBeNull()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    client.clear()
+  })
   it('运行时只查询汇总，同一结果可复用，停机只查快照，打开抽屉时暂停', async () => {
     local()
     const client = new QueryClient()
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(Response.json({ ok: true, data: report }))
-      .mockResolvedValueOnce(Response.json({ ok: true, data: { report } }))
+      .mockResolvedValueOnce(
+        Response.json({
+          ok: true,
+          data: { report: { ...report, totals: report.today, recent: [] } },
+        })
+      )
     vi.stubGlobal('fetch', fetch)
     const live = terminalSummaryOptions(vm, 123, false)
     const stopped = terminalSummaryOptions(
@@ -276,7 +319,7 @@ describe('终端槽位列表', () => {
     expect(stopped.refetchInterval).toBe(false)
     expect(await client.fetchQuery(live)).toEqual(report)
     expect(await client.fetchQuery(live)).toEqual(report)
-    expect(await client.fetchQuery(stopped)).toEqual(report)
+    expect(await client.fetchQuery(stopped)).toMatchObject(report)
     expect(fetch.mock.calls.map(([path]) => path)).toEqual([
       panelUrl(
         '/api/panel/terminal-slots/slot2/v1/overview?limit=0&since_ms=123'
@@ -329,22 +372,58 @@ describe('终端槽位列表', () => {
       '重启',
       '恢复状态',
       '重置实例',
-      '删除',
+      linux ? '移入回收站' : '删除',
     ])
     for (const item of menu.filter((i) => i.disabled)) {
       expect(item.title).toBeTruthy()
     }
-    for (const item of menu.filter((i) => !i.disabled).slice(0, 6))
-      item.run(null)
+    for (const key of [
+      'test',
+      'stats',
+      'quota',
+      'telemetry',
+      'reauth',
+      'service',
+      'terminal',
+      'proxy',
+      'recover',
+    ]) {
+      const item = menu.find((item) => item.key === key)
+      expect(item, key).toBeDefined()
+      expect(item?.disabled, key).toBeFalsy()
+      item!.run(null)
+    }
     expect(command.mock.calls.map(([key]) => key)).toEqual([
       'api',
       'usage',
       'quota',
       'telemetry',
       'login',
+      'service',
       'terminal',
+      'proxy',
+      'recover',
     ])
     expect(menu[menu.length - 1]?.disabled).toBe(true)
+  })
+  it('各运行阶段的禁用项都有原因，过渡状态不提示用户再次启动', () => {
+    for (const state of [
+      'stopping',
+      'booting',
+      'stopped',
+      'error',
+      'ready',
+    ] as const) {
+      const menu = terminalMenuGroups(
+        { ...vm, mode: 'native', platform: 'kvm', state },
+        vi.fn()
+      ).flat()
+      for (const item of menu.filter((i) => i.disabled)) {
+        expect(item.title, state + ' ' + item.key).toBeTruthy()
+        if (state === 'stopping' || state === 'booting')
+          expect(item.title).not.toContain('请先启动')
+      }
+    }
   })
   it('已停止的槽只展示接口信息，不承诺面板回收站可恢复', () => {
     const menu = terminalMenuGroups(

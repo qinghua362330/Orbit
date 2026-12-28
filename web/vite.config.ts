@@ -2,6 +2,8 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { tanstackRouter } from '@tanstack/router-plugin/vite'
+import { createHash } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +22,35 @@ export default defineConfig({
     }),
     react(),
     tailwindcss(),
+    {
+      name: 'orbit-panel-receipt',
+      apply: 'build',
+      async writeBundle(options, bundle) {
+        if (process.env.VITE_TERMINAL_PLATFORM !== 'linux') return
+        if (!options.dir) throw new Error('缺少面板输出目录')
+        const entries = Object.values(bundle)
+          .filter((file) => file.type === 'chunk' && file.isEntry)
+          .map((file) => file.fileName)
+        // Vite rewrites preload paths after generateBundle. Verify the bytes
+        // that will ship, including all lazy routes, styles and binary assets.
+        const assets: Record<string, string> = {}
+        for (const file of Object.values(bundle)) {
+          if (!file.fileName.startsWith('assets/')) continue
+          const bytes = await readFile(path.join(options.dir, file.fileName))
+          assets[file.fileName] = createHash('sha256').update(bytes).digest('hex')
+        }
+        await writeFile(
+          path.join(options.dir, 'orbit-build.json'),
+          JSON.stringify({
+            platform: 'linux',
+            base: panelBase,
+            kvm: process.env.VITE_TERMINAL_KVM === '1',
+            entries,
+            assets,
+          })
+        )
+      },
+    },
   ],
   resolve: {
     alias: {

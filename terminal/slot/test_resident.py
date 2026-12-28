@@ -17,12 +17,38 @@ from unittest.mock import Mock, patch
 import attach
 import mock_model
 import resident
-from gateway import STANDBY_TARGET, start_gateway
+from gateway import STANDBY_TARGET, Handler, start_gateway
 from runtime import cli_models
 from schema import MAX_SYSTEM_BYTES, Request, digest
 from test_gateway import TOOL
 
 KEY = "slot-" + secrets.token_urlsafe(32)
+
+
+class IdleConnectionTests(unittest.TestCase):
+    def handler(self):
+        handler = object.__new__(Handler)
+        handler.relay_idle = 0
+        handler.close_connection = False
+        handler.raw_requestline = b"GET /previous HTTP/1.1\r\n"
+        handler.rfile = Mock()
+        handler.parse_request = Mock()
+        return handler
+
+    def test_idle_reset_after_a_completed_request_is_a_clean_close(self):
+        handler = self.handler()
+        handler.rfile.readline.side_effect = ConnectionResetError()
+        handler.handle_one_request()
+        self.assertTrue(handler.close_connection)
+        handler.parse_request.assert_not_called()
+
+    def test_reset_after_receiving_the_line_still_propagates(self):
+        handler = self.handler()
+        handler.rfile.readline.return_value = b"POST /v1/messages HTTP/1.1\r\n"
+        handler.parse_request.side_effect = ConnectionResetError()
+        with self.assertRaises(ConnectionResetError):
+            handler.handle_one_request()
+        handler.parse_request.assert_called_once()
 
 
 class PoolPolicyTests(unittest.TestCase):
@@ -92,6 +118,83 @@ class PoolPolicyTests(unittest.TestCase):
             self.assertEqual(resident.available_mib(), 248)
         with patch.object(Path, "read_text", side_effect=FileNotFoundError):
             self.assertIsNone(resident.available_mib())
+
+    def test_foreground_limit_uses_the_smaller_guest_and_linux_cgroup(self):
+        root = "/sys/fs/cgroup/"
+        files = {
+            "/proc/meminfo": "MemTotal: 16777216 kB",
+            "/proc/self/cgroup": "0::/",
+            root + "cgroup.controllers": "cpu memory pids",
+            root + "memory.max": "max",
+            root + "cpu.max": "max 100000",
+        }
+
+        def read(path, **kw):
+            if str(path) not in files:
+                raise FileNotFoundError()
+            return files[str(path)]
+
+        with (
+            patch.object(Path, "read_text", read),
+            patch.object(
+                os, "sched_getaffinity", return_value=set(range(8)), create=True
+            ) as affinity,
+        ):
+            self.assertEqual(resident.resource_limit(), 12)
+            affinity.return_value = {0}
+            self.assertEqual(resident.resource_limit(), 2)
+            affinity.return_value = set(range(8))
+            files[root + "memory.max"] = str(2560 << 20)
+            self.assertEqual(resident.resource_limit(), 4)
+            files[root + "memory.max"] = str(4096 << 20)
+            self.assertEqual(resident.resource_limit(), 6)
+            files[root + "memory.max"] = "max"
+            files[root + "cpu.max"] = "200000 100000"
+            self.assertEqual(resident.resource_limit(), 4)
+            files[root + "cpu.max"] = "max 100000"
+            files["/proc/self/cgroup"] = "0::/system.slice/guest.service"
+            files[root + "system.slice/memory.max"] = str(5120 << 20)
+            files[root + "system.slice/cpu.max"] = "max 100000"
+            files[root + "system.slice/guest.service/memory.max"] = "max"
+            files[root + "system.slice/guest.service/cpu.max"] = "500000 100000"
+            self.assertEqual(resident.resource_limit(), 8)
+            files["/proc/self/cgroup"] = "0::/../../bad"
+            self.assertEqual(resident.resource_limit(), 4)
+            files.pop(root + "cgroup.controllers")
+            self.assertEqual(resident.resource_limit(), 4)
+            files[root + "memory/memory.limit_in_bytes"] = str(8192 << 20)
+            files[root + "cpu/cpu.cfs_quota_us"] = "300000"
+            files[root + "cpu/cpu.cfs_period_us"] = "100000"
+            self.assertEqual(resident.resource_limit(), 6)
+            files[root + "cpu/cpu.cfs_period_us"] = "0"
+            self.assertEqual(resident.resource_limit(), 4)
+
+    def test_foreground_growth_does_not_change_warm_targets_or_evict_pending(self):
+        pool = self.pool
+        pool.resources = 12
+        pool.check_memory(8000)
+        self.assertEqual((pool.max_turns, pool.chats, pool.blanks), (12, 4, 4))
+        self.assertEqual(len(pool.preferences()), 4)
+        workers = [Mock() for _ in range(16)]
+        pool.members.update(workers)
+        running = set(workers)
+        self.assertFalse(pool.has_room(running, None, 12))
+        pool.check_memory(800)
+        self.assertEqual(pool.max_turns, 4)
+        pool.check_memory(3072, active=2)
+        self.assertEqual(pool.max_turns, 7)
+        pool.check_memory(None)
+        self.assertEqual(pool.max_turns, 4)
+        running.remove(workers[-1])
+        workers[-1].terminal = None
+        self.assertTrue(pool.has_room(running, None, 12))
+        self.assertFalse(pool.has_room(running, None))
+        pool.check_memory(380)
+        self.assertEqual((pool.max_turns, pool.blanks), (2, 0))
+        pool.check_memory(190)
+        self.assertEqual(pool.max_turns, 1)
+        self.assertTrue(pool.has_room(running, workers[0], 1))
+        self.assertEqual(pool.members, running)
 
     def test_retiring_clis_count_until_exit_even_when_close_failed(self):
         pool = self.pool

@@ -11,6 +11,7 @@ import uuid
 
 from openai_input import (
     expand_namespaces,
+    legacy_chat,
     normalize_format,
     normalize_request,
     normalize_schema,
@@ -31,7 +32,9 @@ def _encode(value):
 def _usage(usage, chat):
     cached = usage.get("cache_read_input_tokens", 0)
     written = usage.get("cache_creation_input_tokens", 0)
-    details = {"cached_tokens": cached, "cache_write_tokens": written}
+    details = {"cached_tokens": cached}
+    if written:
+        details["cache_write_tokens"] = written
     incoming = usage.get("input_tokens", 0) + cached + written
     outgoing = usage.get("output_tokens", 0)
     details_out = usage.get("output_tokens_details") or {}
@@ -44,13 +47,13 @@ def _usage(usage, chat):
         return {
             **(
                 {"completion_tokens_details": {"reasoning_tokens": thinking}}
-                if thinking is not None
+                if thinking
                 else {}
             ),
             "prompt_tokens": incoming,
             "completion_tokens": outgoing,
             "total_tokens": incoming + outgoing,
-            "prompt_tokens_details": details,
+            **({"prompt_tokens_details": details} if cached or written else {}),
         }
     return {
         "input_tokens": incoming,
@@ -63,9 +66,9 @@ def _usage(usage, chat):
     }
 
 
-def _finish(reason):
+def _finish(reason, *, legacy=False):
     return {
-        "tool_use": "tool_calls",
+        "tool_use": "function_call" if legacy else "tool_calls",
         "max_tokens": "length",
         "refusal": "content_filter",
     }.get(reason, "stop")
@@ -130,7 +133,6 @@ def _response_item(block, complete):
                     block.get("citations"), 0, len(block["text"])
                 ),
                 "text": block["text"],
-                "logprobs": [],
             }
         ]
         if complete
@@ -156,12 +158,15 @@ class Adapter:
         self.chat = path == "/v1/chat/completions"
         translated, self.aliases = (body, {}) if self.chat else expand_namespaces(body)
         self.body, self.declared_tools = normalize_request(translated, self.chat)
+        self.legacy_call_id = (
+            f"call_fn_{len(body['messages'])}"
+            if self.chat and legacy_chat(body)
+            else None
+        )
         self.model = self.body["model"]
         self.created = int(time.time())
         self.id = _id("chatcmpl-" if self.chat else "resp_")
         self.original = body
-        opts = body.get("stream_options") or {}
-        self.include_usage = opts.get("include_usage", False)
         self.sequence = 0
         self.usage = {}
         self.stop = None
@@ -260,30 +265,54 @@ class Adapter:
         status = (
             "incomplete" if incomplete else ("completed" if finished else "in_progress")
         )
-        return {
+        response = {
             "id": self.id,
             "object": "response",
             "created_at": self.created,
-            "completed_at": int(time.time()) if status == "completed" else None,
             "status": status,
-            "error": None,
-            "incomplete_details": {"reason": incomplete} if incomplete else None,
-            "instructions": self.original.get("instructions"),
             "model": self.model,
             "output": output,
-            "parallel_tool_calls": self.original.get("parallel_tool_calls")
-            is not False,
-            "tools": self.original.get("tools") or [],
-            "tool_choice": self._choice(),
-            "temperature": self.body.get("temperature"),
-            "top_p": self.body.get("top_p"),
-            "max_output_tokens": self.body["max_tokens"],
-            "text": _response_text(self.original),
-            "reasoning": self.original.get("reasoning"),
-            "metadata": self.original.get("metadata") or {},
-            "store": False,
-            "usage": _usage(self.usage, False) if finished else None,
         }
+        if finished:
+            response["usage"] = _usage(self.usage, False)
+        if incomplete:
+            response["incomplete_details"] = {"reason": incomplete}
+        # Follow the upstream envelope for plain text. Preserve caller
+        # options and tool catalogs needed by the SDK on continuation.
+        for key in (
+            "instructions",
+            "reasoning",
+            "metadata",
+            "store",
+            "parallel_tool_calls",
+        ):
+            if self.original.get(key) is not None:
+                response[key] = self.original[key]
+        for key in ("temperature", "top_p"):
+            if self.original.get(key) is not None:
+                response[key] = self.body[key]
+        if "max_output_tokens" in self.original:
+            response["max_output_tokens"] = self.body["max_tokens"]
+        if self.structured or any(
+            key in self.original for key in ("text", "response_format", "output_format")
+        ):
+            response["text"] = _response_text(self.original)
+        if "tools" in self.original or "tool_choice" in self.original:
+            response["tools"] = self.original.get("tools") or []
+            response["tool_choice"] = self._choice()
+        return response
+
+    def _legacy_function(self, call):
+        function = call["function"]
+        name = function["name"]
+        choice = self.body.get("tool_choice") or {}
+        if (
+            not any(t["name"] == name for t in self.body.get("tools", ()))
+            or choice.get("type") == "none"
+            or (choice.get("type") == "tool" and choice["name"] != name)
+        ):
+            raise ValueError("Unexpected legacy function call")
+        return function
 
     def response(self, message):
         self.usage = message.get("usage") or {}
@@ -307,7 +336,11 @@ class Adapter:
             "role": "assistant",
             "content": content if content or not calls else None,
         }
-        if calls:
+        if calls and self.legacy_call_id:
+            if len(calls) != 1:
+                raise ValueError("Expected one legacy function call")
+            reply["function_call"] = self._legacy_function(calls[0])
+        elif calls:
             reply["tool_calls"] = calls
         if refs:
             reply["annotations"] = refs
@@ -326,8 +359,9 @@ class Adapter:
                 {
                     "index": 0,
                     "message": reply,
-                    "finish_reason": _finish(self.stop),
-                    "logprobs": None,
+                    "finish_reason": _finish(
+                        self.stop, legacy=bool(self.legacy_call_id)
+                    ),
                 }
             ],
             "usage": _usage(self.usage, True),
@@ -443,14 +477,12 @@ class Adapter:
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
-            "choices": [
-                {"index": 0, "delta": delta, "finish_reason": reason, "logprobs": None}
-            ]
+            "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]
             if delta is not None
             else [],
         }
-        if self.include_usage:
-            chunk["usage"] = _usage(self.usage, True) if delta is None else None
+        if delta is None:
+            chunk["usage"] = _usage(self.usage, True)
         return None, chunk
 
     def _chat_events(self, event):
@@ -470,6 +502,13 @@ class Adapter:
                 if not b.get("input"):
                     self.empty_arguments.add(i)
                 call = _chat_call(b, _encode(b["input"]) if b.get("input") else "")
+                if self.legacy_call_id:
+                    if j:
+                        raise ValueError("Expected one legacy function call")
+                    return [self._chunk({"function_call": self._legacy_function(call)})]
+                if not b.get("input"):
+                    # Name first, argument fragments next, as on the public wire.
+                    call["function"].pop("arguments")
                 return [self._chunk({"tool_calls": [dict(index=j, **call)]})]
             if b["type"] == "text":
                 self.text_start = self.text_length
@@ -484,6 +523,12 @@ class Adapter:
             if delta["type"] == "input_json_delta" and i in self.tool_indices:
                 if delta["partial_json"]:
                     self.empty_arguments.discard(i)
+                if self.legacy_call_id:
+                    return [
+                        self._chunk(
+                            {"function_call": {"arguments": delta["partial_json"]}}
+                        )
+                    ]
                 part = {
                     "index": self.tool_indices[i],
                     "function": {"arguments": delta["partial_json"]},
@@ -497,6 +542,8 @@ class Adapter:
                 return [self._chunk({"annotations": refs})]
         if kind == "content_block_stop" and i in self.empty_arguments:
             self.empty_arguments.remove(i)
+            if self.legacy_call_id:
+                return [self._chunk({"function_call": {"arguments": "{}"}})]
             part = {"index": self.tool_indices[i], "function": {"arguments": "{}"}}
             return [self._chunk({"tool_calls": [part]})]
         if kind == "message_stop":
@@ -505,9 +552,12 @@ class Adapter:
                 if self.stop == "refusal" and not self.text_length
                 else {}
             )
-            items = [self._chunk(data, _finish(self.stop))]
-            if self.include_usage:
-                items.append(self._chunk(None))
+            items = [
+                self._chunk(data, _finish(self.stop, legacy=bool(self.legacy_call_id)))
+            ]
+            # vm2api's Chat encoder always sends exactly one usage-only
+            # chunk after a normal finish, even without stream_options.
+            items.append(self._chunk(None))
             return [*items, (None, "[DONE]")]
         return []
 
@@ -550,7 +600,6 @@ class Adapter:
                     "type": "output_text",
                     "text": "",
                     "annotations": [],
-                    "logprobs": [],
                 }
                 item["content"].append(part)
                 events.append(
@@ -601,7 +650,6 @@ class Adapter:
                         **pos,
                         content_index=0,
                         text=part["text"],
-                        logprobs=[],
                     )
                 )
                 events.append(
@@ -637,7 +685,5 @@ class Adapter:
         if chunk:
             self.fragments.setdefault(j, []).append(chunk)
         if item["type"] == "message":
-            return self._emit(
-                "response.output_text.delta", **pos, content_index=0, logprobs=[]
-            )
+            return self._emit("response.output_text.delta", **pos, content_index=0)
         return self._emit("response.function_call_arguments.delta", **pos)

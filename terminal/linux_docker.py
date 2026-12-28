@@ -54,8 +54,8 @@ def check(ok):
         raise DockerError("Terminal container invariant failed")
 
 
-def guest_directory(path, *, strict=False):
-    if not os.path.lexists(path):
+def guest_directory(path, *, strict=False, existing=False):
+    if not existing and not os.path.lexists(path):
         path.mkdir(mode=0o700)
         os.chown(path, GUEST, GUEST_GROUP, follow_symlinks=False)
     st = path.lstat()
@@ -126,6 +126,7 @@ class Container:
         self.sock = self.run / "http.sock"
         self.live = root / "control" / f"{identity}.live"
         self.active = root / "control" / f"{identity}.active"
+        self.restored_disk = None
 
     @classmethod
     def from_spec(cls, root, spec):
@@ -176,16 +177,56 @@ class Container:
             time.sleep(0.1)
         raise DockerError("Container did not stop")
 
+    def disk_proof(self):
+        """Read only the host-owned registration and directory identities."""
+        check(parameter(self.folder))
+        folder = self.folder.lstat()
+        check(
+            stat.S_ISDIR(folder.st_mode)
+            and folder.st_uid == os.getuid()
+            and not folder.st_mode & 0o077
+            and private_text(self.folder / "owner", max_bytes=128) == self.tag
+        )
+        guest_directory(self.home, existing=True)
+        home = self.home.lstat()
+        # docker ps's volume filter can match only a destination, not the
+        # source of a bind mount. Ask Docker for a boolean; never collect the
+        # other containers' environment, mount paths or labels.
+        ids = execution("ps", "--all", "--no-trunc", "--format", "{{.ID}}").splitlines()
+        check(len(ids) <= 4096 and all(CONTAINER.fullmatch(cid) for cid in ids))
+        match = (
+            '{{range .Mounts}}{{if eq .Source "'
+            + str(self.home)
+            + '"}}busy{{end}}{{end}}'
+        )
+        for offset in range(0, len(ids), 128):
+            check(
+                not execution(
+                    "inspect",
+                    "--type",
+                    "container",
+                    "--format",
+                    match,
+                    *ids[offset : offset + 128],
+                )
+            )
+        return hashlib.sha256(
+            f"{self.tag}:{folder.st_dev}:{folder.st_ino}:{home.st_dev}:{home.st_ino}".encode()
+        ).hexdigest()
+
     def provision(self):
         check(len(os.fsencode(self.sock)) < 108)
         stamp = self.folder / "owner"
-        if os.path.lexists(self.folder):
+        restoring = self.restored_disk is not None
+        if restoring:
+            check(self.disk_proof() == self.restored_disk)
+        elif os.path.lexists(self.folder):
             private_directory(self.folder)
             check(private_text(stamp) == self.tag)
         else:
             private_directory(self.folder)
             write_private(stamp, self.tag)
-        guest_directory(self.home)
+        guest_directory(self.home, existing=restoring)
         guest_directory(self.run, strict=True)
         guest_directory(self.home / "workspace")
         # Refuse a substituted mountpoint. The host never follows a guest's
@@ -303,7 +344,11 @@ class Container:
                 network,
             )
             check(bridge == "bridge|false")
-        self.reap()
+        if self.restored_disk is None:
+            self.reap()
+        else:
+            # Recovery must not evict a container that claimed the name.
+            check(self.current() is None)
         self.provision()
         return subprocess.Popen(
             command,

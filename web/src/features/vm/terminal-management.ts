@@ -12,12 +12,14 @@ import {
   type TerminalManagement,
   type TerminalSlot,
 } from './terminal-slots'
+import { checkTerminalWriter, TerminalWriteError } from './terminal-write'
 
 export type ManagementField = 'supplier' | 'expiry'
 const changed = '槽位备注已变更，请刷新后重新编辑。'
 class ManagementError extends Error {}
 
 export function managementIssue(error: unknown) {
+  if (error instanceof TerminalWriteError) return error.message
   if (error instanceof ManagementError) return error.message
   if (error instanceof ApiError) {
     if (error.status === 409) return changed
@@ -131,6 +133,7 @@ export async function saveTerminalManagement(
       client.getQueryData(meQueryOptions().queryKey)?.role !== 'admin'
     )
       throw new ManagementError('当前账号无法管理这个槽位。')
+    checkTerminalWriter(epoch, client)
   }
   checkAdmin()
   const base = terminalManagement(slot)

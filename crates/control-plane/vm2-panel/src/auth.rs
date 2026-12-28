@@ -10,8 +10,8 @@
 
 use crate::acl::{PanelIdentity, PanelRole, normalize_panel_role};
 use crate::config::PanelAdmin;
-use crate::jscompat_local::{iso_from_ms, js_string, random_uuid, truthy};
-use crate::password::{hash_password, verify_password};
+use crate::jscompat_local::{iso_from_ms, random_uuid};
+use crate::password_work;
 use crate::security::{extract_api_key, extract_panel_token, timing_safe_equal_str};
 use crate::services::ManagedKeyOutcome;
 use crate::state::PanelState;
@@ -154,20 +154,6 @@ pub struct Subject {
     pub user_id: Option<String>,
     pub vm_create_quota: f64,
     pub is_env_admin: bool,
-}
-
-/// `session.user_id ?? session.buyer?.id`, kept only when `String(boundId) !== ''`.
-pub fn bound_id_of(user_id: Option<&Value>, buyer: Option<&Value>) -> Option<String> {
-    let bound = match user_id {
-        Some(v) if !v.is_null() => Some(v),
-        _ => match buyer {
-            Some(Value::Object(b)) => b.get("id"),
-            _ => None,
-        },
-    };
-    let bound = bound.filter(|v| !v.is_null())?;
-    let s = js_string(Some(bound));
-    (!s.is_empty()).then_some(s)
 }
 
 /// `resolveActivePanelSessionSubject(session, rec, configuredAdmin)`.
@@ -554,14 +540,16 @@ pub async fn verify_panel_login(
 ) -> Result<Option<LoginIdentity>, StoreError> {
     let public_default = is_public_default_password(password);
     if let Some(rec) = state.users.get_by_username(username).await? {
-        if public_default && verify_password(password, Some(&rec.password_hash)) {
+        let verified = (public_default || rec.enabled)
+            && password_work::verify(password, &rec.password_hash).await?;
+        if public_default && verified {
             warn_public_default_blocked(username);
             return Ok(None);
         }
-        if rec.enabled && verify_password(password, Some(&rec.password_hash)) {
+        if rec.enabled && verified {
             if let Some(touched) = state
                 .users
-                .touch_last_login(&rec.id, &iso_from_ms(now))
+                .touch_verified_login(&rec, &iso_from_ms(now))
                 .await?
             {
                 if touched.enabled {
@@ -638,14 +626,13 @@ pub async fn bootstrap_env_admin(
     if !is_valid_username(name) {
         return None;
     }
+    let Ok(hash) = password_work::hash(password).await else {
+        tracing::warn!("env admin password worker unavailable");
+        return None;
+    };
     match state
         .users
-        .insert_admin(
-            &random_uuid(),
-            name,
-            &hash_password(password),
-            &iso_from_ms(now),
-        )
+        .insert_admin(&random_uuid(), name, &hash, &iso_from_ms(now))
         .await
     {
         Ok(Some(rec)) => Some(rec.id),
@@ -696,15 +683,22 @@ pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
         );
         return false;
     }
-    if !verify_password(PUBLIC_DEFAULT_ADMIN_PASSWORD, Some(&rec.password_hash)) {
+    if !matches!(
+        password_work::verify(PUBLIC_DEFAULT_ADMIN_PASSWORD, &rec.password_hash).await,
+        Ok(true)
+    ) {
         return false;
     }
+    let Ok(hash) = password_work::hash(&admin.password).await else {
+        tracing::warn!("admin password recovery worker unavailable");
+        return false;
+    };
     match state
         .users
         .compare_and_set_password_hash(
             &rec.id,
             &rec.password_hash,
-            &hash_password(&admin.password),
+            &hash,
             &iso_from_ms(state.now()),
         )
         .await
@@ -738,11 +732,6 @@ pub fn is_valid_username(name: &str) -> bool {
 /// Wrap a response-building error into an axum response.
 pub fn reject(res: Response) -> Response {
     res.into_response()
-}
-
-/// JS truthiness helper re-exported for handlers reading claims.
-pub fn claim_truthy(v: Option<&Value>) -> bool {
-    truthy(v)
 }
 
 #[cfg(test)]

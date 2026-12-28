@@ -96,15 +96,16 @@ class Settings:
         return {"uuid": self.uuid, "mac": self.mac, "serial": self.serial}
 
 
-def private_directory(path):
+def private_directory(path, *, existing=False):
     # The volume root stays owned by root. Never change ownership or follow
     # links in a pre-existing data tree while still privileged.
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    else:
-        os.chown(path, VMM, VMM, follow_symlinks=False)
+    if not existing:
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            os.chown(path, VMM, VMM, follow_symlinks=False)
     st = path.lstat()
     require(
         stat.S_ISDIR(st.st_mode)
@@ -171,7 +172,7 @@ def run_quiet(args, timeout=120):
     )
 
 
-def prepare(settings, mode, *, volume=DISK, seed=SEED):
+def prepare(settings, mode, *, volume=DISK, seed=SEED, existing=False):
     # A full, stand-alone qcow2 clone keeps old slots bootable after a runner
     # upgrade. Keep its matching kernel and initrd beside it for the same reason.
     target = volume / "system"
@@ -183,6 +184,7 @@ def prepare(settings, mode, *, volume=DISK, seed=SEED):
     }
     files = {"kernel": "kernel", "initrd": "initrd", "disk.qcow2": "base.qcow2"}
     if not os.path.lexists(target):
+        require(not existing, "Missing original KVM disk")
         require(
             not any(path.name != "instance.lock" for path in volume.iterdir()),
             "Unexpected or incomplete volume. Check it before retrying",
@@ -477,7 +479,7 @@ def _managed(proc, mode, lifetime):
     return result
 
 
-def boot(settings, mode, fd):
+def boot(settings, mode, fd, *, existing=False):
     if mode == "demo":
         require(
             {name for _, name in socket.if_nameindex()} == {"lo"},
@@ -492,7 +494,7 @@ def boot(settings, mode, fd):
         and app.st_size == 16 * 1024 * 1024,
         "Invalid runner application disk",
     )
-    system = prepare(settings, mode)
+    system = prepare(settings, mode, existing=existing)
     run_quiet(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "orbit", "-f", RUN / "client"])
     with (RUN / "qemu.log").open("wb") as log:
         proc = subprocess.Popen(
@@ -589,7 +591,12 @@ def attach(lease, *, folder=RUN):
 
 def main():
     os.umask(0o077)
-    require(sys.platform == "linux" and len(sys.argv) == 2, "Invalid arguments")
+    existing = (
+        len(sys.argv) == 3
+        and sys.argv[1] in MODES
+        and sys.argv[2] == "--existing-disk"
+    )
+    require(sys.platform == "linux" and (len(sys.argv) == 2 or existing), "Invalid arguments")
     action = sys.argv[1]
     require(action in (*MODES, "relay", "verify", "attach", "detach"), "Invalid action")
     lease = os.environ.get("ORBIT_PTY_LEASE")
@@ -597,7 +604,9 @@ def main():
     if action in MODES:
         require(os.getuid() == 0 and not os.isatty(0), "Use docker run -i without a TTY")
         private_directory(RUN)
-        private_directory(DISK)
+        private_directory(DISK, existing=existing)
+        if existing:
+            require(stat.S_ISDIR((DISK / "system").lstat().st_mode), "Missing original KVM disk")
         fd = os.open("/dev/kvm", os.O_RDWR | os.O_NOFOLLOW)
         require(stat.S_ISCHR(os.fstat(fd).st_mode), "Missing hardware KVM device")
     drop_privileges()
@@ -613,7 +622,7 @@ def main():
     if action == "attach":
         return attach(lease)
     with lock_file(DISK / "instance.lock"):
-        return boot(settings, action, fd)
+        return boot(settings, action, fd, existing=existing)
 
 
 if __name__ == "__main__":

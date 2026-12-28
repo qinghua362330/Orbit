@@ -18,7 +18,7 @@ INFERENCE = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
 SHORT_GET = re.compile(
     r"/v1/(?:usage\?request_id=req_[a-f0-9]{32}&limit=1"
     r"|overview\?limit=0(?:&since_ms=[0-9]{1,16})?"
-    r"|models|quota|telemetry)"
+    r"|models|quota|capacity|telemetry|dispatch)"
 )
 
 

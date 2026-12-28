@@ -30,7 +30,7 @@
   terminal/
     linux_worker.py  linux_docker.py  worker.py  fleet.py
     offline.py  guest_http.py  vm.py  tui.py  vendor/
-    slot/official.py
+    slot/official.py  slot/proxyenv.py
 
 镜像构建目录/
   linux/Dockerfile  linux/Dockerfile.dockerignore  linux/guest.py
@@ -69,4 +69,11 @@
 
 ## 离线验证
 
-在 `terminal/` 下执行 `python3 -B -m unittest test_linux_worker test_cluster_worker kvm.test_runner test_worker test_offline test_release`。这些离线测试使用临时工作区和模拟进程，无需连接真实模型。实际 KVM 是否启用仍需在目标宿主机验收。
+在仓库根目录执行以下命令。第一组核对宿主安装清单、本机 Docker、集群 Docker 和 KVM 的来宾模块，以及面板构建清单。第二组使用临时工作区和模拟进程验证控制器及恢复流程。
+
+```sh
+(cd deploy/terminal-linux && python3 -B -m unittest -v test_release_layout)
+(cd terminal && python3 -B -m unittest test_linux_worker test_cluster_worker kvm.test_runner test_worker test_offline test_release test_retired_slots)
+```
+
+两组测试均不需要真实模型。实际 KVM 是否启用仍需在目标宿主机验收。

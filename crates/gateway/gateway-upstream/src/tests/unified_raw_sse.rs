@@ -329,6 +329,57 @@ async fn converted_stream_keepalive_survives_empty_events() {
     check_stream_keepalive(true).await;
 }
 
+/// The upstream connection drops after content went out. A Chat client gets one explicit error;
+/// an Anthropic client gets a plain EOF, which Claude Code retries by itself. Neither may look done.
+#[tokio::test]
+async fn upstream_cut_after_content_never_looks_complete() {
+    for (convert, cut) in [(false, true), (true, true), (true, false)] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+        let UnifiedExecutionOutcome::Stream(mut response) = runner
+            .execute_unified(keepalive_request(convert, true))
+            .await
+            .unwrap()
+        else {
+            panic!("convert={convert}: expected SSE");
+        };
+        chunks.send(Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n")).await.unwrap();
+        let tail = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = response.body_rx.recv().await.unwrap();
+                if String::from_utf8_lossy(&frame).contains("visible") {
+                    break;
+                }
+            }
+            if cut {
+                // Closes the socket inside the chunked body: a transport error, not a clean EOF.
+                server.abort();
+            } else {
+                chunks.send(Bytes::from_static(b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")).await.unwrap();
+                chunks.send(Bytes::from_static(MESSAGE_END)).await.unwrap();
+                drop(chunks);
+            }
+            collect_rx_bytes(response.body_rx).await
+        })
+        .await
+        .unwrap();
+        let tail = String::from_utf8(tail).unwrap();
+        let errors = tail.matches("\"error\"").count();
+        if !convert {
+            assert_eq!(errors, 0, "{tail}");
+            assert!(!tail.contains("message_stop"), "{tail}");
+        } else if cut {
+            assert_eq!(tail.matches("data: {\"error\":").count(), 1, "{tail}");
+            assert!(tail.contains("\"code\":\"server_error\""), "{tail}");
+            assert!(!tail.contains("[DONE]"), "{tail}");
+            assert!(!tail.contains("\"finish_reason\":\"stop\""), "{tail}");
+        } else {
+            assert_eq!(errors, 0, "{tail}");
+            assert_eq!(tail.matches("data: [DONE]").count(), 1, "{tail}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn non_stream_keepalive_collection_outlives_silent_cap() {
     for convert in [false, true] {
@@ -375,6 +426,53 @@ async fn raw_sse_malformed_first_frame_is_upstream_502() {
     assert!(logs.usage.lock().unwrap().is_empty());
     assert!(auth.deltas.lock().unwrap().is_empty());
     server.abort();
+}
+
+#[tokio::test]
+async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
+    // 最后一帧故意不发空行，只有 EOF 才会解码。不开翻译也必须记录原事件。
+    for timeout in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, _engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(keepalive_request(true, true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let UnifiedExecutionOutcome::Stream(response) = response else {
+            panic!("expected converted SSE");
+        };
+        // 拉开首字节和首个正文事件的时间，避免首字节兜底值也能通过。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tail = if timeout {
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"stream_timeout\",\"message\":\"timeout\"}}"
+        } else {
+            concat!(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail-only\"}}"
+            )
+        };
+        chunks
+            .send(Bytes::from_static(tail.as_bytes()))
+            .await
+            .unwrap();
+        drop(chunks);
+        let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        let rows = logs.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        if timeout {
+            assert_eq!(row.error_code.as_deref(), Some("stream_timeout"));
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("tail-only"));
+            assert!(row.first_token_ms.unwrap() > row.first_byte_ms.unwrap());
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -459,14 +557,17 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
 }
 
 #[tokio::test]
-async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_threshold() {
-    // Below the distinct-session threshold: the risk store only bans the session.
+async fn mid_stream_reasoning_extraction_error_frame_does_not_record_ban_on_http_200() {
+    // HTTP 200 SSE streams (even with a mid-stream `event: error` refusal frame) must NOT
+    // record session/device bans or write to `refusal_guards`; only genuine upstream HTTP 400
+    // responses may ban a session.
     #[derive(Default)]
-    struct SessionBanGate {
-        device_trusted: Mutex<Vec<bool>>,
+    struct RecordingGate {
+        ban_calls: Mutex<Vec<u16>>,
+        remember_calls: Mutex<Vec<u16>>,
     }
     #[async_trait]
-    impl PreDispatchGate for SessionBanGate {
+    impl PreDispatchGate for RecordingGate {
         async fn evaluate(
             &self,
             _input: &PreDispatchInput<'_>,
@@ -477,27 +578,19 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
             &self,
             _principal: &gateway_store::RiskPrincipal,
             _request_id: &str,
-            _http_status: u16,
+            http_status: u16,
             _error_code: Option<&str>,
             _error_message: &str,
             _stop_reason: Option<&str>,
         ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
-            Ok(Some(gateway_store::BanRecord {
-                scope: CompactString::const_new("session"),
-                key: CompactString::const_new("sess-re"),
-                reason: "upstream:reasoning_extraction".to_owned(),
-                http_status: 400,
-                expires_at_ms: None,
-            }))
+            self.ban_calls.lock().unwrap().push(http_status);
+            Ok(None)
         }
         async fn remember_upstream_refusal_body(
             &self,
             input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
         ) -> Result<Option<String>, RiskError> {
-            self.device_trusted
-                .lock()
-                .unwrap()
-                .push(input.device_trusted);
+            self.remember_calls.lock().unwrap().push(input.http_status);
             Ok(None)
         }
     }
@@ -505,7 +598,7 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
     // `convert` drives the decoded stream task, otherwise the raw SSE one.
     for convert in [false, true] {
         let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
-        let gate = Arc::new(SessionBanGate::default());
+        let gate = Arc::new(RecordingGate::default());
         let (runner, ..) = raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
         let response = runner
             .execute_unified(keepalive_request(convert, true))
@@ -522,10 +615,13 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
         tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
             .await
             .unwrap();
-        assert_eq!(
-            *gate.device_trusted.lock().unwrap(),
-            [false],
-            "convert={convert}: a session-scoped ban must not start a device cooldown"
+        assert!(
+            gate.ban_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not record any ban"
+        );
+        assert!(
+            gate.remember_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not poison refusal_guards"
         );
         server.abort();
     }
@@ -688,12 +784,21 @@ async fn raw_sse_many_non_ping_pre_commit_frames_no_channel_deadlock() {
 
 #[tokio::test]
 async fn verified_quota_read_survives_short_followup_in_critical_band() {
+    check_verified_quota_read("acct-vm1").await;
+}
+
+#[tokio::test]
+async fn verified_quota_read_keeps_org_scoped_followup_warm() {
+    check_verified_quota_read("claude:acct-vm1:team").await;
+}
+
+async fn check_verified_quota_read(account_key: &str) {
     use serde_json::json;
     let engine = sample_engine_with_claude_vm();
     let mut config = engine.config_snapshot().raw.clone();
     config.config_version = 2;
     config.anthropic_quota = Some(Default::default());
-    config.nodes[0].account_session_key = Some("acct-vm1".into());
+    config.nodes[0].account_session_key = Some(account_key.into());
     config.pools[0].queue_wait_ms = 0;
     assert!(
         engine
@@ -709,11 +814,12 @@ async fn verified_quota_read_survives_short_followup_in_critical_band() {
         vec![b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_quota\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":120000,\"output_tokens\":0}}}\n\n", MESSAGE_END],
         Arc::clone(&hits),
     ).await;
+    let logs = Arc::new(MockLogSink::default());
     let runner = count_tokens_runner(
         &engine,
         url.trim_start_matches("http://").parse().unwrap(),
         None,
-        Arc::new(MockLogSink::default()),
+        Arc::clone(&logs),
     );
     let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,
         "messages":[{"role":"user","content":"a".repeat(360_000)},
@@ -735,6 +841,9 @@ async fn verified_quota_read_survives_short_followup_in_critical_band() {
         panic!("{result:?}");
     };
     while stream.body_rx.recv().await.is_some() {}
+    let logged = logs.usage.lock().unwrap()[0].clone();
+    assert_eq!(logged.account_id.as_deref(), Some("acct-vm1"));
+    assert_eq!(logged.usage_account_id.as_deref(), Some("acct-vm1"));
     engine.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {

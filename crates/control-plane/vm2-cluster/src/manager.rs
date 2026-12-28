@@ -32,6 +32,8 @@ use crate::ssh::session::{BoxIo, SshSession, exec_collect, shell_quote};
 pub const HEALTH_INTERVAL_MS: u64 = 30_000;
 pub const HEALTH_STALE_MS: i64 = 2 * HEALTH_INTERVAL_MS as i64;
 pub const HEALTH_DEADLINE_MS: u64 = 25_000;
+/// Consecutive transport-level health probe failures on the same SSH session before forcing a reconnect.
+pub const HEALTH_RECONNECT_STRIKES: u32 = 2;
 pub const NODE_GONE_CHECK_MS: u64 = READY_TIMEOUT_MS + 5_000;
 pub const DIRECT_LINK_BACKOFF_MS: i64 = 30_000;
 pub const DIRECT_PROBE_INTERVAL_MS: u64 = 5_000;
@@ -446,6 +448,8 @@ pub struct ClusterManager {
     hosts: Mutex<BTreeMap<u64, NodeHost>>,
     host_facts: Mutex<BTreeMap<String, NodeHost>>,
     health: Mutex<BTreeMap<String, Health>>,
+    /// `(conn_id, consecutive_transport_failures)` per node for self-healing wedged SSH links.
+    health_failures: Mutex<BTreeMap<String, (u64, u32)>>,
     direct: Mutex<BTreeMap<String, DirectState>>,
     installs: Mutex<BTreeMap<String, InstallJob>>,
     /// Blue/green standby: SSH links dialled before activation, adopted by `attach` iff fingerprint matches.
@@ -501,6 +505,7 @@ impl ClusterManager {
             hosts: Mutex::new(BTreeMap::new()),
             host_facts: Mutex::new(BTreeMap::new()),
             health: Mutex::new(BTreeMap::new()),
+            health_failures: Mutex::new(BTreeMap::new()),
             direct: Mutex::new(BTreeMap::new()),
             installs: Mutex::new(BTreeMap::new()),
             prewarmed: Mutex::new(BTreeMap::new()),
@@ -1231,6 +1236,7 @@ impl ClusterManager {
                     ssh_was_ready = true;
                 } else {
                     m.health.lock().remove(&nid);
+                    m.health_failures.lock().remove(&nid);
                 }
                 m.hooks.link_state(&nid, st);
             }
@@ -1499,14 +1505,59 @@ impl ClusterManager {
     pub async fn check_health(&self, id: &str) {
         let Some(link) = self.link(id) else { return };
         let Some(conn) = link.conn() else { return };
-        let _ = tokio::time::timeout(
+        let conn_id = conn.session.conn_id();
+        let transport_ok = tokio::time::timeout(
             Duration::from_millis(HEALTH_DEADLINE_MS),
             self.collect_health(id, &link, conn),
         )
-        .await;
+        .await
+        .unwrap_or_default();
+        self.record_health_probe_outcome(id, &link, conn_id, transport_ok);
     }
 
-    async fn collect_health(&self, id: &str, link: &Arc<SshLink>, conn: Conn) {
+    fn record_health_probe_outcome(
+        &self,
+        id: &str,
+        link: &Arc<SshLink>,
+        conn_id: u64,
+        transport_ok: bool,
+    ) {
+        if link.conn().map(|c| c.session.conn_id()) != Some(conn_id) {
+            return;
+        }
+        if transport_ok {
+            self.health_failures.lock().remove(id);
+            return;
+        }
+        let strikes = {
+            let mut g = self.health_failures.lock();
+            let entry = g.entry(id.to_string()).or_insert((conn_id, 0));
+            if entry.0 != conn_id {
+                *entry = (conn_id, 1);
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+            }
+            entry.1
+        };
+        if strikes >= HEALTH_RECONNECT_STRIKES && self.is_leader() {
+            self.health_failures.lock().remove(id);
+            if link.conn().map(|c| c.session.conn_id()) == Some(conn_id) {
+                tracing::warn!(
+                    target: "cluster",
+                    node = %id,
+                    conn_id,
+                    strikes,
+                    "[cluster] health watchdog detected wedged SSH session; forcing reconnect"
+                );
+                link.reconnect();
+            }
+        }
+    }
+
+    /// Returns `true` when the SSH transport itself answered cleanly (even if `dockerd` is not
+    /// installed on the node yet), or `false` when the SSH session / local relay bridge timed out
+    /// or failed at the transport layer.
+    async fn collect_health(&self, id: &str, link: &Arc<SshLink>, conn: Conn) -> bool {
         let t0 = std::time::Instant::now();
         let mut latency = None;
         match crate::ssh::bridge::connect_unix_socket(
@@ -1536,13 +1587,28 @@ impl ClusterManager {
         );
         let docker_fut = self.docker_health(id, &conn);
         let (host_out, (docker, containers)) = tokio::join!(host_read, docker_fut);
+        let host_exec_ok = host_out.is_ok();
+        let docker_transport_wedged = docker.get("ok").and_then(Value::as_bool) != Some(true)
+            && (matches!(
+                docker.get("code").and_then(Value::as_str),
+                Some(
+                    "engine_timeout"
+                        | "exec_timeout"
+                        | "bridge_wait_timeout"
+                        | "bridge_busy"
+                        | "bridge_link_closed"
+                        | "ssh_closed"
+                )
+            ) || (docker.get("stage").and_then(Value::as_str) == Some("relay")
+                && docker.get("code").and_then(Value::as_str) != Some("relay_not_listening")));
+        let transport_ok = host_exec_ok && !docker_transport_wedged;
         let host = host_out
             .ok()
             .filter(|r| r.code == Some(0))
             .and_then(|r| crate::node_host::parse_node_stats(&r.stdout));
         // A result from a connection that has since been replaced must not overwrite the new one.
         if link.conn().map(|c| c.session.conn_id()) != Some(conn.session.conn_id()) {
-            return;
+            return true;
         }
         self.health.lock().insert(
             id.to_string(),
@@ -1555,6 +1621,7 @@ impl ClusterManager {
                 checked_at_ms: self.now(),
             },
         );
+        transport_ok
     }
 
     /// `_dockerHealth`: both the management API and the local relay socket must answer.
@@ -1645,9 +1712,14 @@ impl ClusterManager {
             }
         }
         let ids: Vec<String> = self.links.lock().keys().cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
         for id in ids {
-            self.check_health(&id).await;
+            let this = Arc::clone(self);
+            set.spawn(async move {
+                this.check_health(&id).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 
     // -- direct links -------------------------------------------------------
@@ -1698,9 +1770,14 @@ impl ClusterManager {
     /// Job `cluster-direct-probe` (5 s).
     pub async fn direct_tick(self: &Arc<Self>) {
         let ids: Vec<String> = self.links.lock().keys().cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
         for id in ids {
-            self.probe_direct(&id).await;
+            let this = Arc::clone(self);
+            set.spawn(async move {
+                this.probe_direct(&id).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 
     /// `_dialDirect(nodeId, vmId, kind)`: a ready gate stream, or `None` for the SSH path.
@@ -1754,19 +1831,16 @@ impl ClusterManager {
         }
     }
 
-    /// `gateBin`: `KIN_CLUSTER_GATE_BIN` or `<cwd>/bin/kin-slot-gate` (Node's constructor
-    /// default); [`Self::set_gate_bin`] overrides it.
+    /// `gateBin`: [`crate::gate::resolve_gate_bin`] of `KIN_CLUSTER_GATE_BIN` and the working
+    /// directory; [`Self::set_gate_bin`] overrides it.
     pub fn gate_bin(&self) -> PathBuf {
         if let Some(p) = self.gate_bin.lock().clone() {
             return p;
         }
-        match std::env::var("KIN_CLUSTER_GATE_BIN") {
-            Ok(v) if !v.is_empty() => PathBuf::from(v),
-            _ => std::env::current_dir()
-                .unwrap_or_default()
-                .join("bin")
-                .join("kin-slot-gate"),
-        }
+        crate::gate::resolve_gate_bin(
+            std::env::var("KIN_CLUSTER_GATE_BIN").ok().as_deref(),
+            &std::env::current_dir().unwrap_or_default(),
+        )
     }
 
     pub fn set_gate_bin(&self, path: PathBuf) {
@@ -1925,7 +1999,7 @@ impl ClusterManager {
     }
 
     /// `refreshGates({ skip })`: re-check every connected node's gate (after a deploy
-    /// refreshed `bin/kin-slot-gate`).
+    /// refreshed the gate program).
     pub async fn refresh_gates(&self, skip: &[String]) {
         if !self.is_leader() {
             return;
@@ -2270,6 +2344,7 @@ impl ClusterManager {
         self.drop_slot_relays_locked(vm_id, &guard);
     }
 
+    #[cfg(test)]
     pub fn has_slot_relays(&self, vm_id: &str) -> bool {
         self.slot_relays.lock().contains_key(vm_id)
     }
@@ -2932,6 +3007,7 @@ impl ClusterManager {
         let _ = std::fs::remove_dir(node_dir.join("slots"));
         let _ = std::fs::remove_dir(&node_dir);
         self.health.lock().remove(id);
+        self.health_failures.lock().remove(id);
         self.installs.lock().remove(id);
         self.direct.lock().remove(id);
         self.host_facts.lock().remove(id);
@@ -3178,6 +3254,124 @@ mod standby_promotion_tests {
             host_key_sha256: Some("SHA256:test".to_owned()),
             ..Default::default()
         }
+    }
+
+    /// Counts every way of touching a node.
+    #[derive(Default)]
+    struct TouchedSession(std::sync::atomic::AtomicUsize);
+
+    impl TouchedSession {
+        fn touch<T: Send + 'static>(
+            &self,
+        ) -> crate::ssh::session::BoxFut<'_, Result<T, crate::error::SshError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(crate::error::SshError::new("touched")) })
+        }
+    }
+
+    impl SshSession for TouchedSession {
+        fn conn_id(&self) -> u64 {
+            7
+        }
+        fn exec(
+            &self,
+            _: &str,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<crate::ssh::session::ExecChannel, crate::error::SshError>,
+        > {
+            self.touch()
+        }
+        fn streamlocal(
+            &self,
+            _: &str,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            self.touch()
+        }
+        fn direct_tcpip(
+            &self,
+            _: &str,
+            _: u16,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            self.touch()
+        }
+        fn sftp(
+            &self,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<Arc<dyn crate::ssh::sftp::Sftp>, crate::error::SshError>,
+        > {
+            self.touch()
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn closed(&self) -> crate::ssh::session::BoxFut<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+        fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn a_gate_program_the_node_cannot_run_leaves_its_container_alone() {
+        let mgr = ClusterManager::new(
+            Arc::new(MemoryRepo::default()),
+            ManagerConfig {
+                socket_dir: short_test_socket_dir("gbin"),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            Arc::new(ToggleHooks {
+                leader: AtomicBool::new(true),
+                overlap: AtomicBool::new(false),
+                slots_by_node: BTreeMap::new(),
+            }),
+        );
+        mgr.set_leader(true);
+        let session = Arc::new(TouchedSession::default());
+        let conn = Conn::new(
+            session.clone(),
+            HostKey {
+                alg: "ssh-ed25519".into(),
+                sha256: String::new(),
+            },
+        );
+        let docker = crate::docker_ssh::node_engine(&conn, "127.0.0.1");
+        let host = crate::node_host::NodeHost {
+            uid: 1000,
+            gid: 1000,
+            home: "/home/u".to_owned(),
+            root: "/home/u/.vm2api".to_owned(),
+            sudo: false,
+            platform: "linux".to_owned(),
+        };
+        let link = GateLink {
+            address: "127.0.0.1".to_owned(),
+            port: 7790,
+            token: "t".repeat(64),
+            cert_sha256: None,
+        };
+        let mut aarch64 = vec![0; 64];
+        aarch64[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        aarch64[18] = 183;
+        for program in [aarch64, b"#!/bin/sh\n".to_vec()] {
+            let env = crate::gate::GateEnv {
+                authority: GateEpoch {
+                    manager: &mgr,
+                    epoch: mgr.activation_epoch.load(Ordering::SeqCst),
+                },
+                binary: Some(&program),
+                gate_bin: "/opt/vm2api/bin/kin-proxy",
+                overlap: false,
+                rng: &crate::remote_fs::OsRng,
+                cert_wait: Duration::ZERO,
+            };
+            let error = crate::gate::ensure_node_gate(&*conn.session, &host, &docker, &link, &env)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "gate_binary_invalid", "{}", error.message);
+            assert!(error.message.contains("/opt/vm2api/bin/kin-proxy"));
+        }
+        assert_eq!(session.0.load(Ordering::SeqCst), 0, "the node was touched");
     }
 
     fn short_test_socket_dir(tag: &str) -> PathBuf {
@@ -5128,5 +5322,96 @@ mod standby_promotion_tests {
         round23_two_manager_bridge_case(R23Repair::HealthTick, "pre_bind").await;
         round23_two_manager_bridge_case(R23Repair::HealSlotBridges, "pre_guard").await;
         round23_two_manager_bridge_case(R23Repair::HealSlotBridges, "pre_bind").await;
+    }
+
+    struct WedgedSession {
+        id: u64,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl SshSession for WedgedSession {
+        fn conn_id(&self) -> u64 {
+            self.id
+        }
+        fn exec(
+            &self,
+            _command: &str,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<crate::ssh::session::ExecChannel, crate::error::SshError>,
+        > {
+            Box::pin(async { Err(crate::error::SshError::new("exec timed out")) })
+        }
+        fn streamlocal(
+            &self,
+            _socket_path: &str,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            Box::pin(async { Err(crate::error::SshError::new("streamlocal timed out")) })
+        }
+        fn direct_tcpip(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            Box::pin(async { Err(crate::error::SshError::new("direct_tcpip timed out")) })
+        }
+        fn sftp(
+            &self,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<Arc<dyn crate::ssh::sftp::Sftp>, crate::error::SshError>,
+        > {
+            Box::pin(async { Err(crate::error::SshError::new("sftp timed out")) })
+        }
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+        fn closed(&self) -> crate::ssh::session::BoxFut<'_, ()> {
+            // Simulates a keepalive-alive session whose channel opens are deadlocked:
+            // `closed()` never fires on its own!
+            Box::pin(std::future::pending())
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn wedged_ssh_session_reconnects_after_two_consecutive_failed_health_checks() {
+        let tmp = short_test_socket_dir("wedged-wd");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("n-wedged", 1)).await.unwrap();
+        let mgr = ClusterManager::new(
+            repo,
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: String::new(),
+            },
+            Arc::new(ToggleHooks {
+                leader: AtomicBool::new(true),
+                overlap: AtomicBool::new(false),
+                slots_by_node: BTreeMap::new(),
+            }),
+        );
+        let reconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wedged = Arc::new(WedgedSession {
+            id: 777,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        mgr.install_test_link("n-wedged", wedged.clone(), reconnects.clone());
+
+        // Strike 1: records failure, does not tear down yet (guards against single transient blip).
+        mgr.check_health("n-wedged").await;
+        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+        assert!(!wedged.is_closed());
+
+        // Strike 2: forces link.reconnect(), closing the wedged session and dialing fresh.
+        mgr.check_health("n-wedged").await;
+        tokio::task::yield_now().await;
+        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+        assert!(wedged.is_closed());
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

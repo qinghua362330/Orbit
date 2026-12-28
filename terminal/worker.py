@@ -12,13 +12,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from fleet import MANAGEMENT_LIMIT, PROXY_ID, Fleet, Invalid, unique_fields
+from fleet import ID, MANAGEMENT_LIMIT, PROXY_ID, Fleet, Invalid, dispatch_record, unique_fields
 
 LIMIT = 4 * 1024 * 1024
 INFERENCE_LIMIT = 32 * 1024 * 1024
 INFERENCE_PATHS = frozenset({"/v1/messages", "/v1/chat/completions", "/v1/responses"})
 LOGIN_PATHS = frozenset({"/v1/login", "/v1/login/code", "/v1/login/cancel"})
-ADMIN_PATHS = LOGIN_PATHS | {"/v1/telemetry", "/v1/quota", "/v1/subscription"}
+SNAPSHOTS = frozenset({"/v1/quota", "/v1/subscription", "/v1/capacity"})
+ADMIN_PATHS = LOGIN_PATHS | SNAPSHOTS | {"/v1/telemetry", "/v1/dispatch"}
 SNAPSHOT_LIMIT = 4096
 PRIVACY_FLAGS = {
     "disable_nonessential_traffic",
@@ -33,10 +34,10 @@ SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 ROUTES = {
     "GET": re.compile(
-        r"/v1/(?:runtime|models|slots|sessions|usage|overview|login|telemetry|quota|subscription)"
+        r"/v1/(?:runtime|models|slots|sessions|usage|overview|login|telemetry|dispatch|quota|subscription|capacity)"
     ),
     "POST": re.compile(
-        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel|telemetry|quota)"
+        r"/v1/(?:messages|chat/completions|responses|sessions|slots|login|login/code|login/cancel|telemetry|dispatch|quota)"
     ),
     "DELETE": re.compile(r"/v1/(?:sessions|slots)/[a-f0-9-]{36}"),
 }
@@ -63,6 +64,10 @@ def subscription_reply(raw):
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError, Invalid):
         raise Invalid(502, "槽内套餐响应无效。") from None
+    return checked_plan(data)
+
+
+def checked_plan(data):
     if not isinstance(data, dict) or data.keys() - {
         "status",
         "subscription_type",
@@ -96,6 +101,69 @@ def subscription_reply(raw):
     return data
 
 
+def capacity_reply(raw):
+    """Only allow a bounded class, measured windows and integer resource cap."""
+    error = Invalid(502, "槽内并发状态响应无效。")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError, Invalid):
+        raise error from None
+    if not isinstance(value, dict) or value.keys() != {"plan", "quota", "max_turns"}:
+        raise error
+    plan = checked_plan(value["plan"])
+    turns = value["max_turns"]
+    if type(turns) is not int or not 1 <= turns <= 12:
+        raise error
+    if turns > 4 and not (
+        plan.get("subscription_type") == "pro"
+        or plan.get("rate_limit_tier")
+        or plan.get("seat_tier")
+    ):
+        raise error
+    sample = value["quota"]
+    windows = {"five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"}
+    if not isinstance(sample, dict) or sample.keys() != windows | {
+        "status",
+        "stale",
+        "checked_at_ms",
+    }:
+        raise error
+    measured = False
+    for name in windows:
+        entry = sample[name]
+        if entry is None:
+            continue
+        if not isinstance(entry, dict) or entry.keys() != {
+            "used_percentage",
+            "resets_at",
+        }:
+            raise error
+        used, reset = entry["used_percentage"], entry["resets_at"]
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            raise error
+        if reset is not None and (
+            type(reset) is not int or not 0 < reset < 10_000_000_000
+        ):
+            raise error
+        measured = True
+    checked, stale = sample["checked_at_ms"], sample["stale"]
+    if type(stale) is not bool or measured != (checked is not None):
+        raise error
+    if checked is not None and (type(checked) is not int or not 0 < checked < 2**53):
+        raise error
+    status = sample["status"]
+    if not (
+        (status == "ok" and measured)
+        or (status in ("empty", "signed_out", "unsupported") and not measured)
+        or (
+            status in ("busy", "unavailable", "timeout", "limited")
+            and (not measured or stale)
+        )
+    ):
+        raise error
+    return value
+
+
 def check_control_body(path, raw):
     """Only pass the guest one unambiguous action, never a slot selector."""
 
@@ -119,6 +187,15 @@ def check_control_body(path, raw):
             return data["if_since"], data["if_proxy_id"]
         if data.keys() != {"refresh"} or data["refresh"] is not True:
             raise Invalid(400, "请刷新面板后手动查询额度。")
+        return
+    if path == "/v1/dispatch":
+        if (
+            data.keys() != {"enabled", "revision"}
+            or type(data["enabled"]) is not bool
+            or type(data["revision"]) is not int
+            or not 0 < data["revision"] < 2**53
+        ):
+            raise Invalid(400, "调度设置格式无效。")
         return
     if path == "/v1/telemetry":
         if (
@@ -359,6 +436,54 @@ class Handler(BaseHTTPRequestHandler):
 
     do_GET = do_POST = do_DELETE = run
 
+    def _retired(self, match, selector):
+        registry = self.server.fleet
+        if (
+            "?" in self.path
+            or selector
+            or "X-Api-Key" in self.headers
+            or "Authorization" in self.headers
+        ):
+            raise Invalid(400, "回收操作不能附带其他请求参数。")
+        if match is None and self.command == "GET":
+            self.body(0)
+            if self.path == "/control/slots/placements":
+                return self.reply(registry.placements())
+            return self.reply({"data": registry.trash()})
+        if match is None or self.command != "POST":
+            raise Invalid(404, "找不到这项操作。")
+        identity, action = match[1], match[2]
+        if identity == "slot1" or not ID.fullmatch(identity):
+            raise Invalid(400, "槽位编号无效。")
+        data = json.loads(
+            self.body(512).decode("utf-8"), object_pairs_hook=unique_fields
+        )
+        if not isinstance(data, dict) or data.get("confirm") is not True:
+            raise Invalid(400, "操作前需要明确确认。")
+        if action == "/delete" and set(data) == {"confirm"}:
+            # A legacy controller request cannot issue a recovery proof.
+            return self.reply(registry.retire(registry.select(identity)))
+        expires = data.pop("expires_ms", None)
+        if type(expires) is not int:
+            raise Invalid(400, "需要有效的操作截止时间。")
+        remaining = expires - time.time_ns() // 1_000_000
+        if not 0 < remaining <= 25_000:
+            raise Invalid(409, "操作已超时或时钟不一致，请刷新后重试。")
+        deadline = time.monotonic() + remaining / 1000
+        if action == "/restore":
+            if set(data) != {"confirm", "revision", "binding"}:
+                raise Invalid(400, "恢复参数无效。")
+            return self.reply(
+                registry.restore(
+                    identity, revision=data["revision"], binding=data["binding"], deadline=deadline
+                )
+            )
+        if set(data) != {"confirm", "binding"} or data["binding"] is None:
+            raise Invalid(400, "回收参数无效。")
+        return self.reply(
+            registry.retire(registry.select(identity), binding=data["binding"], deadline=deadline)
+        )
+
     def control(self, path, query):
         fleet = self.server.fleet
         match = re.fullmatch(r"/control/slots/(slot[0-9]*)(/.*)", path)
@@ -368,6 +493,12 @@ class Handler(BaseHTTPRequestHandler):
             and match is not None
             and match[2] in INFERENCE_PATHS,
         )
+        if hasattr(fleet, "trash") and (
+            path == "/control/slots/trash"
+            or (path == "/control/slots/placements" and hasattr(fleet, "placements"))
+            or (match is not None and match[2] in ("/delete", "/restore"))
+        ):
+            return self._retired(match, selector)
         if path == "/control/slots" and self.command == "GET":
             if query == "view=ready":
                 # The gateway's periodic scan needs only a generation and
@@ -449,10 +580,6 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.body(4096) or b"{}")
         if not isinstance(data, dict):
             raise Invalid(400, "需要对象。")
-        if action == "/delete" and hasattr(fleet, "retire"):
-            if query or set(data) != {"confirm"} or data["confirm"] is not True:
-                raise Invalid(400, "移除前需要明确确认。")
-            return self.reply(fleet.retire(m))
         if action == "/ticket":
             if m.state != "ready":
                 raise Invalid(409, "槽位尚未就绪。")
@@ -493,15 +620,32 @@ class Handler(BaseHTTPRequestHandler):
     def forward(self, m, path, query, selector):
         if not ROUTES[self.command].fullmatch(path):
             raise Invalid(404, "找不到接口。")
+        if path in ("/v1/capacity", "/v1/dispatch") and m.spec.get("mode") != "native":
+            raise Invalid(404, "找不到接口。")
+        policy = []
+        if self.command == "POST" and path in INFERENCE_PATHS:
+            policy = self.headers.get_all("X-Orbit-Admission", [])
+            if policy and (
+                len(policy) != 1 or not re.fullmatch(r"[!-~]{1,3072}", policy[0])
+            ):
+                raise Invalid(400, "并发策略格式无效。")
         if path == "/v1/runtime":
             info = m.public()
             media = info["mode"] != "deepseek"
+            native = info["mode"] == "native"
             info["capabilities"] = {
                 "protocols": sorted(INFERENCE_PATHS),
                 "input": ["text", "image", "pdf", "text_document"]
                 if media
                 else ["text"],
-                "inline_only": True,
+                # A native guest validates provider references without
+                # resolving them itself. The public Rust listener decides
+                # separately whether remote images can be materialized.
+                "inline_only": not native,
+                "claude_file_id": native,
+                "https_pdf_reference": native,
+                "legacy_chat_functions": True,
+                "tool_result_media": ["inline_image"] if media else [],
                 "max_request_bytes": INFERENCE_LIMIT,
                 "max_attachment_bytes": 24 * 1024 * 1024 if media else 0,
                 "max_image_base64_bytes": 10_000_000 if media else 0,
@@ -547,17 +691,35 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type": "application/json",
             **selector,
         }
+        if policy:
+            headers["X-Orbit-Admission"] = policy[0]
         target = path + ("?" + query if query else "")
         lease = (
             m.connection(http=True)
             if expected is None
             else self.scheduled_connection(m, expected)
         )
-        if self.command == "GET" and path in ("/v1/quota", "/v1/subscription"):
+        if path == "/v1/dispatch":
+            with lease as pool:
+                generation = m.begin_dispatch(self.command == "POST")
+                with pool.response(self.command, target, data, headers) as response:
+                    record = dispatch_record(read_snapshot(response))
+                if self.command == "POST":
+                    requested = dispatch_record(data)
+                    if (
+                        requested["enabled"] != record["enabled"]
+                        or requested["revision"] + 1 != record["revision"]
+                    ):
+                        raise Invalid(502, "接单状态未确认，请刷新后重试。")
+                m.finish_dispatch(generation, record)
+            return self.reply(record)
+        if self.command == "GET" and path in SNAPSHOTS:
             # Release the read lease *before* replying. A leader may request
             # an idle-only refresh as soon as the last cached byte arrives.
             with lease as pool, pool.response("GET", target, data, headers) as response:
                 raw = read_snapshot(response)
+            if path == "/v1/capacity":
+                return self.reply(capacity_reply(raw))
             return self.reply(
                 subscription_reply(raw) if path == "/v1/subscription" else raw
             )
@@ -592,6 +754,12 @@ class Handler(BaseHTTPRequestHandler):
             if not control and len(sessions) == 1 and SESSION_ID.fullmatch(sessions[0]):
                 self.send_header("X-Session-ID", sessions[0])
             if path in INFERENCE_PATHS:
+                if policy and response.status == 200 and m.spec.get("mode") == "native":
+                    limits = response.headers.get_all("X-Orbit-Turn-Limit", [])
+                    if len(limits) == 1 and re.fullmatch(
+                        r"(?:[1-9]|1[0-2])", limits[0]
+                    ):
+                        self.send_header("X-Orbit-Turn-Limit", limits[0])
                 modes = response.headers.get_all("X-Orbit-History", [])
                 if len(modes) == 1 and modes[0] in (
                     "new",

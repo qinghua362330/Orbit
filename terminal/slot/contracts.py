@@ -6,6 +6,8 @@ import sys
 from functools import cache
 from pathlib import Path
 
+# Shared with the 32-byte catalog visibility bitmap in the v1 archive.
+MAX_TOOL_DEFINITIONS = 256
 _MEMORY_LIMIT = 256 * 1024**2
 _INPUT_LIMIT = 20 * 1024**2
 _WALL_TIMEOUT = 4

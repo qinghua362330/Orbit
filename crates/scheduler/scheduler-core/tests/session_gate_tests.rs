@@ -1,5 +1,6 @@
 use compact_str::CompactString;
 use parking_lot::Mutex;
+use scheduler_core::engine::CodexTurn;
 use scheduler_core::{EngineOptions, SchedulerEngine, SessionGateTable};
 use scheduler_proto::*;
 use std::sync::Arc;
@@ -1486,10 +1487,543 @@ async fn assert_ineligible_standby_keeps_fifo_wait(live_allowlist: bool) {
     assert_eq!(engine.health().active_session_gates, 0);
 }
 
+fn codex_gate_fixture(policy: SessionOverflowPolicy) -> (Arc<SchedulerEngine>, AcquireRequest) {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    let pool = &mut snap.pools[0];
+    pool.provider_scope = ProviderScope::Openai;
+    pool.session_overflow_policy = policy;
+    pool.session_busy_wait_ms = 30_000;
+    pool.session_queue_timeout_ms = 60_000;
+    for (node, member) in snap.nodes.iter_mut().zip(&mut pool.members) {
+        node.node_type = NodeType::CodexVm;
+        node.node_key = format!("codex_vm:{}", node.node_id).into();
+        node.provider = Provider::Openai;
+        node.plan_tier = Some("plus".into());
+        member.node_type = node.node_type;
+        member.node_key = node.node_key.clone();
+    }
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let mut req = make_req("foreground", "pool_1", ModelFamily::Openai, "shared");
+    req.model = "gpt-5.4".into();
+    req.protocol = "openai_responses".into();
+    req.self_contained_responses = true;
+    req.min_config_version = 2;
+    (engine, req)
+}
+
+#[tokio::test]
+async fn codex_cancelled_turn_resumes_while_another_turn_holds_the_gate() {
+    async fn check(committed: bool, self_contained: bool) {
+        let (engine, mut req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+        req.self_contained_responses = self_contained;
+        let first = engine.acquire(req.clone()).await.unwrap();
+        if committed {
+            engine.commit(CommitRequest {
+                lease_id: first.lease_id.clone(),
+            });
+        }
+        assert!(engine.cancel_codex_turn(&first.lease_id, [1; 32]));
+        assert!(!engine.cancel_codex_turn(&first.lease_id, [2; 32]));
+        assert_eq!(engine.health().active_session_gates, 0);
+        let mut other = req.clone();
+        other.request_id = "other".into();
+        let holder = engine.acquire(other).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: holder.lease_id.clone(),
+        });
+        req.request_id = "resume".into();
+        let turn = CodexTurn::Text {
+            current: if committed { [3; 32] } else { [1; 32] },
+            previous: committed.then_some([1; 32]),
+        };
+        let resumed = engine
+            .acquire_with_codex_turn(
+                req.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                Some(turn),
+            )
+            .await
+            .unwrap();
+        eprintln!(
+            "committed={committed}, self_contained={self_contained}, gate={}ms",
+            resumed.session_gate_wait_ms
+        );
+        assert!(resumed.stood_in && resumed.preserve_machine_home);
+        assert_ne!(
+            resumed.selected_node.node_key,
+            holder.selected_node.node_key
+        );
+        assert_eq!(
+            engine.acquire(req.clone()).await.unwrap().lease_id,
+            resumed.lease_id
+        );
+        assert_eq!(engine.health().active_leases, 2);
+        engine.commit(CommitRequest {
+            lease_id: resumed.lease_id.clone(),
+        });
+        release_ok_lease(&engine, resumed.lease_id);
+        assert_eq!(engine.health().active_session_gates, 1);
+        req.request_id = "replay".into();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(60),
+                engine.acquire_with_codex_turn(req.clone(), deadline, Some(turn))
+            )
+            .await
+            .is_err()
+        );
+        release_ok_lease(&engine, holder.lease_id);
+        let next = engine.acquire(req).await.unwrap();
+        assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+        release_ok_lease(&engine, next.lease_id);
+        assert_eq!(engine.health().active_session_gates, 0);
+        assert_eq!(engine.health().active_leases, 0);
+        assert!(resumed.session_gate_wait_ms < 500);
+    }
+    tokio::join!(check(false, false), check(true, false), check(true, true));
+}
+
+#[tokio::test]
+async fn cli_resume_needs_a_live_cancellation_same_grant_and_free_capacity() {
+    for case in [
+        "resume",
+        "normal",
+        "forged",
+        "wrong-key",
+        "other-slot",
+        "rebound",
+        "denied",
+        "strict",
+        "full",
+        "account-cap",
+        "older",
+        "tool",
+        "owner",
+        "uncommitted",
+    ] {
+        let (engine, mut req) = codex_gate_fixture(if case == "strict" {
+            SessionOverflowPolicy::Strict
+        } else {
+            SessionOverflowPolicy::WaitThenSpill
+        });
+        let mut snap = engine.config_snapshot().raw.clone();
+        snap.config_version = 3;
+        for node in &mut snap.nodes {
+            node.account_session_key = Some(format!("openai:{}", node.node_id).into());
+            if case == "full" {
+                node.capacity.max_concurrency = 1;
+                node.capacity.sticky_overflow = 3;
+            }
+        }
+        if case == "account-cap" {
+            snap.codex_quota.account_max_concurrency = 1;
+        }
+        assert!(
+            engine
+                .sync_config(ConfigSyncRequest {
+                    config_version: 3,
+                    config_snapshot: snap.clone()
+                })
+                .applied
+        );
+        req.self_contained_responses = false;
+        let first = engine.acquire(req.clone()).await.unwrap();
+        let home = first.selected_node.node_key;
+        engine.commit(CommitRequest {
+            lease_id: first.lease_id.clone(),
+        });
+        if case == "normal" {
+            release_ok_lease(&engine, first.lease_id);
+        } else {
+            assert!(engine.cancel_codex_turn(&first.lease_id, [1; 32]));
+        }
+        if case == "rebound" {
+            snap.config_version = 4;
+            snap.codex_grant_versions.insert(home.clone(), 7);
+            assert!(
+                engine
+                    .sync_config(ConfigSyncRequest {
+                        config_version: 4,
+                        config_snapshot: snap
+                    })
+                    .applied
+            );
+        }
+        if case == "wrong-key" {
+            req.api_key_scope.api_key_id = "other-key".into();
+            req.api_key_scope.allowed_node_keys = vec![home.clone()];
+        }
+        if case == "other-slot" {
+            req.exclude_nodes.push(home.clone());
+        }
+        req.request_id = "long-turn".into();
+        let holder = engine.acquire(req.clone()).await.unwrap();
+        if case != "uncommitted" {
+            engine.commit(CommitRequest {
+                lease_id: holder.lease_id.clone(),
+            });
+        }
+        assert_eq!(
+            holder.selected_node.node_key == home,
+            case != "other-slot",
+            "{case}"
+        );
+        req.request_id = "earlier".into();
+        let mut older = Box::pin(engine.acquire(req.clone()));
+        if case == "older" {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut older)
+                    .await
+                    .is_err()
+            );
+        }
+        req.request_id = "resume".into();
+        if case == "denied" {
+            req.exclude_nodes.push(home.clone());
+        }
+        if case == "tool" {
+            req.has_trailing_tool_results = true;
+        }
+        if case == "owner" {
+            req.codex_response_node = Some(home.clone());
+        }
+        let turn = CodexTurn::Cli {
+            current: [2; 32],
+            prefix: Some(if case == "forged" { [9; 32] } else { [1; 32] }),
+            interrupted: true,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let acquire = |req| engine.acquire_with_codex_turn(req, deadline, Some(turn));
+        let wait = Duration::from_millis(70);
+        if case == "resume" {
+            let branch = tokio::time::timeout(wait, acquire(req.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(branch.selected_node.node_key, home);
+            assert!(branch.keep_session_pin && branch.preserve_machine_home && !branch.stood_in);
+            assert_eq!(
+                acquire(req.clone()).await.unwrap().lease_id,
+                branch.lease_id
+            );
+            let mut foreign = req.clone();
+            foreign.api_key_scope.api_key_id = "different".into();
+            assert!(matches!(
+                acquire(foreign).await,
+                Err(ScheduleError::Forbidden(_))
+            ));
+            assert_eq!(engine.health().active_leases, 2);
+            engine.commit(CommitRequest {
+                lease_id: branch.lease_id.clone(),
+            });
+            release_ok_lease(&engine, branch.lease_id);
+            req.request_id = "duplicate".into();
+        }
+        assert!(
+            tokio::time::timeout(wait, acquire(req)).await.is_err(),
+            "{case}"
+        );
+        assert_eq!(engine.health().active_leases, 1, "{case}");
+        assert_eq!(engine.health().active_session_gates, 1);
+        release_ok_lease(&engine, holder.lease_id);
+        if case == "older" {
+            release_ok_lease(&engine, older.await.unwrap().lease_id);
+        }
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(engine.health().active_session_gates, 0);
+    }
+}
+
+#[tokio::test]
+async fn codex_resume_respects_ownership_capacity_and_fifo() {
+    for case in [
+        "ok",
+        "rejected",
+        "other-history",
+        "strict",
+        "pinned",
+        "stateful",
+        "tool",
+        "shared-cap",
+        "uncommitted",
+        "fifo",
+        "uncontended",
+        "owner",
+        "slow-finish",
+    ] {
+        let (engine, mut req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+        req.self_contained_responses = false;
+        if case == "shared-cap" {
+            let mut snap = engine.config_snapshot().raw.clone();
+            snap.config_version = 3;
+            snap.codex_quota.account_max_concurrency = 1;
+            for node in &mut snap.nodes {
+                node.account_session_key = Some("openai:shared".into());
+            }
+            assert!(
+                engine
+                    .sync_config(ConfigSyncRequest {
+                        config_version: 3,
+                        config_snapshot: snap
+                    })
+                    .applied
+            );
+        }
+        let first = engine.acquire(req.clone()).await.unwrap();
+        match case {
+            "ok" => {
+                engine.commit(CommitRequest {
+                    lease_id: first.lease_id.clone(),
+                });
+                release_ok_lease(&engine, first.lease_id);
+            }
+            "rejected" => {
+                engine.release(ReleaseRequest {
+                    lease_id: first.lease_id,
+                    outcome: ReleaseOutcome::Aborted,
+                    ..Default::default()
+                });
+            }
+            _ => assert!(engine.cancel_codex_turn(&first.lease_id, [1; 32])),
+        }
+        if case == "strict" {
+            resync_pool(&engine, 3, |p| {
+                p.session_overflow_policy = SessionOverflowPolicy::Strict
+            });
+        }
+        if case == "slow-finish" {
+            resync_pool(&engine, 3, |p| p.slot_switch_enqueue_buffer_ms = 150);
+        }
+        if case == "uncontended" {
+            req.request_id = "immediate".into();
+            let turn = CodexTurn::Text {
+                current: [1; 32],
+                previous: None,
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let next = engine
+                .acquire_with_codex_turn(req.clone(), deadline, Some(turn))
+                .await
+                .unwrap();
+            assert!(!next.stood_in && next.session_gate_wait_ms < 50);
+            release_ok_lease(&engine, next.lease_id);
+        }
+        req.request_id = "holder".into();
+        let holder = engine.acquire(req.clone()).await.unwrap();
+        if case != "uncommitted" {
+            engine.commit(CommitRequest {
+                lease_id: holder.lease_id.clone(),
+            });
+        }
+        let key = holder.selected_node.node_key.clone();
+        let mut older = None;
+        if case == "fifo" {
+            req.request_id = "older".into();
+            let mut pending = Box::pin(engine.acquire(req.clone()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                    .await
+                    .is_err()
+            );
+            older = Some(pending);
+        }
+        match case {
+            "pinned" => req.api_key_scope.allowed_node_keys = vec![key.clone()],
+            "tool" => req.is_tool_continuation = true,
+            "owner" => req.codex_response_node = Some(key.clone()),
+            _ => (),
+        }
+        let turn = if case == "stateful" {
+            CodexTurn::Serial
+        } else {
+            CodexTurn::Text {
+                current: if case == "other-history" {
+                    [2; 32]
+                } else {
+                    [1; 32]
+                },
+                previous: None,
+            }
+        };
+        req.request_id = "resume".into();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut pending = Box::pin(engine.acquire_with_codex_turn(req, deadline, Some(turn)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), &mut pending)
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(engine.health().active_leases, 1, "{case}");
+        release_ok_lease(&engine, holder.lease_id);
+        if let Some(older) = older {
+            let first = tokio::time::timeout(Duration::from_secs(1), older)
+                .await
+                .unwrap()
+                .unwrap();
+            release_ok_lease(&engine, first.lease_id);
+        }
+        let next = pending.await.unwrap();
+        assert!(!next.stood_in, "{case}");
+        if case != "uncommitted" {
+            assert_eq!(next.selected_node.node_key, key, "{case}");
+        }
+        release_ok_lease(&engine, next.lease_id);
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(engine.health().active_session_gates, 0);
+    }
+}
+
+#[tokio::test]
+async fn codex_history_spills_only_to_an_available_authorized_stand_in() {
+    let (engine, req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+    let mut background = req.clone();
+    background.request_id = "background".into();
+    background.self_contained_responses = false;
+    let holder = engine.acquire(background).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let next = engine.acquire(req).await.unwrap();
+    assert!(next.stood_in && next.preserve_machine_home);
+    assert_ne!(next.selected_node.node_key, holder.selected_node.node_key);
+    eprintln!("Codex FIFO wait: {} ms", next.session_gate_wait_ms);
+    assert!((3_000..7_000).contains(&next.session_gate_wait_ms));
+    for lease_id in [next.lease_id, holder.lease_id] {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn codex_cancel_and_lost_stand_in_leave_the_holder_running() {
+    let (engine, req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+    let mut background = req.clone();
+    background.request_id = "background".into();
+    let holder = engine.acquire(background).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let mut cancelled = req.clone();
+    cancelled.request_id = "cancelled".into();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), engine.acquire(cancelled))
+            .await
+            .is_err()
+    );
+    let standby = engine
+        .config_snapshot()
+        .raw
+        .nodes
+        .iter()
+        .find(|node| node.node_key != holder.selected_node.node_key)
+        .unwrap()
+        .node_key
+        .clone();
+    let lose_stand_in = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: standby,
+                schedulable: Some(false),
+                ..Default::default()
+            }],
+        });
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        engine.release(ReleaseRequest {
+            lease_id: holder.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let (next, _) = tokio::join!(engine.acquire(req), lose_stand_in);
+    let next = next.unwrap();
+    assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+    assert!(!next.stood_in && next.session_gate_wait_ms >= 3_500);
+    engine.release(ReleaseRequest {
+        lease_id: next.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn codex_protected_waiters_stay_in_fifo_until_release() {
+    async fn check(policy: SessionOverflowPolicy, configure: fn(&mut AcquireRequest, &NodeKey)) {
+        let (engine, mut req) = codex_gate_fixture(policy);
+        let mut background = req.clone();
+        background.request_id = "background".into();
+        let holder = engine.acquire(background).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: holder.lease_id.clone(),
+        });
+        configure(&mut req, &holder.selected_node.node_key);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(3_600)).await;
+            engine.release(ReleaseRequest {
+                lease_id: holder.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+        };
+        let (next, _) = tokio::join!(engine.acquire(req), release);
+        let next = next.unwrap();
+        assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+        assert!(!next.stood_in && next.explain.slot_switch.is_none());
+        assert!(next.session_gate_wait_ms >= 3_500);
+        engine.release(ReleaseRequest {
+            lease_id: next.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        assert_eq!(engine.health().active_session_gates, 0);
+    }
+    let wait = SessionOverflowPolicy::WaitThenSpill;
+    tokio::join!(
+        check(SessionOverflowPolicy::Strict, |_, _| {}),
+        check(wait, |req, _| req.is_tool_continuation = true),
+        check(wait, |req, _| req.self_contained_responses = false),
+        check(wait, |req, holder| req.api_key_scope.allowed_node_keys =
+            vec![holder.clone()]),
+    );
+}
+
 #[tokio::test]
 async fn claude_spill_reuses_stand_in_without_repeating_the_gate_wait() {
     let engine = build_two_node_engine();
-    let request = |id: &str| make_req(id, "pool_1", ModelFamily::Claude, "busy-session");
+    // The early spill after 3s exists for `SpillImmediately` pools only.
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let request = |id: &str| {
+        let mut req = make_req(id, "pool_1", ModelFamily::Claude, "busy-session");
+        req.min_config_version = 2;
+        req
+    };
     let release = |lease_id| {
         engine.release(ReleaseRequest {
             lease_id,

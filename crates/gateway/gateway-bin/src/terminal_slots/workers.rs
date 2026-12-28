@@ -57,7 +57,7 @@ pub(super) struct ReadySlot {
 }
 
 impl Worker {
-    fn owner(ordinal: u16, split: bool) -> Self {
+    pub(super) fn owner(ordinal: u16, split: bool) -> Self {
         if split && ordinal >= FIRST_CLUSTER {
             Self::Cluster
         } else {
@@ -215,6 +215,7 @@ fn merge(mut rows: Vec<Value>, cluster: Reply<Vec<Value>>) -> Response {
     if let Ok(extra) = cluster {
         rows.extend(extra);
     }
+    super::proxy_guard::shared().annotate(&mut rows);
     let mut response = wrapped(StatusCode::OK, Value::Array(rows));
     if partial {
         response.headers_mut().insert(
@@ -225,19 +226,62 @@ fn merge(mut rows: Vec<Value>, cluster: Reply<Vec<Value>>) -> Response {
     response
 }
 
-fn require_unused_node(id: &str, inventory: Reply<Vec<Value>>) -> Reply<()> {
+// One registry snapshot includes pending, stopped, running and retired
+// disks. A restore can move an ID between the lists, never out of both.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Placements {
+    active: Vec<String>,
+    retired: Vec<String>,
+}
+
+fn parse_placements(raw: &[u8]) -> Reply<Placements> {
+    let snapshot: Placements = controls::object(raw).ok_or_else(cluster_unavailable)?;
+    for group in [&snapshot.active, &snapshot.retired] {
+        if group.len() > 9999
+            || group
+                .iter()
+                .any(|id| !vm2_panel::handlers::cluster::valid_node_id(id))
+            || group.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err(cluster_unavailable());
+        }
+    }
+    Ok(snapshot)
+}
+
+async fn cluster_placements() -> Reply<Placements> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let response = Worker::Cluster
+            .backend()?
+            .send(Method::GET, "/placements", "", None, Bytes::new())
+            .await?;
+        parse_placements(&super::trash::bounded(response, 2 * 1024 * 1024).await?)
+    })
+    .await
+    .map_err(|_| cluster_unavailable())?
+}
+
+fn require_unused_node(id: &str, inventory: Reply<Placements>) -> Reply<()> {
     let slots = inventory.map_err(|_| {
         failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "terminal_inventory_unavailable",
-            "暂时无法核对终端槽，请在集群终端服务恢复后移除宿主机。",
+            "暂时无法核对终端槽和回收站，请在集群终端服务恢复后移除宿主机。",
         )
     })?;
-    if slots.iter().any(|s| s["node_id"].as_str() == Some(id)) {
+    if slots.active.iter().any(|node| node == id) {
         return Err(failure(
             StatusCode::CONFLICT,
             "terminal_node_in_use",
-            "该宿主机仍有终端槽，包含已停止的槽。请先处理这些槽位。",
+            "该宿主机仍有终端槽，包含创建中和已停止的槽。请先处理这些槽位。",
+        ));
+    }
+    if slots.retired.iter().any(|node| node == id) {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            "terminal_node_has_retired_slots",
+            "该节点仍有回收站中的终端槽，请保留原节点和磁盘。",
         ));
     }
     Ok(())
@@ -249,7 +293,7 @@ pub(super) async fn remove_node(
 ) -> Reply<Response> {
     let id = meta.path.split('/').nth(5).ok_or_else(invalid)?;
     let _guard = PLACEMENT.write().await;
-    require_unused_node(id, cluster_inventory().await)?;
+    require_unused_node(id, cluster_placements().await)?;
     Ok(vm2_panel::handlers::cluster::node_remove(State(state), Extension(meta)).await)
 }
 
@@ -272,14 +316,33 @@ mod tests {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        let stopped = json!({"id":"slot5000","state":"stopped","node_id":"node-a"});
-        assert_eq!(
-            require_unused_node("node-a", Ok(vec![stopped.clone()]))
-                .unwrap_err()
-                .status(),
-            StatusCode::CONFLICT
-        );
-        assert!(require_unused_node("node-b", Ok(vec![stopped])).is_ok());
+        let snapshot = br#"{"active":["node-a"],"retired":["node-b"]}"#;
+        for node in ["node-a", "node-b"] {
+            assert_eq!(
+                require_unused_node(node, parse_placements(snapshot))
+                    .unwrap_err()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        assert!(require_unused_node("node-other", parse_placements(snapshot)).is_ok());
+    }
+
+    #[test]
+    fn unknown_or_incomplete_placements_must_not_authorize_node_removal() {
+        assert!(parse_placements(br#"{"active":[],"retired":[]}"#).is_ok());
+        for raw in [
+            r#"{"data":[]}"#,
+            r#"{"active":[]}"#,
+            r#"{"retired":[]}"#,
+            r#"{"active":[],"retired":[],"extra":true}"#,
+            r#"{"active":["a","a"],"retired":[]}"#,
+            r#"{"active":[],"retired":["y","a"]}"#,
+            r#"{"active":[],"retired":["/a"]}"#,
+            r#"{"active":[],"active":[],"retired":[]}"#,
+        ] {
+            assert!(require_unused_node("a", parse_placements(raw.as_bytes())).is_err());
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@ use deadpool_postgres::Pool;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -156,6 +155,15 @@ pub struct PanelUserRecord {
     pub vm_create_quota: f64,
 }
 
+impl PanelUserRecord {
+    fn accepts_login(&self, expected: &Self) -> bool {
+        self.enabled
+            && self.id == expected.id
+            && self.username == expected.username
+            && self.password_hash == expected.password_hash
+    }
+}
+
 #[async_trait]
 pub trait UserStore: Send + Sync {
     /// `getByUsername` (case-insensitive, soft-deleted rows invisible).
@@ -166,6 +174,18 @@ pub trait UserStore: Send + Sync {
         id: &str,
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError>;
+    /// A password check can outlive a concurrent password change. Only issue
+    /// a session for the same enabled account and the exact verified version.
+    async fn touch_verified_login(
+        &self,
+        expected: &PanelUserRecord,
+        now_iso: &str,
+    ) -> Result<Option<PanelUserRecord>, StoreError> {
+        Ok(self
+            .touch_last_login(&expected.id, now_iso)
+            .await?
+            .filter(|row| row.accepts_login(expected)))
+    }
     /// `bootstrapFromEnv` insert of the env admin (`INSERT ... RETURNING`); `Ok(None)` on a lost race.
     async fn insert_admin(
         &self,
@@ -226,6 +246,7 @@ impl MemoryUsers {
         self.touches.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn get_by_username_sync(&self, username: &str) -> Option<PanelUserRecord> {
         let lower = username.to_lowercase();
         self.rows
@@ -255,6 +276,19 @@ impl UserStore for MemoryUsers {
     ) -> Result<Option<PanelUserRecord>, StoreError> {
         self.touches.lock().push(id.to_owned());
         Ok(self.rows.lock().iter().find(|r| r.id == id).cloned())
+    }
+
+    async fn touch_verified_login(
+        &self,
+        expected: &PanelUserRecord,
+        _now_iso: &str,
+    ) -> Result<Option<PanelUserRecord>, StoreError> {
+        let rows = self.rows.lock();
+        let Some(row) = rows.iter().find(|r| r.accepts_login(expected)) else {
+            return Ok(None);
+        };
+        self.touches.lock().push(row.id.clone());
+        Ok(Some(row.clone()))
     }
 
     async fn insert_admin(
@@ -356,6 +390,25 @@ impl UserStore for PgUsers {
                     "UPDATE users SET last_login_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING {USER_COLUMNS}"
                 ),
                 &[&now_iso, &id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.as_ref().map(user_from_row))
+    }
+
+    async fn touch_verified_login(
+        &self,
+        expected: &PanelUserRecord,
+        now_iso: &str,
+    ) -> Result<Option<PanelUserRecord>, StoreError> {
+        let client = pg_client(&self.pool).await?;
+        let row = client
+            .query_opt(
+                &format!(
+                    "UPDATE users SET last_login_at = $1 WHERE id = $2 AND deleted_at IS NULL \
+                     AND status = 'active' AND username = $3 AND password_hash = $4 RETURNING {USER_COLUMNS}"
+                ),
+                &[&now_iso, &expected.id, &expected.username, &expected.password_hash],
             )
             .await
             .map_err(pg_err)?;
@@ -516,20 +569,6 @@ impl MemorySessions {
 
     pub fn rows(&self) -> BTreeMap<String, SessionRow> {
         self.rows.lock().clone()
-    }
-
-    /// Seed a row as another process (e.g. Node) wrote it.
-    pub fn insert_row(&self, token_hash: &str, row: SessionRow) {
-        self.rows.lock().insert(token_hash.to_owned(), row);
-    }
-
-    pub fn take_ops(&self) -> Vec<SessionOp> {
-        std::mem::take(&mut *self.ops.lock())
-    }
-
-    /// Make every call fail (simulates PG being down).
-    pub fn set_failing(&self, failing: bool) {
-        *self.fail.lock() = failing;
     }
 
     fn check(&self) -> Result<(), StoreError> {
@@ -764,11 +803,62 @@ impl SessionBackend for PgSessions {
     }
 }
 
-/// Bundle of PG-backed stores sharing one pool.
-pub fn pg_stores(pool: Pool) -> (Arc<PgSettings>, Arc<PgUsers>, Arc<PgSessions>) {
-    (
-        Arc::new(PgSettings::new(pool.clone())),
-        Arc::new(PgUsers::new(pool.clone())),
-        Arc::new(PgSessions::new(pool)),
-    )
+#[cfg(test)]
+mod verified_login_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_queued_check_cannot_touch_a_different_account_version() {
+        let users = MemoryUsers::new();
+        let row = PanelUserRecord {
+            id: "test-only".into(),
+            username: "temporary".into(),
+            password_hash: "original-version".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        for modified in [
+            PanelUserRecord {
+                password_hash: "new-version".into(),
+                ..row.clone()
+            },
+            PanelUserRecord {
+                username: "different".into(),
+                ..row.clone()
+            },
+            PanelUserRecord {
+                enabled: false,
+                ..row.clone()
+            },
+        ] {
+            users.upsert(modified);
+            assert!(
+                users
+                    .touch_verified_login(&row, "now")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        users.remove(&row.id);
+        assert!(
+            users
+                .touch_verified_login(&row, "now")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(users.touched().is_empty());
+        users.upsert(PanelUserRecord {
+            role: "user".into(),
+            ..row.clone()
+        });
+        let current = users
+            .touch_verified_login(&row, "now")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.role, "user");
+        assert_eq!(users.touched(), vec![row.id]);
+    }
 }

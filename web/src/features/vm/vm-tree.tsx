@@ -1,6 +1,6 @@
 import { memo, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { Vm } from '@/types/panel-vm'
-import { ChevronRight, GripVertical, Server } from 'lucide-react'
+import { ChevronRight, GripVertical, Layers, Server } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
@@ -17,9 +17,10 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { ActiveVmBadge } from './active-vm-badge'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
+import { PoolMembershipSummary } from './pool-membership-summary'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { terminalRow, terminalTip } from './terminal-vm'
-import { TerminalPower, TerminalToday } from './terminal-vm-cells'
+import { TerminalColumn, TerminalToday } from './terminal-vm-cells'
 import { useTreeDrag } from './use-tree-drag'
 import { PlatformMark } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -29,6 +30,7 @@ import {
   allowedAction,
   average,
   degradationOnly,
+  fleetSeatLimit,
   fleetSummary,
   quotaLevel,
   quotaTip,
@@ -56,7 +58,14 @@ import {
   vmListState,
   type VmListState,
 } from './vm-rack-model'
-import { groupKey, type TreeBranch, type TreeMove } from './vm-tree-model'
+import {
+  groupKey,
+  poolMembershipStats,
+  rememberTreeTrigger,
+  type TreeBranch,
+  type TreeGroupBy,
+  type TreeMove,
+} from './vm-tree-model'
 import './vm-tree.css'
 
 const STATES = Object.keys(VM_STATES) as VmListState[]
@@ -144,7 +153,7 @@ function TileDetail({ vm, onOpen }: { vm: Vm; onOpen: OpenSlot }) {
         {pulse}
         <TerminalToday row={native} />
         <div className='ops'>
-          {readOnly ? null : <TerminalPower slot={native.slot} />}
+          {readOnly ? null : <TerminalColumn id='sched' row={native} />}
           <VmActionMenu vm={vm} />
         </div>
       </>
@@ -188,6 +197,7 @@ type TileProps = {
   /** 传了就是批量勾选状态，点方格也是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
   group: string
+  poolNames?: readonly string[]
   dragging: boolean
   drop?: TreeMove['side']
 }
@@ -203,9 +213,11 @@ const Tile = memo(function Tile({
   onOpen,
   onToggle,
   group,
+  poolNames,
   dragging,
   drop,
 }: TileProps) {
+  const poolView = poolNames !== undefined
   const state = vmListState(vm)
   const code = slotCodeOf(vm)
   const name = slotListName(vm)
@@ -224,8 +236,8 @@ const Tile = memo(function Tile({
       role='listitem'
       data-vm-row={vm.id}
       data-terminal-slot={terminalRow(vm)?.slot.id}
-      data-drag-kind='tile'
-      data-drag-id={vm.id}
+      data-drag-kind={poolView ? undefined : 'tile'}
+      data-drag-id={poolView ? undefined : vm.id}
       data-drag-group={group}
       data-state={state}
       data-manual={vmManuallyOff(vm) ? '' : undefined}
@@ -234,12 +246,22 @@ const Tile = memo(function Tile({
       data-dragging={dragging ? '' : undefined}
       data-drop={drop}
       className='ve-tile'
+      onClickCapture={
+        poolView
+          ? (e) => {
+              if (e.currentTarget.contains(e.target as Node))
+                rememberTreeTrigger(
+                  e.currentTarget.querySelector<HTMLElement>('[data-vm-open]')
+                )
+            }
+          : undefined
+      }
       onClick={(e) => {
         const target = e.target as Element
         // 菜单挂在 body 上，但 React 事件仍会冒泡到这里。
         if (!e.currentTarget.contains(target)) return
         if (target.closest('button, a, input, label, [role="button"]')) return
-        if (onToggle) onToggle(vm.id, e.shiftKey)
+        if (onToggle) onToggle(vm.id, !poolView && e.shiftKey)
         else onOpen(vm)
       }}
     >
@@ -259,25 +281,38 @@ const Tile = memo(function Tile({
             <Checkbox
               checked={selected}
               aria-label={`选择 ${slotDisplayTitle(vm)}`}
-              onClick={(e) => onToggle(vm.id, e.shiftKey)}
+              onClick={(e) => onToggle(vm.id, !poolView && e.shiftKey)}
             />
-          ) : (
+          ) : poolView ? null : (
             <span data-drag-grip aria-hidden className='grip'>
               <GripVertical />
             </span>
           )}
         </span>
       </div>
-      <button
-        type='button'
-        data-vm-open={vm.id}
-        className='name ve-ell'
-        title={terminalTip(vm) ?? slotListTip(vm)}
-        aria-keyshortcuts='Alt+ArrowLeft Alt+ArrowRight'
-        onClick={() => onOpen(vm)}
-      >
-        {name}
-      </button>
+      <div className='flex min-w-0 items-center gap-1'>
+        <button
+          type='button'
+          data-vm-open={vm.id}
+          className='name ve-ell'
+          title={terminalTip(vm) ?? slotListTip(vm)}
+          aria-keyshortcuts={
+            poolView ? undefined : 'Alt+ArrowLeft Alt+ArrowRight'
+          }
+          onClick={() => onOpen(vm)}
+        >
+          {name}
+        </button>
+        {poolNames && poolNames.length > 1 ? (
+          <span
+            className='shrink-0 rounded border bg-muted px-1 text-[11px] font-medium text-foreground tabular-nums'
+            title={`所属池：${poolNames.join('、')}`}
+            aria-label={`同时属于 ${poolNames.length} 个池：${poolNames.join('、')}`}
+          >
+            {poolNames.length} 池
+          </span>
+        ) : null}
+      </div>
       <div className='state'>
         <strong>{VM_STATES[state].label}</strong>
         <KernelTag vm={vm} />
@@ -302,14 +337,13 @@ const Tile = memo(function Tile({
 function BranchHead({
   branch,
   now,
-  node,
+  groupBy,
   collapsed,
   onCollapse,
 }: {
   branch: TreeBranch
   now: number
-  /** 分支是机器，不是厂牌。 */
-  node: boolean
+  groupBy: TreeGroupBy
   collapsed: boolean
   onCollapse: () => void
 }) {
@@ -331,8 +365,16 @@ function BranchHead({
           onClick={onCollapse}
         >
           <ChevronRight aria-hidden className='chev' />
-          {node ? <Server aria-hidden /> : <PlatformMark vm={vms[0]} />}
-          <span className='ve-ell'>{label}</span>
+          {groupBy === 'node' ? (
+            <Server aria-hidden />
+          ) : groupBy === 'pool' ? (
+            <Layers aria-hidden />
+          ) : (
+            <PlatformMark vm={vms[0]} />
+          )}
+          <span className='ve-ell' title={label}>
+            {label}
+          </span>
           {hint ? <small className='ve-ell'>{hint}</small> : null}
           <small>{vms.length} 台</small>
         </button>
@@ -366,12 +408,11 @@ function BranchHead({
         <div>
           <dt>占位</dt>
           <dd>
-            {seats.unknown ? '—' : seats.used}/
-            {seats.unlimited ? '不限' : seats.max}
+            {seats.unknown ? '—' : seats.used}/{fleetSeatLimit(seats)}
           </dd>
         </div>
         <div>
-          <dt>今日</dt>
+          <dt>{sum.mixedSources ? '托管槽今日' : '今日'}</dt>
           <dd>{sum.cost == null ? '—' : fmtUsd(sum.cost, 2)}</dd>
         </div>
       </dl>
@@ -379,10 +420,10 @@ function BranchHead({
   )
 }
 
-/** 方格树：机器（或厂牌）→ 状态 → 一台一格。分支可收起、可拖动，方格在同组里可拖动。 */
+/** 方格树：机器、厂牌或分组池 → 状态 → 一台一格。分支可收起、可拖动，按池分组时只拖动分支。 */
 export function VmTree({
   tree,
-  node,
+  groupBy,
   detail,
   showSlotCode,
   collapsed,
@@ -393,7 +434,7 @@ export function VmTree({
   onMove,
 }: {
   tree: TreeBranch[]
-  node: boolean
+  groupBy: TreeGroupBy
   /** 详细运维：方格放大，写全健康、用量和操作。 */
   detail: boolean
   showSlotCode: boolean
@@ -405,6 +446,10 @@ export function VmTree({
   onMove: (move: TreeMove) => void
 }) {
   const now = useNow()
+  const stats = useMemo(
+    () => (groupBy === 'pool' ? poolMembershipStats(tree) : null),
+    [tree, groupBy]
+  )
   const root = useRef<HTMLDivElement>(null)
   const [said, setSaid] = useState('')
   const { drag, onPointerDown } = useTreeDrag(onMove)
@@ -416,6 +461,7 @@ export function VmTree({
     const target = e.target as HTMLElement
     const tile = target.hasAttribute('data-vm-open')
     if (!tile && !target.hasAttribute('data-branch')) return
+    if (tile && groupBy === 'pool' && e.altKey) return
     const [prev, next] = tile
       ? ['ArrowLeft', 'ArrowRight']
       : ['ArrowUp', 'ArrowDown']
@@ -462,9 +508,14 @@ export function VmTree({
       onPointerDown={onPointerDown}
       onKeyDown={onKeyDown}
     >
+      {stats ? <PoolMembershipSummary stats={stats} /> : null}
       <div className='note'>
         <UsageLegend />
-        <span>条是剩余额度，竖线是 7D 剩余时间；拖动方格或分支可调整顺序</span>
+        <span>
+          {groupBy === 'pool'
+            ? '多池账号在各池分别显示，勾选只计一次。可拖动池名排序，不支持跨行连选'
+            : '条是剩余额度，竖线是 7D 剩余时间；拖动方格或分支可调整顺序'}
+        </span>
       </div>
       <p aria-live='polite' className='sr-only'>
         {said}
@@ -489,7 +540,7 @@ export function VmTree({
             <BranchHead
               branch={branch}
               now={now}
-              node={node}
+              groupBy={groupBy}
               collapsed={closed}
               onCollapse={() => onCollapse(branch.key)}
             />
@@ -549,6 +600,7 @@ export function VmTree({
                               onOpen={onOpen}
                               onToggle={selection?.onToggle}
                               group={key}
+                              poolNames={stats?.names.get(vm.id)}
                               dragging={
                                 drag?.kind === 'tile' && drag.from === vm.id
                               }

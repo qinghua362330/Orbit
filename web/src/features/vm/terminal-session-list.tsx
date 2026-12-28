@@ -51,6 +51,13 @@ function QueueStatus({ queue }: { queue: TerminalQueue }) {
         </b>
       </span>
       <span>最长等待 {queue.timeout_ms / 1000} 秒</span>
+      {queue.guest_limit != null && (
+        <span title='网关先按 Key 和机器资源排队。槽内还会按订阅套餐和剩余额度判断能否接新会话。'>
+          Key {queue.key_limit > 0 ? '上限 ' + queue.key_limit : '未单独限流'} ·{' '}
+          {queue.guest_measured === 1 ? '槽内资源上限' : '槽内默认上限'}{' '}
+          {queue.guest_limit}
+        </span>
+      )}
       {rejected || timed_out || cancelled ? (
         <span>
           本次启动以来，队满拒绝 {rejected} · 超时 {timed_out} · 取消{' '}

@@ -17,6 +17,7 @@ import {
   useTerminalPlacement,
   type TerminalPlacement,
 } from './use-terminal-placement'
+import { useWriteBusy } from './vm-write-guard'
 
 const descriptions = {
   demo: '官方 CLI 连接本地模拟模型，适合测试会话、工具和缓存，无模型费用。',
@@ -83,6 +84,7 @@ function SlotForm({
   const exit = useCreateExit(target?.placement.nodeId ?? '')
   const [name, setName] = useState(() => vm?.name ?? nextSlotName(slots))
   const secret = useRef<HTMLInputElement>(null)
+  const writing = useWriteBusy()
   const write = useTerminalWrite(
     async () => {
       // 密钥只从当前输入框读取，避免进入 mutation.variables、查询缓存或本地存储。
@@ -102,6 +104,8 @@ function SlotForm({
         {
           method: 'POST',
           body: JSON.stringify(body),
+          mode: 'same-origin',
+          redirect: 'error',
         }
       )
     },
@@ -109,7 +113,20 @@ function SlotForm({
       if (!vm && onCreated) onCreated(slot)
       else onDone()
     },
-    !vm
+    vm
+      ? { action: 'start', slot: vm }
+      : {
+          action: 'create',
+          existing: slots,
+          slot: {
+            name: name.trim(),
+            mode,
+            platform:
+              target?.runtime ?? (linuxTerminals ? 'docker' : undefined),
+            node_id: target?.placement.nodeId || 'local',
+            proxy_id: exit.proxyId || null,
+          },
+        }
   )
   const slot = vm ? null : (
     <>
@@ -206,7 +223,7 @@ function SlotForm({
         event.preventDefault()
         if (blocked) return
         if (wizard?.step === 1) wizard.next()
-        else write.mutate()
+        else if (!writing(vm ? '启动' : '创建')) write.mutate()
       }}
     >
       {wizard ? (

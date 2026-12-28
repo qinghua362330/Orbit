@@ -5,6 +5,7 @@ Missing token fields remain NULL. Totals sum known values only. Cache hits are
 weighted by input volume using only rows that report all three input counters.
 """
 
+import copy
 import hashlib
 import math
 import os
@@ -22,6 +23,7 @@ _TOKEN_FIELDS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
+_CACHE_FIELDS = ("cache_creation_5m_tokens", "cache_creation_1h_tokens")
 _ROUTES = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
 # The standalone host can read the ledger without the guest's schema stack.
 _MODEL = re.compile(
@@ -68,6 +70,24 @@ CREATE INDEX IF NOT EXISTS usage_by_latency ON usage_log(
 );
 """
 _OWNER_SCOPE = "owner = ?"
+_WEEK_MS = 7 * 86_400_000
+_MONTH_MS = 30 * 86_400_000
+_MODEL_LIMIT = 8
+_WINDOW_FIELDS = ("requests", "unknown_usage", *_TOKEN_FIELDS, "total_tokens")
+# One date-indexed scan covers the rolling month and its weekly subset.
+# No latency sort, no session IDs and no application-side receipt iteration.
+_WINDOW_SELECT = ",\n".join(
+    f"{aggregate}{condition} AS {period}_{name}"
+    for period, condition in (
+        ("week", " FILTER (WHERE created_ms >= ?1)"),
+        ("month", ""),
+    )
+    for name, aggregate in (
+        ("requests", "COUNT(*)"),
+        ("known", "COUNT(" + " + ".join(_TOKEN_FIELDS) + ")"),
+        *((key, f"SUM({key})") for key in _TOKEN_FIELDS),
+    )
+)
 # Adding a NULL counter makes a row ineligible for *both* sides of the ratio.
 _SUMMARY = """
 SELECT COUNT(*) AS requests,
@@ -92,7 +112,8 @@ FROM (
 _RECENT = """
 SELECT request_id, created_ms, session, model, route, status, reused, first_ms,
        elapsed_ms, input_tokens, output_tokens, cache_read_input_tokens,
-       cache_creation_input_tokens, history_mode, first_block_kind,
+       cache_creation_input_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
+       reported_model, history_mode, first_block_kind,
        intake_ms, dispatch_ms, cli_init_ms, message_start_ms, first_block_ms
 FROM usage_log WHERE {scope} ORDER BY created_ms DESC, rowid DESC LIMIT ?
 """
@@ -188,8 +209,75 @@ def _midnight():
     return int(midnight.timestamp() * 1000)
 
 
+def _week_start(now, reset_at):
+    # Same as extra_window_since in vm2-panel for a usable weekly reset.
+    # The guest cache reports epoch seconds, never milliseconds. A reset
+    # already passed can only anchor the immediately following period.
+    if type(reset_at) in (int, float) and 0 < reset_at < 10_000_000_000:
+        reset = int(reset_at * 1000)
+        if now - _WEEK_MS < reset <= now + _WEEK_MS:
+            return (reset - _WEEK_MS if reset > now else reset), "subscription"
+    return now - _WEEK_MS, "rolling_7d"
+
+
+def _reported_model(value):
+    if isinstance(value, str) and value.startswith("claude-") and _MODEL.fullmatch(value):
+        return value
+    return None
+
+
+def _window_totals(row, period):
+    values = {name: row[f"{period}_{name}"] or 0 for name in _TOKEN_FIELDS}
+    requests = row[f"{period}_requests"]
+    return dict(
+        values,
+        requests=requests,
+        unknown_usage=requests - row[f"{period}_known"],
+        total_tokens=sum(values.values()),
+    )
+
+
+def _add_counts(target, counts):
+    for key in _WINDOW_FIELDS:
+        target[key] += counts[key]
+
+
+def _model_group(groups, name, counts):
+    # Only actual upstream identifiers may be named. Old receipts, missing
+    # metadata and malformed IDs must never fall back to the requested alias.
+    if name is None:
+        _add_counts(groups["unreported"], counts)
+        return
+    top = groups["reported"]
+    top.append(dict(counts, kind="reported", reported_model=name))
+    top.sort(key=lambda item: (-item["total_tokens"], item["reported_model"]))
+    if len(top) > _MODEL_LIMIT:
+        _add_counts(groups["other"], top.pop())
+
+
+def _cache_counts(usage, total):
+    # A partial or contradictory sample cannot be used to split the price.
+    # The two TTL counters are components of the aggregate, never extra input.
+    sample = (usage or {}).get("cache_creation")
+    if not isinstance(sample, dict):
+        return total, None, None
+    values = [
+        sample.get(k) for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+    ]
+    for n in values:
+        if n is not None and (type(n) is not int or not 0 <= n < 2**63):
+            return total, None, None
+    if (None in values and total is None) or values == [None, None]:
+        return total, None, None
+    five, hour = (n or 0 for n in values)
+    if five + hour >= 2**63 or (total is not None and five + hour != total):
+        return total, None, None
+    return five + hour, five, hour
+
+
 def _detail(row):
     item = dict(row)
+    item["reported_model"] = _reported_model(item["reported_model"])
     item["reused"] = bool(item["reused"])
     item["total_tokens"] = sum(item[k] or 0 for k in _TOKEN_FIELDS)
     item["unknown_usage"] = any(item[k] is None for k in _TOKEN_FIELDS)
@@ -205,6 +293,7 @@ class UsageLedger:
     def __init__(self, path=None):
         self._lock = threading.Lock()
         self._summary_cache = None
+        self._window_cache = None
         self._db = private_connection(path)
         try:
             self._db.executescript(_SCHEMA)
@@ -212,9 +301,11 @@ class UsageLedger:
             # those NULL, also when an older binary writes after a rollback.
             self._db.execute("BEGIN IMMEDIATE")
             columns = {r[1] for r in self._db.execute("PRAGMA table_info(usage_log)")}
-            for name in ("history_mode", "first_block_kind", *_TIMINGS):
+            for name in (
+                "history_mode", "first_block_kind", "reported_model", *_TIMINGS, *_CACHE_FIELDS
+            ):
                 if name not in columns:
-                    kind = "REAL" if name in _TIMINGS else "TEXT"
+                    kind = "INTEGER" if name in _CACHE_FIELDS else "REAL" if name in _TIMINGS else "TEXT"
                     self._db.execute(f"ALTER TABLE usage_log ADD COLUMN {name} {kind}")
             self._db.commit()
         except BaseException:
@@ -260,6 +351,8 @@ class UsageLedger:
         for key in _TOKEN_FIELDS:
             n = usage.get(key) if usage else None
             counters.append(n if type(n) is int and 0 <= n < 2**63 else None)
+        counters[-1], five, hour = _cache_counts(usage, counters[-1])
+        reported = _reported_model((usage or {}).get("reported_model"))
         fields = (
             _owner(owner),
             _tag(request_id),
@@ -272,6 +365,9 @@ class UsageLedger:
             _ms(first_ms),
             _ms(elapsed_ms),
             *counters,
+            five,
+            hour,
+            reported,
             history_mode,
             first_block_kind,
             *(_ms(timing.get(k)) for k in _TIMINGS),
@@ -282,10 +378,11 @@ class UsageLedger:
                    (owner, request_id, created_ms, session, model, route, status,
                     reused, first_ms, elapsed_ms, input_tokens, output_tokens,
                     cache_read_input_tokens, cache_creation_input_tokens,
+                    cache_creation_5m_tokens, cache_creation_1h_tokens, reported_model,
                     history_mode, first_block_kind, intake_ms, dispatch_ms,
                     cli_init_ms, message_start_ms, first_block_ms)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           ?, ?, ?, ?, ?, ?, ?)
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(owner, request_id) DO NOTHING""",
                 fields,
             )
@@ -343,6 +440,83 @@ class UsageLedger:
             self._summary_cache = stamp, totals.copy(), today.copy()
         return totals, today
 
+    def _crossed(self, owner, start, stop):
+        # A rolling cutoff can pass a receipt even without another write.
+        return start != stop and self._db.execute(
+            "SELECT 1 FROM usage_log WHERE owner = ? AND created_ms >= ? "
+            "AND created_ms < ? LIMIT 1",
+            (owner, min(start, stop), max(start, stop)),
+        ).fetchone() is not None
+
+    def _windows(self, scope, params, reset_at, detail):
+        now = int(time.time() * 1000)
+        week, basis = _week_start(now, reset_at)
+        month = now - _MONTH_MS
+        bounds = (week, month, now + 1)
+        stamp = None
+        if scope == _OWNER_SCOPE:
+            # Reuse one small, owner-scoped aggregate only. Verify the read
+            # snapshot and all three boundaries with covering index probes.
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
+            stamp = (params[0], version, self._db.total_changes)
+            if self._window_cache and self._window_cache[0] == stamp:
+                _, previous, cached = self._window_cache
+                sufficient = not detail or "models" in cached["week"]
+                if sufficient and not any(
+                    self._crossed(params[0], old, new)
+                    for old, new in zip(previous, bounds)
+                ):
+                    result = copy.deepcopy(cached)
+                    if not detail:
+                        for window in result.values():
+                            window.pop("models", None)
+                    result["week"].update(since_ms=week, basis=basis)
+                    result["month"]["since_ms"] = month
+                    return result
+
+        result = {
+            "week": dict.fromkeys(_WINDOW_FIELDS, 0),
+            "month": dict.fromkeys(_WINDOW_FIELDS, 0),
+        }
+        result["week"].update(since_ms=week, basis=basis)
+        result["month"].update(since_ms=month, basis="rolling_30d")
+        select = group = ""
+        if detail:
+            select = "reported_model, "
+            group = " GROUP BY reported_model"
+            groups = {
+                period: {
+                    "reported": [],
+                    "unreported": dict.fromkeys(_WINDOW_FIELDS, 0),
+                    "other": dict.fromkeys(_WINDOW_FIELDS, 0),
+                }
+                for period in result
+            }
+        rows = self._db.execute(
+            f"SELECT {select}{_WINDOW_SELECT} FROM usage_log WHERE {scope} "
+            f"AND created_ms BETWEEN ? AND ?{group}",
+            (week, *params, month, now),
+        )
+        for row in rows:
+            for period, window in result.items():
+                counts = _window_totals(row, period)
+                _add_counts(window, counts)
+                if detail and counts["requests"]:
+                    name = _reported_model(row["reported_model"])
+                    _model_group(groups[period], name, counts)
+        if detail:
+            for period, window in result.items():
+                models = groups[period]
+                window["models"] = models["reported"]
+                for kind in ("unreported", "other"):
+                    if models[kind]["requests"]:
+                        window["models"].append(
+                            dict(models[kind], kind=kind, reported_model=None)
+                        )
+        if stamp:
+            self._window_cache = stamp, bounds, copy.deepcopy(result)
+        return result
+
     def _health(self, scope, params):
         # Match the panel's rolling 24-hour timeline. A tool handoff is a
         # successful API reply. A client cancellation is not an upstream error.
@@ -370,8 +544,15 @@ class UsageLedger:
         since_ms=None,
         request_id=None,
         health=False,
+        windows=False,
+        reset_at=None,
     ):
-        """Return a consistent snapshot. Pass the host's local midnight for a VM."""
+        """Return a consistent snapshot. since_ms controls only today's totals.
+
+        Opt in to the seven-day subscription (or rolling) and rolling 30-day
+        windows with a cached weekly reset in seconds. A zero recent limit
+        skips grouping by model as well as reading individual receipts.
+        """
         if type(limit) is not int or not 0 <= limit <= 1000:
             raise ValueError("Expected a limit between 0 and 1000")
         start = _midnight() if since_ms is None else _ms(since_ms)
@@ -401,6 +582,8 @@ class UsageLedger:
                 }
                 if health:
                     result["health_24h"] = self._health(scope, params)
+                if windows:
+                    result["windows"] = self._windows(scope, params, reset_at, limit > 0)
                 return result
             finally:
                 self._db.rollback()

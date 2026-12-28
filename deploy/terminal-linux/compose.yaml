@@ -21,7 +21,7 @@ services:
         max-size: "5m"
         max-file: "2"
   gateway:
-    image: ghcr.io/dofastted/vm2api:v2.0.238
+    image: orbit-control:2.0.283
     pull_policy: never
     container_name: vm2api-orbit
     init: true
@@ -41,16 +41,36 @@ services:
       KIN_CODEX_KERNEL_BIN: ""
     volumes:
       - ./config/worker:/run/cc-private:ro
-      - ./release/bin/kin-gateway:/opt/vm2api/bin/kin-gateway:ro
+      - type: bind
+        source: ./release/bin/kin-gateway
+        target: /opt/vm2api/bin/kin-gateway
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./release/bin/kin-codex-kernel
         target: /opt/vm2api/bin/kin-codex-kernel
         read_only: true
         bind:
           create_host_path: false
-      - ./release/VERSION:/opt/vm2api/VERSION:ro
-      - ./release/migrations:/opt/vm2api/migrations:ro
-      - ./release/web/dist:/opt/vm2api/web/dist:ro
+      - type: bind
+        source: ./release/VERSION
+        target: /opt/vm2api/VERSION
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./release/migrations
+        target: /opt/vm2api/migrations
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./release/web/dist
+        target: /opt/vm2api/web/dist
+        read_only: true
+        bind:
+          create_host_path: false
       - ./state/data:/opt/vm2api/data
       - ./state/store:/opt/vm2api/store
       - ./state/vms:/opt/vm2api/vms

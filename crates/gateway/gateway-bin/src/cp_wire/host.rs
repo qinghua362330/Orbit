@@ -715,8 +715,9 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         vm2_hostports::desktop::DesktopConfig::from_env(&senv, |k| env.get(k).map(str::to_owned)),
     ));
     let egress_exec = crate::cp_wire::egress::host_executor(env, &root, plane.engine.clone());
-    let (egress_bin, egress_go) = crate::cp_wire::egress::resolve_egress_bin(env, &root, true);
+    let egress_bin = crate::cp_wire::egress::resolve_egress_bin(env, &root, true);
     let persist_store = plane.vm_store.clone();
+    let pool_config = crate::cp_wire::slots::pool_config_fn(plane.proxies.clone());
     let node_boot = Arc::new(vm2_hostports::node_boot::HostNodeBootEnv {
         env: senv.clone(),
         project_root: root.clone(),
@@ -727,9 +728,11 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         remote_grant: Some(remote_grant.clone() as vm2_hostports::node_boot::RemoteGrantFn),
         node_kvm,
         egress_bin,
-        egress_go,
         pool_config: None,
-        ipv6: false,
+        ipv6: Arc::new(move || {
+            let config = pool_config();
+            Box::pin(async move { crate::cp_wire::egress::ipv6_enabled(config.await.as_ref()) })
+        }),
         allow_tcg: plane.allow_tcg,
         persist_machine: Arc::new(move |id: &str, machine: &Value| {
             let m = from_serde(machine);

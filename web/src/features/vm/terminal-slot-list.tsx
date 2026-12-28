@@ -7,6 +7,8 @@ import {
 } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
+import { linuxTerminals } from '@/lib/deployment'
+import { sessionEpoch } from '@/lib/session'
 import {
   Dialog,
   DialogContent,
@@ -25,22 +27,30 @@ import {
   type Lifecycle,
   type TerminalCommand,
 } from './terminal-commands'
+import { useTerminalDay } from './terminal-day'
 import { terminalManagement, type ManagementField } from './terminal-management'
 import { TerminalManagementDialog } from './terminal-management-dialog'
+import { TerminalProxyDialog } from './terminal-proxy-dialog'
 import { probeTerminalQuota, quotaKey, canCheckQuota } from './terminal-quota'
 import { useTerminalReadings } from './terminal-readings'
+import { TerminalRecoveryDialog } from './terminal-recovery'
 import {
   TerminalSlotDetails,
   type TerminalSection,
 } from './terminal-slot-details'
 import { TerminalSlotForm } from './terminal-slot-form'
-import { terminalListKey, type TerminalSlot } from './terminal-slots'
+import {
+  terminalListKey,
+  terminalTrashKey,
+  type TerminalSlot,
+} from './terminal-slots'
 import { subscriptionKey } from './terminal-subscription'
 import { terminalSummaryOptions } from './terminal-summary'
 import { policyKey } from './terminal-telemetry'
 import { terminalVm, terminalSelectionId } from './terminal-vm'
+import { checkTerminalWriter } from './terminal-write'
 import { batchConfirmPhrase, matchesBatchConfirmPhrase } from './vm-batch-model'
-import { useCloseGuard } from './vm-write-guard'
+import { useCloseGuard, useWriteBusy } from './vm-write-guard'
 
 type Operation = {
   action: Lifecycle
@@ -61,7 +71,12 @@ export function useTerminalInventory(
 ) {
   const client = useQueryClient()
   const [detail, show] = useState<Detail>()
+  const [proxy, configureProxy] = useState<TerminalSlot>()
   const [operation, confirm] = useState<Operation>()
+  const [repair, diagnose] = useState<{
+    slot: TerminalSlot
+    focusCheck: boolean
+  }>()
   const [note, edit] = useState<{
     slot: TerminalSlot
     field: ManagementField
@@ -81,7 +96,7 @@ export function useTerminalInventory(
         : new Set(ids)
     )
   }, [])
-  const since = new Date().setHours(0, 0, 0, 0)
+  const since = useTerminalDay()
   const data = useQueries({
     queries: (terminals ?? []).map((slot) =>
       terminalSummaryOptions(
@@ -93,7 +108,21 @@ export function useTerminalInventory(
     // Unlike the usage drawer, these compact health bars have no stale-data
     // warning. Suppress a failed snapshot until its next successful read.
     combine: (results) =>
-      results.map((r) => (r.isError || r.isPaused ? undefined : r.data)),
+      results.map((r) => ({
+        usage: r.isError || r.isPaused ? undefined : r.data,
+        // Keep only the previous switch for a read-only warning. Never
+        // redisplay stale counters or make a failed poll actionable.
+        previousDispatch:
+          (r.isError || r.isPaused) && !r.data?.snapshot_ms
+            ? r.data?.dispatch
+            : undefined,
+        state:
+          r.isError || r.isPaused
+            ? ('unavailable' as const)
+            : r.isPending
+              ? ('loading' as const)
+              : undefined,
+      })),
   })
   // Search and distribution must also see slots outside the current page.
   // The drawer observes the same query when open, including on direct links.
@@ -105,7 +134,14 @@ export function useTerminalInventory(
     if (!terminals?.length) return regular
     return [
       ...terminals.map((slot, i) =>
-        terminalVm(slot, data[i], readings[i].quota, readings[i].subscription)
+        terminalVm(
+          slot,
+          data[i].usage,
+          readings[i].quota,
+          readings[i].subscription,
+          data[i].state,
+          data[i].previousDispatch
+        )
       ),
       ...regular,
     ]
@@ -115,6 +151,11 @@ export function useTerminalInventory(
       const slot = targets[0]
       if (!slot) return
       switch (action) {
+        case 'service':
+        case 'recover':
+          if (targets.length === 1)
+            diagnose({ slot, focusCheck: action === 'recover' })
+          return
         case 'supplier':
         case 'expiry':
           if (targets.length === 1 && terminalManagement(slot))
@@ -127,20 +168,21 @@ export function useTerminalInventory(
           })
           show({ slot, section: 'usage', login: false })
           return
+        case 'proxy':
+          if (
+            targets.length === 1 &&
+            (slot.platform === 'docker' || slot.platform === 'kvm')
+          )
+            configureProxy(slot)
+          return
         case 'telemetry':
         case 'api':
         case 'terminal':
         case 'usage':
         case 'login':
-        case 'proxy':
           show({
             slot,
-            section:
-              action === 'proxy'
-                ? 'usage'
-                : action === 'login'
-                  ? 'terminal'
-                  : action,
+            section: action === 'login' ? 'terminal' : action,
             login: action === 'login',
           })
           return
@@ -165,6 +207,13 @@ export function useTerminalInventory(
             close={() => show(undefined)}
           />
         ) : null}
+        {proxy ? (
+          <TerminalProxyDialog
+            slot={proxy}
+            slots={terminals}
+            close={() => configureProxy(undefined)}
+          />
+        ) : null}
         {note && terminals ? (
           <TerminalManagementDialog
             key={note.slot.id + '-' + note.field}
@@ -172,6 +221,16 @@ export function useTerminalInventory(
             field={note.field}
             current={terminals.find((t) => sameTerminal(t, note.slot))}
             close={() => edit(undefined)}
+          />
+        ) : null}
+        {repair ? (
+          <TerminalRecoveryDialog
+            key={JSON.stringify(subscriptionKey(repair.slot))}
+            slot={repair.slot}
+            current={terminals?.find((s) => sameTerminal(s, repair.slot))}
+            command={act}
+            close={() => diagnose(undefined)}
+            focusCheck={repair.focusCheck}
           />
         ) : null}
         {operation ? (
@@ -190,8 +249,9 @@ const copy: Record<Lifecycle, string> = {
   stop: '停止后保留登录状态、数据和用量记录。等待工具结果的会话会中断，请先核对执行结果。',
   restart:
     '将先停止，再从原槽位启动。等待工具结果的会话会中断，请先核对执行结果。',
-  delete:
-    '槽位将从列表移除，API 无法再调用。磁盘数据和已分配的 API Key 会保留。恢复需管理员在节点上手动操作，面板回收站不显示这些槽位。',
+  delete: linuxTerminals
+    ? '移入回收站后，API 无法再调用。保留原磁盘和 API Key 绑定。原节点、磁盘、代理和 Key 归属通过核对后，可从终端槽回收站恢复为停机状态。'
+    : '槽位将从列表移除，API 无法再调用。磁盘数据和已分配的 API Key 会保留。恢复需管理员在节点上手动操作，面板回收站不显示这些槽位。',
 }
 
 function ActionDialog({
@@ -202,6 +262,7 @@ function ActionDialog({
   close: () => void
 }) {
   const { action, slots, done } = operation
+  const [epoch] = useState(sessionEpoch)
   const [confirmInput, setConfirmInput] = useState('')
   const phrase =
     action === 'delete' && done
@@ -209,11 +270,13 @@ function ActionDialog({
       : null
   const confirmed =
     !phrase || matchesBatchConfirmPhrase('delete', slots.length, confirmInput)
+  const writing = useWriteBusy()
   const guard = useCloseGuard((open) => {
     if (!open) close()
   })
   const client = useQueryClient()
   const write = useMutation({
+    networkMode: 'always',
     meta: { vmWrite: true },
     retry: false,
     gcTime: 0,
@@ -222,7 +285,9 @@ function ActionDialog({
       const failures: string[] = []
       for (const slot of slots) {
         try {
-          await runTerminalAction(slot, action)
+          await runTerminalAction(slot, action, () =>
+            checkTerminalWriter(epoch, client)
+          )
           // Discard cached settings on restart and before a deleted ID is reused.
           if (slot.mode === 'native') {
             client.removeQueries({ queryKey: quotaKey(slot) })
@@ -239,10 +304,15 @@ function ActionDialog({
       return { ok, failures }
     },
     onSuccess: ({ ok, failures }) => {
+      if (epoch !== sessionEpoch()) return
       done?.(ok)
       if (failures.length) toast.error(failures.join('；'))
       else if (action === 'delete')
-        toast.success(`已移除 ${ok.length} 台槽位，磁盘数据和 API Key 已保留`)
+        toast.success(
+          linuxTerminals
+            ? `${ok.length} 台槽位已移入回收站，磁盘数据和 API Key 已保留`
+            : `已移除 ${ok.length} 台槽位，磁盘数据和 API Key 已保留`
+        )
       else
         toast.success(
           '已提交' + ok.length + ' 台槽位的' + lifecycle[action] + '请求'
@@ -251,10 +321,16 @@ function ActionDialog({
     },
     onSettled: () => {
       void client.invalidateQueries({ queryKey: terminalListKey })
-      if (action === 'delete')
+      if (action === 'delete') {
+        if (linuxTerminals)
+          void client.invalidateQueries({
+            queryKey: terminalTrashKey,
+            refetchType: 'none',
+          })
         void client.invalidateQueries({
           queryKey: apiKeysQueryOptions().queryKey,
         })
+      }
     },
   })
   const single = slots.length === 1 ? slots[0] : null
@@ -279,7 +355,9 @@ function ActionDialog({
       onOpenChange={guard}
       title={
         action === 'delete'
-          ? '从列表移除 ' + target + '？'
+          ? linuxTerminals
+            ? '将 ' + target + ' 移入回收站？'
+            : '从列表移除 ' + target + '？'
           : lifecycle[action] + ' ' + target + '？'
       }
       desc={
@@ -291,7 +369,9 @@ function ActionDialog({
         </>
       }
       confirmText={
-        action === 'delete' ? '确认移除' : '确认' + lifecycle[action]
+        action === 'delete' && !linuxTerminals
+          ? '确认移除'
+          : '确认' + lifecycle[action]
       }
       destructive={action === 'delete'}
       isLoading={write.isPending}
@@ -299,7 +379,8 @@ function ActionDialog({
         !confirmed || write.isPending || slots.some((s) => !canRun(s, action))
       }
       handleConfirm={() => {
-        if (confirmed && !write.isPending) write.mutate()
+        if (confirmed && !write.isPending && !writing(lifecycle[action]))
+          write.mutate()
       }}
     >
       {phrase ? (

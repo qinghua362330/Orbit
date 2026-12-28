@@ -27,6 +27,7 @@ import {
   useTerminalWrite,
   type TerminalSlot,
 } from './terminal-slots'
+import { useWriteBusy } from './vm-write-guard'
 
 type Egress = {
   binding: 'current' | 'changed' | 'unavailable' | 'local' | 'unbound'
@@ -35,7 +36,7 @@ type Egress = {
 
 // Keep the public enum pair only. A successful check can still describe the
 // previous binding, so the binding comparison always takes precedence.
-function parseEgress(value: unknown): Egress | null {
+export function parseEgress(value: unknown): Egress | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const { binding, check } = value as Partial<Egress>
   if (
@@ -51,7 +52,7 @@ function parseEgress(value: unknown): Egress | null {
   return { binding, check }
 }
 
-function egressLabel(vm: TerminalSlot, data?: Egress | null) {
+export function egressLabel(vm: TerminalSlot, data?: Egress | null) {
   if (!data) return '出口状态未知'
   if (data.binding === 'changed')
     return vm.state === 'stopped'
@@ -78,7 +79,7 @@ function egressLabel(vm: TerminalSlot, data?: Egress | null) {
   return label + ' · ' + check
 }
 
-function egressKey(id: string) {
+export function egressKey(id: string) {
   return ['panel', 'terminal-egress', id] as const
 }
 
@@ -189,6 +190,10 @@ function ProxySummary({ vm, admin }: { vm: TerminalSlot; admin?: boolean }) {
       {admin ? <EgressStatus vm={vm} /> : null}
       {vm.state !== 'stopped' ? (
         <span className='text-muted-foreground'>停止槽位后可换绑</span>
+      ) : admin && vm.active !== 0 ? (
+        <span className='text-muted-foreground'>
+          仍有活动连接，请先结束会话再换绑
+        </span>
       ) : null}
     </div>
   )
@@ -200,6 +205,7 @@ const HIDDEN = ':hidden'
 
 function ProxyEditor({ vm }: { vm: TerminalSlot }) {
   const client = useQueryClient()
+  const writing = useWriteBusy()
   const exit = useCreateExit(vm.node_id ?? '')
   const id = terminalProxyId(vm.proxy_id)
   const initial =
@@ -259,7 +265,8 @@ function ProxyEditor({ vm }: { vm: TerminalSlot }) {
     },
     (slot) => {
       void client.resetQueries({ queryKey: egressKey(slot.id) })
-    }
+    },
+    { action: 'proxy', slot: vm, proxy: choice === UNBOUND ? null : choice }
   )
   return (
     <section className='space-y-2 rounded-lg border p-3'>
@@ -310,13 +317,17 @@ function ProxyEditor({ vm }: { vm: TerminalSlot }) {
           type='button'
           size='sm'
           disabled={write.isPending || !valid}
-          onClick={() => write.mutate()}
+          onClick={() => {
+            if (!writing('换绑出口')) write.mutate()
+          }}
         >
-          {syncing
-            ? '同步出口'
-            : vm.proxy_id && choice === UNBOUND
-              ? '解绑'
-              : '换绑'}
+          {write.isPending
+            ? '正在提交…'
+            : syncing
+              ? '同步出口'
+              : vm.proxy_id && choice === UNBOUND
+                ? '解绑'
+                : '换绑'}
         </Button>
         {choice !== initial ? (
           <Button

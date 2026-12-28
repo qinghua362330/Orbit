@@ -1,10 +1,5 @@
 //! Native Rust Integration API (`/api/integration/v1/*`, strict allowlist).
 //!
-//! 1:1 port of:
-//! - `src/lib/admin/integration-routes.mjs`
-//! - `src/lib/admin/integration-tokens.mjs`
-//! - `src/lib/afo/integration-ext.mjs`
-//!
 //! All routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
 //! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
 //! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
@@ -105,8 +100,6 @@ const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_db_id",
     "computer_spec_id",
     "node_id",
-    "machine_profile_mode",
-    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -481,7 +474,7 @@ fn json_response(
 }
 
 // ---------------------------------------------------------------------------
-// Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
+// Sanitization & Projection Helpers
 
 fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
@@ -817,9 +810,21 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
+    // Published shape. `requests` and `errors` are the usage-log totals (null when they could not
+    // be read); the other counters have no source and stay at their constant.
+    let total = |k: &str| {
+        obj.get("billing")
+            .and_then(|b| b.get("total"))
+            .and_then(|t| t.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     out.insert(
         "gateway_stats".into(),
-        obj.get("gateway_stats").cloned().unwrap_or(Value::Null),
+        json!({
+            "requests": total("requests"), "passthrough": 0, "convert": 0, "rewrite": 0,
+            "stream": 0, "errors": total("errors"), "by_route": {},
+        }),
     );
     Value::Object(out)
 }
@@ -832,6 +837,7 @@ fn project_proxy_pool(raw: &Value) -> Value {
     if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
         cfg.remove("dns_primary");
         cfg.remove("dns_disable_svcb_https");
+        cfg.remove("degraded_pool_ids");
         out.insert("config".into(), Value::Object(cfg));
     }
     Value::Object(out)
@@ -1328,6 +1334,10 @@ enum MatchedRoute {
         sanitizer: Option<BodySanitizer>,
         projector: Option<ResponseProjector>,
     },
+    DelegateAnyScope {
+        any_of_scopes: &'static [&'static str],
+        panel_path: String,
+    },
 }
 
 fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
@@ -1339,7 +1349,7 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
         return Some(MatchedRoute::Ping);
     }
 
-    // 1. Overview / Dashboard
+    // 1. Overview / Dashboard & read-only Analytics
     if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
         return Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
@@ -1348,6 +1358,12 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             unwrap_item: false,
             sanitizer: None,
             projector: Some(ResponseProjector::Overview),
+        });
+    }
+    if *method == HttpMethod::GET && sub == "/analytics/pool-mortality" {
+        return Some(MatchedRoute::DelegateAnyScope {
+            any_of_scopes: &["overview:read", "analytics:read"],
+            panel_path: "/api/panel/analytics/pool-mortality".to_owned(),
         });
     }
 
@@ -3196,7 +3212,7 @@ impl IntegrationRuntime {
             })
             .unwrap_or_default();
 
-        // Rate-limited `last_used_at` touch (60s window, matching `integration-tokens.mjs:572-579`).
+        // Rate-limited `last_used_at` touch (60s window).
         let should_touch = {
             let mut touches = self.last_touch_ms.lock();
             let prev = touches.get(&token_id).copied().unwrap_or(0);
@@ -3538,6 +3554,41 @@ impl IntegrationRuntime {
                     self.public_base_url.as_deref(),
                 )
             }
+            MatchedRoute::DelegateAnyScope {
+                any_of_scopes,
+                panel_path,
+            } => {
+                if !any_of_scopes.iter().any(|scope| token.has_scope(scope)) {
+                    let mut extra = Map::new();
+                    extra.insert("required_any_scope".into(), json!(any_of_scopes));
+                    return err_response(
+                        StatusCode::FORBIDDEN,
+                        "scope_denied",
+                        &format!(
+                            "Integration token lacks any required scope ({})",
+                            any_of_scopes.join(" | ")
+                        ),
+                        Some(extra),
+                        &req_headers,
+                        self.public_base_url.as_deref(),
+                    );
+                }
+                let (status, body) = self
+                    .run_delegated(
+                        &method,
+                        &panel_path,
+                        query.as_deref(),
+                        host_header.as_deref(),
+                        req_headers.get(header::IF_MATCH),
+                        &token.id,
+                        token.permissions(),
+                        Bytes::new(),
+                        None,
+                        false,
+                    )
+                    .await;
+                json_response(status, &body, &req_headers, self.public_base_url.as_deref())
+            }
             MatchedRoute::Delegate {
                 scopes,
                 panel_path,
@@ -3673,7 +3724,19 @@ impl IntegrationRuntime {
                     let next_val = match sanitizer {
                         None => parsed,
                         Some(BodySanitizer::VmCreate) => {
-                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                            let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
+                            if let Some(obj) = picked.as_object_mut() {
+                                if let Some(coerced) = obj
+                                    .get("computer_os")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| {
+                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                    })
+                                {
+                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                }
+                            }
+                            picked
                         }
                         Some(BodySanitizer::VmPatch) => {
                             pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)
@@ -4180,7 +4243,6 @@ mod contract_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
-    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
     use super::*;
 
     fn golden() -> Value {
@@ -4553,7 +4615,8 @@ pub(super) mod tests {
                     "unavailable_reasons": ["ban_suspected"],
                     "lifecycle": { "state": "quarantined", "since": "2026-01-01T00:00:00Z", "reason": "manual", "extra": "ignored" }
                 }],
-                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
+                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 },
+                "billing": { "total": { "requests": 12, "errors": 2 } }
             }),
             &json!({ "backend_mode": "standard" }),
         );
@@ -4568,6 +4631,23 @@ pub(super) mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+        assert_eq!(out["gateway_stats"]["requests"], json!(12));
+        assert_eq!(out["gateway_stats"]["errors"], json!(2));
+        for key in ["passthrough", "convert", "rewrite", "stream", "by_route"] {
+            assert!(out["gateway_stats"].get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn proxy_pool_projection_hides_the_degraded_pool_list() {
+        let out = project_proxy_pool(&json!({
+            "proxies": [{ "id": "px-a" }],
+            "config": { "bind_limit": 5, "degraded_pool_ids": ["px-a"] }
+        }));
+        assert_eq!(
+            out,
+            json!({ "proxies": [{ "id": "px-a" }], "config": { "bind_limit": 5 } })
+        );
     }
 
     #[test]

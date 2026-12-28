@@ -1,5 +1,6 @@
 //! One schema for migration, partial panel updates and the runtime adapters. Legacy
 //! fields are retained on disk for rollback, never as overrides of a vendor policy.
+use super::capacity::session_limit_max;
 use super::normalize::{canonical_strategy_token, max_accounts_per_request, normalize_redaction};
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ pub fn scheduler<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
 pub const PROBE_FIELDS: &[&str] = &[
     "cache_default",
     "match",
+    "block",
     "cache_models",
     "cache_model",
     "intercept_unofficial",
@@ -355,16 +357,15 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .or_else(|| number(&pool["sticky_wait_timeout_ms"]))
         .unwrap_or(5000)
         .min(30000);
-    let overflow = match pool["session_overflow_policy"].as_str() {
-        Some(v @ ("wait_then_spill" | "spill_immediately" | "strict")) => v,
-        _ if busy > 0 => "wait_then_spill",
-        _ => "spill_immediately",
-    };
+    let overflow = pool["session_overflow_policy"]
+        .as_str()
+        .filter(|v| matches!(*v, "wait_then_spill" | "spill_immediately" | "strict"))
+        .unwrap_or("wait_then_spill");
     let enabled = sticky["enabled"] != false;
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);
     let session_ttl = number(&sticky["session_ttl_seconds"])
         .or_else(|| number(&sticky["ttl_seconds"]))
-        .unwrap_or(86400)
+        .unwrap_or(if vendor == "openai" { 3600 } else { 86400 })
         .clamp(60, 604800);
     let positive = |key: &str, default| number(&fail[key]).filter(|&n| n > 0).unwrap_or(default);
     let deadline = positive("total_retry_deadline_ms", 120000);
@@ -391,7 +392,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         "strategy": strategy, "reset_priority": pool["reset_priority"] != false,
         "queue_timeout_ms":queue_wait.clamp(if google {100} else {0},600000),
         "queue_max":queue_max,
-        "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=20).contains(n)),
+        "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=session_limit_max(vendor)).contains(n)),
         "credential_health": if matches!(credential.as_str(),"off"|"shadow") { credential.as_str() } else {"enforce"},
         "max_account_switches":switches,
         "max_accounts_per_request":max_accounts_per_request(doc.get("failover")) as u64,
@@ -419,8 +420,9 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         "gate_derived_sessions":local["gate_derived_sessions"] == true,
     });
     if vendor != "anthropic" {
-        scheduler["max_subagents_per_session"] =
-            json!(number(&pool["max_subagents_per_session"]).filter(|&n| n <= 20));
+        scheduler["max_subagents_per_session"] = json!(
+            number(&pool["max_subagents_per_session"]).filter(|&n| n <= session_limit_max(vendor))
+        );
     }
     if !google {
         scheduler["keep_session_home"] = json!(fail["keep_session_home"] == true);
@@ -450,7 +452,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
                     .or_else(|| doc["compatibility"]["eager_tool_streaming"].as_bool())
                     .unwrap_or(true)
             );
-            scheduler["signature_repair"] = json!(fail["signature_repair"] == true);
+            scheduler["signature_repair"] = json!(fail["signature_repair"] != false);
             scheduler["fable_requires_max"] = json!(pool["fable_requires_max"] != false);
             scheduler["fable_7d_gate"] = json!(pool["fable_7d_gate"] == true);
             session["reject_foreign_session"] =
@@ -519,6 +521,14 @@ pub fn migrate(doc: &mut Value) -> Result<bool, String> {
     if doc.get("vendors").is_some() {
         // Earlier previews copied this pool setting into each policy.
         let mut changed = false;
+        if let Some(session) = doc
+            .pointer_mut("/vendors/openai/session")
+            .and_then(Value::as_object_mut)
+            && !session.contains_key("session_ttl_seconds")
+        {
+            session.insert("session_ttl_seconds".into(), json!(3600));
+            changed = true;
+        }
         for path in [
             "/vendors/anthropic/scheduler",
             "/vendors/openai/scheduler",
@@ -569,8 +579,8 @@ fn valid_field(vendor: &str, key: &str, value: &Value) -> bool {
         "queue_max" if google => integer(0, 64),
         "queue_max" => integer(1, 999),
         "queue_timeout_ms" => integer(if google { 100 } else { 0 }, 600000),
-        "max_primary_sessions" => value.is_null() || integer(1, 20),
-        "max_subagents_per_session" => value.is_null() || integer(0, 20),
+        "max_primary_sessions" => value.is_null() || integer(1, session_limit_max(vendor)),
+        "max_subagents_per_session" => value.is_null() || integer(0, session_limit_max(vendor)),
         "account_max_concurrency" => value.is_null() || integer(1, 1024),
         "max_account_switches" => integer(0, 20),
         "max_accounts_per_request" => integer(1, 16),
@@ -643,7 +653,17 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
                 if block != "redaction" && !valid_field(vendor, key, value) {
                     return Err(format!("invalid {path}.{key}"));
                 }
-                target[key] = value.clone();
+                // A partial PATCH of one detector must not reset its siblings to
+                // their defaults. Retain explicit null/empty-object reset semantics.
+                if block == "redaction"
+                    && key == "kinds"
+                    && let Some(changes) = value.as_object().filter(|m| !m.is_empty())
+                    && let Some(kinds) = target[key].as_object_mut()
+                {
+                    kinds.extend(changes.clone());
+                } else {
+                    target[key] = value.clone();
+                }
             }
             if block == "redaction" {
                 *target = normalize_redaction(Some(target)).map_err(|e| format!("{path}: {e}"))?;
@@ -657,4 +677,50 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
         }
     }
     Ok(next)
+}
+
+#[test]
+fn redaction_patch_isolates_vendor_and_detector() {
+    let mut doc = json!({});
+    migrate(&mut doc).unwrap();
+    for vendor in NAMES {
+        let mut policies = doc["vendors"].clone();
+        let baseline = policies.clone();
+        for on in [true, false, true] {
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "enabled": on, "kinds": {"ssn": false, "ip": on}
+                }}}),
+            )
+            .unwrap();
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "kinds": {"home": on}
+                }}}),
+            )
+            .unwrap();
+            let snapshot = json!({"vendors": policies});
+            for other in NAMES {
+                let projected = project(&snapshot, other);
+                if other == vendor {
+                    assert_eq!(projected["redaction"]["enabled"], on);
+                    assert_eq!(
+                        projected["redaction"]["kinds"],
+                        json!({"ssn":false,"ip":on,"home":on})
+                    );
+                } else {
+                    assert_eq!(projected["redaction"], baseline[other]["redaction"]);
+                }
+            }
+        }
+        assert!(
+            merge(
+                &policies,
+                &json!({(vendor): {"redaction": {"kinds": {"ip": 1}}}})
+            )
+            .is_err()
+        );
+    }
 }

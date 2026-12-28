@@ -5,6 +5,7 @@ import stat
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -90,8 +91,9 @@ class SnapshotTest(unittest.TestCase):
                 )
 
     def test_one_bounded_overview_request(self):
-        with patch("offline.HTTPConnection") as connection, patch(
-            "offline.midnight", return_value=100
+        with (
+            patch("offline.HTTPConnection") as connection,
+            patch("offline.midnight", return_value=100),
         ):
             conn = connection.return_value
             response = conn.getresponse.return_value.__enter__.return_value
@@ -110,6 +112,63 @@ class SnapshotTest(unittest.TestCase):
             response.read.return_value = b" " * (offline.MAX_REPORT_BYTES + 1)
             with self.assertRaisesRegex(ValueError, "Oversized"):
                 offline.capture(12345, "fixture")
+
+    def test_shanghai_day_rolls_at_1600_utc_even_on_new_year(self):
+        boundary = (
+            int(datetime.fromisoformat("2027-01-01T00:00:00+08:00").timestamp()) * 1000
+        )
+        for offset, expected in [
+            (-1, -86_400_000),
+            (0, 0),
+            (1, 0),
+            (86_400_000, 86_400_000),
+        ]:
+            with self.subTest(offset=offset):
+                self.assertEqual(
+                    offline.midnight(boundary + offset), boundary + expected
+                )
+        for now, expected in [(boundary - 1, 1), (boundary, 0), (boundary + 1, 0)]:
+            with (
+                self.subTest(now=now),
+                patch("offline.time.time", return_value=now / 1000),
+            ):
+                restored = offline.restore({**self.record, "snapshot_ms": boundary - 1})
+                self.assertEqual(restored["today"]["requests"], expected)
+                self.assertEqual(restored["totals"]["requests"], 1)
+                self.assertEqual(len(restored["recent"]), 1)
+
+    def test_capture_crossing_shanghai_midnight_keeps_the_requested_day(self):
+        boundary = int(datetime.fromisoformat("2026-12-28T16:00:00+00:00").timestamp())
+        with (
+            patch("offline.HTTPConnection") as connection,
+            patch("offline.time.time", return_value=boundary - 1) as clock,
+        ):
+            conn = connection.return_value
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 200
+
+            def finish(_limit):
+                clock.return_value = boundary + 1
+                return json.dumps(self.record).encode()
+
+            response.read.side_effect = finish
+            saved = offline.capture(12345, "fixture")
+            conn.request.assert_called_once_with(
+                "GET",
+                f"/v1/overview?limit=200&since_ms={(boundary - 86_400) * 1000}",
+                headers={"x-api-key": "fixture"},
+            )
+            self.assertEqual(saved["snapshot_ms"], (boundary - 1) * 1000)
+            self.assertEqual(offline.restore(saved)["today"]["requests"], 0)
+            self.assertEqual(offline.restore(saved)["totals"]["requests"], 1)
+            conn.request.reset_mock()
+            new = offline.capture_response(conn, "fixture")
+            self.assertEqual(offline.restore(new)["today"]["requests"], 1)
+            conn.request.assert_called_once_with(
+                "GET",
+                f"/v1/overview?limit=200&since_ms={boundary * 1000}",
+                headers={"x-api-key": "fixture"},
+            )
 
     def test_old_disabled_and_invalid_history_keep_usage(self):
         old = self.record.copy()
@@ -139,6 +198,142 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(self.record["history"]["waiting_tool"], 2)
         self.assertEqual(offline.restore(report)["history"], report["history"])
         self.assertNotIn("secret-", json.dumps(report))
+
+    def test_windows_keep_only_real_ledger_counts_and_model_groups(self):
+        # The existing row predates reported_model. Nine named rows must keep
+        # both the unknown bucket and the tail outside the top eight.
+        for i in range(9):
+            self.ledger.record(
+                owner="fixture",
+                session="a" * 36,
+                model="sonnet",
+                route="/v1/messages",
+                request_id=f"req_{i:032x}",
+                usage={
+                    "input_tokens": i + 1,
+                    "reported_model": f"claude-fixture-{i}[1m]",
+                },
+                first_ms=1,
+                elapsed_ms=2,
+                reused=False,
+                status="ok",
+            )
+        windows = self.ledger.report(
+            "fixture", 200, windows=True, reset_at=self.now / 1000 + 3600
+        )["windows"]
+        self.assertEqual(windows["week"]["basis"], "subscription")
+        self.assertEqual(windows["month"]["basis"], "rolling_30d")
+        self.assertEqual(windows["week"]["unknown_usage"], 9)
+        self.assertEqual(
+            [row["kind"] for row in windows["week"]["models"]],
+            ["reported"] * 8 + ["unreported", "other"],
+        )
+        extra = {
+            "windows": {
+                **windows,
+                "extra": "secret-ignored",
+                "week": {
+                    **windows["week"],
+                    "user": "secret-user",
+                    "models": [
+                        {**row, "owner": "secret-owner", "key": self.m.spec["key"]}
+                        for row in windows["week"]["models"]
+                    ],
+                },
+            },
+            "process_pool": {"private": "secret-pool"},
+            "seats": {"occupied": 1},
+            "dispatch": {"enabled": True},
+        }
+        saved = offline.clean({**self.record, **extra})
+        self.assertEqual(saved["windows"], windows)
+        self.assertTrue({"seats", "dispatch", "process_pool"}.isdisjoint(saved))
+        self.assertNotIn("secret-", json.dumps(saved))
+        self.assertNotIn(self.m.spec["key"], json.dumps(saved))
+        with patch("offline.midnight", return_value=self.now + 1):
+            restored = offline.restore(saved)
+        self.assertEqual(restored["today"]["requests"], 0)
+        self.assertEqual(restored["windows"], windows)
+        self.assertEqual(restored["snapshot_ms"], self.now)
+
+    def test_partial_window_compatibility_and_invalid_counts(self):
+        self.assertNotIn("windows", offline.restore(self.record))
+        windows = self.ledger.report("fixture", 0, windows=True)["windows"]
+        self.assertEqual(windows["week"]["basis"], "rolling_7d")
+        self.assertNotIn("models", windows["week"])
+        self.assertEqual(
+            offline.clean({**self.record, "windows": windows})["windows"], windows
+        )
+        for value in (None, [], {}, True, "secret-text"):
+            self.assertNotIn(
+                "windows", offline.clean({**self.record, "windows": value})
+            )
+        bad = [
+            {"basis": "rolling_30d"},
+            {"basis": {}},
+            {"since_ms": 2**53},
+            {"since_ms": False},
+            {"requests": 0},
+            {"unknown_usage": 2},
+            {"total_tokens": 999},
+        ]
+        bad.extend(
+            {key: value}
+            for key in offline.WINDOW_COUNTS
+            for value in (True, -1, 1.5, 2**53, "secret-value", None, [])
+        )
+        for change in bad:
+            with self.subTest(change=change):
+                raw = {**windows, "week": {**windows["week"], **change}}
+                saved = offline.restore({**self.record, "windows": raw})
+                self.assertEqual(saved["windows"], {"month": windows["month"]})
+                self.assertEqual(saved["totals"]["requests"], 1)
+
+    def test_bad_model_group_never_hides_valid_window_or_leaks_raw_data(self):
+        window = self.ledger.report("fixture", 200, windows=True)["windows"]["week"]
+        model = window["models"][0]
+        summary = {k: v for k, v in window.items() if k != "models"}
+        for models in (
+            None,
+            "secret-text",
+            [],
+            [None],
+            [model] * 11,
+            [{**model, "reported_model": "secret-field"}],
+            [
+                {
+                    **model,
+                    "kind": "reported",
+                    "reported_model": "claude-id\nsecret-field",
+                }
+            ],
+            [{**model, "kind": "reported", "reported_model": "claude-" + "a" * 97}],
+            [{**model, "kind": "secret-kind"}],
+            [{**model, "requests": 2}],
+            [{**model, "unknown_usage": 1}],
+            [{**model, "input_tokens": 3, "output_tokens": 3}],
+        ):
+            with self.subTest(models=models):
+                saved = offline.clean(
+                    {
+                        **self.record,
+                        "windows": {"week": {**summary, "models": models}},
+                    }
+                )
+                self.assertEqual(saved["windows"], {"week": summary})
+                self.assertNotIn("secret-", json.dumps(saved))
+        named = [
+            {**model, "kind": "reported", "reported_model": f"claude-{i}"}
+            for i in range(9)
+        ]
+        for groups in (named, [model, model], [named[0], named[0]]):
+            invalid = {
+                **summary,
+                **{key: len(groups) * model[key] for key in offline.WINDOW_COUNTS},
+                "models": groups,
+            }
+            saved = offline.clean({**self.record, "windows": {"week": invalid}})
+            self.assertNotIn("models", saved["windows"]["week"])
 
     def test_private_snapshot_on_stop_and_reload(self):
         self.m.state = "ready"

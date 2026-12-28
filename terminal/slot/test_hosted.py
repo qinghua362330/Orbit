@@ -124,6 +124,89 @@ class HostedCLI(unittest.TestCase):
     def setUp(self):
         self.mock.received.clear()
 
+    def test_programmatic_call_is_bound_to_its_hosted_invocation_and_container(self):
+        tool_id = "srvtoolu_program"
+        caller = {"type": "code_execution_20260120", "tool_id": tool_id}
+        program = {
+            "name": "code_execution",
+            "type": "server_tool_use",
+            "id": tool_id,
+            "input": {"code": "fixture"},
+        }
+        invoke = {
+            "name": "mcp__slot__lookup",
+            "type": "tool_use",
+            "id": "toolu_test",
+            "input": {"id": "42"},
+            "caller": caller,
+        }
+        container = {"id": "container_fixture"}
+
+        def stream(body):
+            handoff = len(self.mock.received) == 1
+            blocks = [program, invoke] if handoff else [{"type": "text", "text": "ack"}]
+            for event in _events(blocks, "tool_use" if handoff else "end_turn"):
+                kind = event["type"]
+                if kind == "message_start":
+                    event["message"].update(
+                        id="msg_" + uuid.uuid4().hex,
+                        type="message",
+                        role="assistant",
+                        content=[],
+                        model=body["model"],
+                        stop_reason=None,
+                        stop_sequence=None,
+                        container=container,
+                    )
+                    event["message"]["usage"]["output_tokens"] = 0
+                yield f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode()
+
+        self.enterContext(patch(__name__ + "._stream", stream))
+        tools = [
+            {"type": "code_execution_20260521", "name": "code_execution"},
+            {**test_parity.TOOL, "allowed_callers": ["code_execution_20260521"]},
+        ]
+        initial = test_parity.req("test programmatic", tools=tools)
+        sid, reply = self.call(initial)
+        self.assertEqual(reply["container"], container)
+        self.assertEqual(
+            self.mock.received[0]["tools"][1]["allowed_callers"],
+            ["code_execution_20260521"],
+        )
+        server, call = reply["content"]
+        self.assertEqual(server["id"], caller["tool_id"])
+        self.assertEqual(call["name"], "lookup")
+        self.assertEqual(call["caller"], caller)
+        response = {
+            "type": "tool_result",
+            "tool_use_id": call["id"],
+            "content": "ticket",
+        }
+        follow = {
+            **initial,
+            "messages": [
+                *initial["messages"],
+                {"role": "assistant", "content": reply["content"]},
+                test_parity.user([response]),
+            ],
+        }
+        self.call(follow, expect=409)
+        self.call({**follow, "container": "other"}, expect=409)
+        with patch.dict(call["caller"], tool_id="srvtoolu_other"):
+            self.call({**follow, "container": container["id"]}, expect=409)
+        with patch.dict(response, content=[test_parity.IMAGE]):
+            self.call({**follow, "container": container["id"]}, expect=400)
+        skills = [{"skill_id": "other", "type": "custom"}]
+        self.call({**follow, "container": {**container, "skills": skills}}, expect=409)
+        self.assertEqual(len(self.mock.received), 1)
+        same, actual = self.call({**follow, "container": container["id"]})
+        self.assertEqual(same, sid)
+        self.assertEqual(actual["content"][0]["text"], "ack")
+        self.assertEqual(self.mock.received[1]["container"], container["id"])
+        self.assertEqual(
+            json.dumps(self.mock.received[1]["messages"]).count("ticket"), 1
+        )
+
     def first(self, path, stream):
         body = test_parity.req(PROMPT, stream=stream)
         if path == "messages":

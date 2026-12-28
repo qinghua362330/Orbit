@@ -1,8 +1,8 @@
-"""Inline-only attachments for Messages, Chat Completions, Responses and MCP.
+"""Inline attachments, opaque Claude files and provider-side PDF references.
 
-The gateway validates the envelope and file signatures. It never dereferences
-filenames, file IDs or URLs and does not rasterize or decompress user files.
-Full document and image decoding remains the responsibility of the client/model.
+This module validates inline bytes but never opens paths, fetches URLs or resolves
+file IDs. Only the provider can authorize a file against the CLI's account. The
+local MCP bridge always requires actual inline bytes for an image result.
 """
 
 import base64
@@ -35,7 +35,11 @@ _SUFFIXES = {
     "csv": _TEXT,
     "tsv": _TEXT,
 }
-_INLINE = "Supply inline data only, not URLs, paths or file IDs"
+_INLINE = "Supply inline data, a Claude file_id or a public HTTPS PDF reference"
+_TOOL_INLINE = "Tool results support only text and inline images"
+_PDF_REFERENCE = (
+    "Expected a public HTTPS .pdf URL without credentials, query or fragment"
+)
 
 
 def _check(ok, message="Invalid attachment"):
@@ -238,9 +242,54 @@ def _decode_text(data):
         raise ValueError("Expected a UTF-8 text document") from None
 
 
+def _file_source(value):
+    """Only pass through an opaque provider identifier, never a locator."""
+    _check(
+        isinstance(value, str)
+        and re.fullmatch(r"file_[A-Za-z0-9][A-Za-z0-9_-]{0,122}", value),
+        "Expected a Claude file_id starting with file_",
+    )
+    return {"type": "file", "file_id": value}
+
+
+def _pdf_url(value):
+    """Forward a canonical reference only. The provider resolves and reads it.
+
+    This is a syntax guard, not DNS validation or a local fetch allowlist.
+    Do not use this as authorization to download anything on a slot.
+    """
+    _check(isinstance(value, str) and len(value) <= 2048, _PDF_REFERENCE)
+    match = re.fullmatch(
+        r"https://([a-z0-9.-]{3,253})(?::443)?/([a-z0-9_~+./-]+\.pdf)",
+        value,
+        re.IGNORECASE | re.ASCII,
+    )
+    _check(match, _PDF_REFERENCE)
+    host, path = match.groups()
+    labels = host.lower().split(".")
+    _check(
+        len(labels) > 1
+        and re.fullmatch(r"[a-z]{2,63}", labels[-1])
+        and labels[-1] not in {
+            "localhost", "local", "localdomain", "internal", "intranet", "arpa",
+            "corp", "home", "lan", "private", "onion",
+        }
+        and all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in labels[:-1]
+        )
+        and all(segment not in ("", ".", "..") for segment in path.split("/")),
+        _PDF_REFERENCE,
+    )
+    return {"type": "url", "url": value}
+
+
 def _source(kind, source):
     _check(isinstance(source, dict), "Invalid attachment source")
     form = source.get("type")
+    if form == "file":
+        _check(set(source) == {"type", "file_id"}, "Expected only type and file_id")
+        return _file_source(source["file_id"])
     if form == "content" and kind == "document":
         _check(set(source) == {"type", "content"})
         content = source["content"]
@@ -261,7 +310,10 @@ def _source(kind, source):
         return {"type": form, "content": content}
     if form == "url":
         _check(set(source) == {"type", "url"}, _INLINE)
-        mime, data = _uri(source["url"])
+        url = source["url"]
+        if kind == "document" and isinstance(url, str) and url[:5].lower() != "data:":
+            return _pdf_url(url)
+        mime, data = _uri(url)
         form = "base64"
     else:
         _check(form in ("base64", "text"), _INLINE)
@@ -348,7 +400,7 @@ def normalize_block(b):
 
 
 def openai_block(b):
-    """Adapt one inline OpenAI input. The caller then runs normalize_block."""
+    """Adapt an OpenAI input. The caller then runs normalize_block."""
     _check(isinstance(b, dict))
     source = dict(b)
     cache = source.pop("cache_control", None)
@@ -367,15 +419,15 @@ def _openai_media(b):
         "Unsupported media block",
     )
     if kind in ("image_url", "input_image"):
-        _check(
-            set(b) <= {"type", "image_url", "detail", "file_id"}
-            and b.get("file_id") is None,
-            _INLINE,
-        )
+        _check(set(b) <= {"type", "image_url", "detail", "file_id"}, _INLINE)
+        file_id = b.get("file_id")
         image = b.get("image_url")
         detail = b.get("detail")
         if isinstance(image, dict):
-            _check(set(image) <= {"url", "detail"}, _INLINE)
+            _check(set(image) <= {"url", "detail", "file_id"}, _INLINE)
+            if image.get("file_id") is not None:
+                _check(file_id is None, "Supply only one image file_id")
+                file_id = image["file_id"]
             _check(
                 detail is None or image.get("detail", detail) == detail,
                 "Conflicting image detail",
@@ -385,6 +437,9 @@ def _openai_media(b):
         _check(
             detail in (None, "low", "high", "auto", "original"), "Invalid image detail"
         )
+        if file_id is not None:
+            _check(image is None, "Supply either image_url or file_id")
+            return {"type": "image", "source": _file_source(file_id)}
         mime, data = _uri(image)
         _check(mime in _IMAGES, "Expected image data")
         return {
@@ -403,13 +458,10 @@ def _openai_media(b):
         file = b
     _check(
         isinstance(file, dict)
-        and set(file) <= {"type", "filename", "file_data", "file_id", "file_url"}
-        and file.get("file_id") is None
-        and file.get("file_url") is None,
+        and set(file) <= {"type", "filename", "file_data", "file_id", "file_url"},
         _INLINE,
     )
     data, name = file.get("file_data"), file.get("filename")
-    _check(isinstance(data, str) and data, _INLINE)
     inferred = None
     if name is not None:
         _check(
@@ -420,6 +472,24 @@ def _openai_media(b):
             "Expected a filename without any path",
         )
         inferred = _SUFFIXES.get(name.rpartition(".")[2].lower())
+    if file.get("file_url") is not None:
+        _check(
+            kind == "input_file" and data is None and file.get("file_id") is None,
+            "Supply a single input_file source",
+        )
+        _check(not name or inferred == _PDF, "Expected a PDF filename")
+        result = {"type": "document", "source": _pdf_url(file["file_url"])}
+        if name:
+            result["title"] = name
+        return result
+    if file.get("file_id") is not None:
+        _check(data is None, "Supply either file_data or file_id")
+        _check(kind != "file" or "type" not in file, "Unexpected nested file type")
+        result = {"type": "document", "source": _file_source(file["file_id"])}
+        if name:
+            result["title"] = name
+        return result
+    _check(isinstance(data, str) and data, _INLINE)
     if data[:5].lower() == "data:":
         mime, data = _uri(data)
         _check(not inferred or inferred == mime, "Filename and MIME type disagree")
@@ -457,9 +527,28 @@ def _parts(blocks):
     for block in blocks:
         if block["type"] == "tool_result":
             if isinstance(block["content"], list):
-                yield from block["content"]
+                for part in block["content"]:
+                    # Also reject references in historical results before
+                    # importing a transcript into a new native process.
+                    if part["type"] in ("image", "document"):
+                        _check(
+                            part["type"] == "image"
+                            and part["source"]["type"] == "base64",
+                            _TOOL_INLINE,
+                        )
+                    yield part
         else:
             yield block
+
+
+def _attachment_size(source):
+    # References count against both submission limits. Only the upstream
+    # account knows the file's actual size or whether it is readable.
+    if source["type"] == "file":
+        return len(source["file_id"])
+    if source["type"] == "url":
+        return len(source["url"])
+    return _bytes(source["data"])
 
 
 def _json_size(value):
@@ -494,8 +583,8 @@ def validate_batch(messages):
                 block.get("context", "")
             )
             source = block["source"]
-            if source["type"] == "base64":
-                total += _bytes(source["data"])
+            if source["type"] in ("base64", "file", "url"):
+                total += _attachment_size(source)
             elif source["type"] == "text":
                 text_document = True
                 total += _text_size(source["data"])
@@ -505,7 +594,7 @@ def validate_batch(messages):
                 for part in source["content"]:
                     if part["type"] == "image":
                         count += 1
-                        total += _bytes(part["source"]["data"])
+                        total += _attachment_size(part["source"])
                     else:
                         total += _text_size(part["text"])
             _check(count <= MAX_ATTACHMENTS, "Too many attachments")
@@ -535,9 +624,10 @@ def mcp_content(blocks, *, normalized=False):
         else:
             _check(
                 block.get("type") == "image" and set(block) == {"type", "source"},
-                "Tool results support only text and inline images",
+                _TOOL_INLINE,
             )
             source = block["source"] if normalized else normalize_block(block)["source"]
+            _check(source.get("type") == "base64", _TOOL_INLINE)
             result.append(
                 {
                     "type": "image",

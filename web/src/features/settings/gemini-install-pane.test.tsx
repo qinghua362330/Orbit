@@ -314,7 +314,8 @@ describe('classifyMaintenanceSubmitError', () => {
 describe('CRAGGemini one-click download and system install UI', () => {
   function renderWithCatalog(
     status: MaintenanceStatus,
-    inventory: GeminiInventory = { available: true, environments: [] }
+    inventory: GeminiInventory = { available: true, environments: [] },
+    subscribed = true
   ) {
     const client = new QueryClient()
     client.setQueryData(maintenanceQueryOptions.queryKey, status)
@@ -322,7 +323,7 @@ describe('CRAGGemini one-click download and system install UI', () => {
     client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
       products: {
         crag: { download_available: false },
-        craggemini: { download_available: true },
+        craggemini: { download_available: subscribed },
       },
     })
     client.setQueryData(artifactCatalogQueryKey('craggemini'), {
@@ -343,6 +344,12 @@ describe('CRAGGemini one-click download and system install UI', () => {
             'crag-license-public.pem': { size: 113, sha256: 'd'.repeat(64) },
             'manifest.json': { size: 3200, sha256: 'e'.repeat(64) },
           },
+        },
+        {
+          tag: 'payload-2026.12.05-gemini-0.6.12',
+          version: '0.6.12',
+          channel: 'stable',
+          assets: {},
         },
       ],
     })
@@ -418,6 +425,62 @@ describe('CRAGGemini one-click download and system install UI', () => {
     }
   })
 
+  test('a host without a bundled release offers the versions of the subscription', () => {
+    const versions = (
+      overrides: Partial<MaintenanceSnapshot>,
+      subscribed = true
+    ) =>
+      renderWithCatalog(baseSnapshot(overrides), undefined, subscribed).split(
+        '>版本</h3>'
+      )[1]
+    const updateButton = (html: string) =>
+      /<button[^>]*>(?=(?:(?!<\/button>).)*更新 CRAGGemini)/.exec(html)?.[0]
+    const payload = (version: string | null) => ({
+      state: version ? 'installed' : 'not_configured',
+      version,
+      cli_version: version ? '1.6.0' : null,
+      activation_required: false,
+      issue: null,
+    })
+
+    // Two versions are newer; the newest is chosen without a click.
+    const older = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.11'),
+    })
+    expect(older).toContain('更新到')
+    expect(older).not.toContain('没有可更新的版本')
+    expect(updateButton(older)).toBeDefined()
+    expect(updateButton(older)).not.toContain('disabled=""')
+
+    // Nothing is installed: the version can be installed, not updated to.
+    const fresh = versions({
+      supports_remote_releases: true,
+      payload: payload(null),
+    })
+    expect(fresh).not.toContain('没有可更新的版本')
+    expect(updateButton(fresh)).toContain('disabled=""')
+
+    const newer = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.14'),
+    })
+    expect(newer).toContain('没有适合这台宿主的版本')
+    expect(updateButton(newer)).toContain('disabled=""')
+
+    const unsubscribed = versions(
+      { supports_remote_releases: true, payload: payload('0.6.11') },
+      false
+    )
+    expect(unsubscribed).toContain('订阅 CRAGGemini 后可以在这里选择版本')
+    expect(updateButton(unsubscribed)).toContain('disabled=""')
+
+    // A host that only takes local packages is not offered downloads.
+    expect(versions({ payload: payload('0.6.12') })).toContain(
+      '没有可更新的版本'
+    )
+  })
+
   test('GeminiTestPanelFallback renders form-section loading skeleton with status semantics', () => {
     const html = renderToStaticMarkup(<GeminiTestPanelFallback />)
     expect(html).toContain('role="status"')
@@ -440,6 +503,13 @@ describe('CRAGGemini one-click download and system install UI', () => {
       baseSnapshot({
         host_bundle_version: '0.1.0',
         control_plane_version: '0.2.0',
+        checks: [
+          {
+            id: 'host_bundle',
+            state: 'warning',
+            code: 'gemini_host_bundle_outdated',
+          },
+        ],
       })
     )
     try {
@@ -459,5 +529,86 @@ describe('CRAGGemini one-click download and system install UI', () => {
     } finally {
       driftClient.clear()
     }
+  })
+})
+
+describe('host component sync', () => {
+  const COMMAND = 'prepare-gemini --dir /opt/vm2api'
+  const render = (
+    host_sync: Partial<NonNullable<MaintenanceSnapshot['host_sync']>>
+  ) =>
+    renderStatus(
+      baseSnapshot({
+        host_bundle_version: '2.0.276',
+        control_plane_version: '2.0.280',
+        host_sync: {
+          state: 'current',
+          reason: null,
+          runtime: 'current',
+          stage: null,
+          phase: null,
+          gave_up: false,
+          queued_update: false,
+          queue_error: null,
+          ...host_sync,
+        },
+      })
+    )
+
+  test('shows progress, completion and waiting for an idle host', () => {
+    const syncing = render({
+      state: 'syncing',
+      phase: 'installing',
+      queued_update: true,
+    })
+    expect(syncing).toContain('正在同步宿主组件')
+    expect(syncing).toContain('接着更新 CRAGGemini')
+    expect(syncing).not.toContain('立即同步')
+    expect(render({})).toContain('已同步')
+    const waiting = render({ state: 'waiting_idle', runtime: 'pending' })
+    expect(waiting).toContain('待同步')
+    expect(waiting).toContain('不会强制中断请求')
+    expect(waiting).not.toContain(COMMAND)
+  })
+
+  test('explains a failure and keeps the manual command', () => {
+    const failed = render({
+      state: 'failed',
+      reason: 'gemini_maintenance_sync_download_failed',
+      gave_up: true,
+      queue_error: 'gemini_maintenance_sync_download_failed',
+    })
+    expect(failed).toContain('宿主组件下载或校验失败')
+    expect(failed).toContain('已停止自动重试')
+    expect(failed).toContain('CRAGGemini 没有更新')
+    expect(failed).toContain('立即同步')
+    if (linuxTerminals) {
+      expect(failed).toContain('单独更新此 Orbit 实例的 Gemini 宿主组件')
+      expect(failed).not.toContain(COMMAND)
+    } else expect(failed).toContain(COMMAND)
+  })
+
+  test('asks an old host for one last manual sync', () => {
+    const manual = render({
+      state: 'manual',
+      reason: 'gemini_host_sync_unsupported',
+    })
+    expect(manual).toContain('最后一次手动同步')
+    if (linuxTerminals) {
+      expect(manual).toContain('单独更新此 Orbit 实例的 Gemini 宿主组件')
+      expect(manual).not.toContain(COMMAND)
+    } else expect(manual).toContain(COMMAND)
+    expect(manual).not.toContain('立即同步')
+  })
+
+  test('does not ask for a bootstrap while the sync restarts the service', () => {
+    const html = renderStatus({
+      available: false,
+      bootstrap_required: true,
+      code: 'gemini_maintenance_unavailable',
+      host_syncing: true,
+    })
+    expect(html).toContain('正在同步宿主组件')
+    expect(html).not.toContain(GEMINI_LOCAL_PREPARE_COMMAND)
   })
 })

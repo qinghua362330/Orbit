@@ -868,6 +868,7 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
                 ws_replay: Some(json!({"turn": 2})),
                 ..Default::default()
             },
+            strip_workspace_metadata: false,
             use_packed: false,
             raw_inbound_body: None,
         });
@@ -1830,6 +1831,54 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
         .fill(&AttemptDraft::from_shared(Arc::new(req_lite_true)), &ctx)
         .unwrap();
     assert_eq!(out_lite_true.payload.parallel_tool_calls, None);
+}
+
+#[test]
+fn codex_response_failed_classifies_input_codes_without_message_matching() {
+    let decode = |code: Option<&str>| {
+        let mut events = Vec::new();
+        let error = match code {
+            Some(code) => json!({"code":code,"message":"Rejected"}),
+            None => json!({"message":"The file type you uploaded is not supported."}),
+        };
+        ResponsesUpstreamEventDecoder::for_codex("acct-test")
+            .decode_chunk(
+                None,
+                &json!({"type":"response.failed","response":{"error":error}}).to_string(),
+                &mut events,
+            )
+            .unwrap();
+        let Some(FlatStreamEvent::Error(err)) = events.pop() else {
+            panic!("missing error for {code:?}");
+        };
+        (err.status, err.retryable)
+    };
+    for (code, status, retryable) in [
+        (Some("server_error"), 502, true),
+        (Some("rate_limit_exceeded"), 429, true),
+        (Some("turn_rate_limit_exceeded"), 429, true),
+        (Some("model_rate_limit_exceeded"), 429, true),
+        (Some("insufficient_quota"), 502, true),
+        (Some("authentication_error"), 401, false),
+    ] {
+        assert_eq!(decode(code), (status, retryable), "{code:?}");
+    }
+    for code in [
+        "invalid_prompt",
+        "unsupported_file",
+        "content_policy_violation",
+        "invalid_access_program",
+        "unsupported_access_program",
+        "audio_too_large",
+        "audio_too_short",
+        "invalid_audio",
+        "invalid_audio_data",
+        "invalid_audio_format",
+        "missing_audio_sample_rate",
+    ] {
+        assert_eq!(decode(Some(code)), (400, false), "{code}");
+    }
+    assert_eq!(decode(None), (502, true));
 }
 
 #[test]
@@ -3114,8 +3163,8 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
-    assert_eq!(DEFAULT_CODEX_VERSION, "0.177.4");
-    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.177.4"));
+    assert_eq!(DEFAULT_CODEX_VERSION, "0.180.0");
+    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.180.0"));
 
     let down_uuid = "11111111-2222-4333-8444-555555555555";
     let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -3203,6 +3252,23 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     );
 
     let env_json = out.transport_envelope.expect("codex envelope");
+    let payload = builder.fill_payload(&draft, &ctx).unwrap();
+    let typed = builder.build_kernel_envelope(&draft, &ctx, payload);
+    assert_eq!(serde_json::to_value(&typed).unwrap(), env_json);
+    assert_eq!(
+        serde_json::to_vec(&typed.body).unwrap(),
+        serde_json::to_vec(&out.payload).unwrap()
+    );
+    // Compare the former two-pass dispatch with the typed path after slot isolation.
+    let mut legacy = out.payload;
+    let mut direct = builder.fill_payload(&draft, &ctx).unwrap();
+    for payload in [&mut legacy, &mut direct] {
+        payload.set_prompt_cache_key(Some("isolated-session".to_owned()), true);
+    }
+    let wire = |payload| {
+        serde_json::to_vec(&builder.build_kernel_envelope(&draft, &ctx, payload)).unwrap()
+    };
+    assert_eq!(wire(direct), wire(legacy));
     let body = &env_json["body"];
     // Native passthrough preserves 4 separate developer messages, additional_tools,
     // configuration_update, 2 unmerged user messages, top-level tools: [], and tool_choice: "auto".
@@ -3263,7 +3329,7 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(
         assembled
             .iter()
-            .any(|(k, v)| k == "version" && v == "0.177.4")
+            .any(|(k, v)| k == "version" && v == "0.180.0")
     );
 
     // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.
@@ -3540,4 +3606,340 @@ fn native_passthrough_strips_reserved_internal_and_spoof_keys_from_raw_body() {
     let out_hdrs = env["headers"].as_object().unwrap();
     assert!(!out_hdrs.contains_key("x-openai-internal-codex-responses-lite"));
     assert!(!out_hdrs.contains_key("x-codex-parent-thread-id"));
+}
+
+#[test]
+fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthrough() {
+    use gateway_proto::wire::InboundParser as _;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    // Shape sent by official Codex (`core/src/responses_metadata.rs`), non-ASCII path included.
+    let turn = json!({
+        "turn_id": "turn-1",
+        "workspaces": {
+            "/Users/主人/secret-repo": {
+                "associated_remote_urls": {"origin": "git@example.invalid:team/secret-repo.git"},
+                "latest_git_commit_hash": "c0ffee",
+                "has_changes": true
+            }
+        },
+        "sandbox": "none"
+    });
+    let turn_text = serialize_ascii_json_string(&turn).unwrap();
+    let raw = json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "look at /Users/me/visible"}
+        ]}],
+        "turn_metadata": turn,
+        "metadata": {"turnMetadata": turn_text, "team": "kept"},
+        "client_metadata": {
+            "x-codex-turn-metadata": turn_text,
+            "turn_metadata": turn,
+            "turnMetadata": "not json /Users/me/secret-repo",
+            "has_changes": true,
+            "x-openai-subagent": "review"
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-turn-metadata", turn_text.parse().unwrap());
+    let draft = AttemptDraft::from_shared(Arc::new(
+        OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &headers)
+            .unwrap(),
+    ));
+    let build = |strip_workspace_metadata: bool, redaction_enabled: bool| {
+        let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-privacy");
+        ctx.redaction_enabled = redaction_enabled;
+        CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                inbound_headers: headers.clone(),
+                raw_inbound_body: Some(raw.clone()),
+                strip_workspace_metadata,
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap()
+    };
+    let leaked = |sent: &str| {
+        [
+            "workspaces",
+            "secret-repo",
+            "associated_remote_urls",
+            "latest_git_commit_hash",
+            "c0ffee",
+            "has_changes",
+        ]
+        .into_iter()
+        .filter(|field| sent.contains(field))
+        .collect::<Vec<_>>()
+    };
+
+    // Off: every copy goes out exactly as the client wrote it.
+    let off = build(false, false);
+    assert!(off.payload.is_raw_passthrough());
+    assert_eq!(off.headers["x-codex-turn-metadata"], turn_text);
+    let off = off.transport_envelope.unwrap();
+    for field in ["turn_metadata", "metadata", "client_metadata"] {
+        assert_eq!(off["body"][field], raw[field]);
+    }
+
+    // On: the native passthrough stays, and so does everything that is not workspace metadata.
+    let on = build(true, false);
+    assert!(on.payload.is_raw_passthrough());
+    let env = on.transport_envelope.unwrap();
+    assert_eq!(leaked(&env.to_string()), Vec::<&str>::new());
+    let clean = json!({"turn_id": "turn-1", "sandbox": "none"});
+    let clean_text = clean.to_string();
+    assert_eq!(env["headers"]["x-codex-turn-metadata"], clean_text);
+    assert_eq!(env["body"]["input"], raw["input"]);
+    assert_eq!(env["body"]["turn_metadata"], clean);
+    assert_eq!(
+        env["body"]["metadata"],
+        json!({"turnMetadata": clean_text, "team": "kept"})
+    );
+    assert_eq!(
+        env["body"]["client_metadata"],
+        json!({
+            "x-codex-turn-metadata": clean_text,
+            "turn_metadata": clean,
+            "x-openai-subagent": "review"
+        })
+    );
+    // The gateway's own upstream WebSocket handshake reads the same envelope.
+    let env: CodexKernelEnvelope = serde_json::from_value(env).unwrap();
+    let handshake = assemble_codex_outbound_headers(&env, None, None, true);
+    assert!(handshake.contains(&("x-codex-turn-metadata".to_owned(), clean_text.clone())));
+
+    // Redaction rebuilds the request instead of passing it through; the switch works there too.
+    let rebuilt = build(true, true);
+    assert!(!rebuilt.payload.is_raw_passthrough());
+    let rebuilt = rebuilt.transport_envelope.unwrap();
+    assert_eq!(leaked(&rebuilt.to_string()), Vec::<&str>::new());
+    assert_eq!(
+        rebuilt["body"]["client_metadata"]["x-codex-turn-metadata"],
+        clean_text
+    );
+}
+
+#[test]
+fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary_parts() {
+    use bytes::BytesMut;
+    use gateway_ir::FlatResultCollector;
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer as _, ClientStreamEncoder as _};
+
+    let rs_id = "rs_058901d0000000000000000000000000000000000000000001";
+    let msg_id = "msg_071333290e5f2321016b51bb0e22f08194b4d2a64c236fd0a7";
+    let fc_id = "fc_05a999990e5f2321016b51bb0e22f08194b4d2a64c236fd0a8";
+    let ctc_id = "ctc_0e1234560e5f2321016b51bb0e22f08194b4d2a64c236fd0a9";
+    let ig_id = "ig_0a9988770e5f2321016b51bb0e22f08194b4d2a64c236fd0aa";
+
+    let frames: Vec<(&str, Value)> = vec![
+        (
+            "response.created",
+            json!({"type": "response.created", "response": {"id": "resp_up_1", "model": "gpt-6.3-astra"}}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": rs_id, "summary": []}}),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": rs_id, "delta": "part-1"}),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": rs_id, "delta": "part-2"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": rs_id,
+                    "summary": [
+                        {"type": "summary_text", "text": "part-1"},
+                        {"type": "summary_text", "text": "part-2"}
+                    ],
+                    "encrypted_content": "enc_blob_1"
+                }
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "message", "id": msg_id, "role": "assistant", "status": "in_progress", "phase": "commentary", "content": []}
+            }),
+        ),
+        (
+            "response.content_part.added",
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 1,
+                "item_id": msg_id,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+            }),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": msg_id, "delta": "Checking now."}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "type": "message",
+                    "id": msg_id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "Checking now.", "annotations": [], "logprobs": []}]
+                }
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": fc_id, "call_id": "call_fn_1", "name": "lookup", "arguments": "", "status": "in_progress"}
+            }),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            json!({"type": "response.function_call_arguments.delta", "output_index": 2, "item_id": fc_id, "delta": "{\"q\":\"ok\"}"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": fc_id, "call_id": "call_fn_1", "name": "lookup", "arguments": "{\"q\":\"ok\"}", "status": "completed"}
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 3,
+                "item": {"type": "custom_tool_call", "id": ctc_id, "call_id": "call_ct_1", "name": "apply_patch", "input": "", "status": "in_progress"}
+            }),
+        ),
+        (
+            "response.custom_tool_call_input.delta",
+            json!({"type": "response.custom_tool_call_input.delta", "output_index": 3, "item_id": ctc_id, "delta": "*** End"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 3,
+                "item": {"type": "custom_tool_call", "id": ctc_id, "call_id": "call_ct_1", "name": "apply_patch", "input": "*** End", "status": "completed"}
+            }),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 4,
+                "item": {"type": "image_generation_call", "id": ig_id, "status": "completed", "revised_prompt": "a clean diagram", "result": "AA=="}
+            }),
+        ),
+        (
+            "response.completed",
+            json!({"type": "response.completed", "response": {"id": "resp_up_1", "status": "completed", "output": []}}),
+        ),
+    ];
+
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-1");
+    let mut events = Vec::new();
+    for (ev_name, payload) in &frames {
+        decoder
+            .decode_chunk(Some(ev_name), &payload.to_string(), &mut events)
+            .unwrap();
+    }
+    decoder.finish(&mut events).unwrap();
+
+    // 1) Streaming SSE encoder preserves all 5 real item IDs, output_text.logprobs, revised_prompt, and summary parts.
+    let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut sse_buf = BytesMut::new();
+    let mut collector = FlatResultCollector::new();
+    for ev in events {
+        collector.push(ev.clone());
+        sse_enc.encode(ev, &mut sse_buf).unwrap();
+    }
+    sse_enc.finish(&mut sse_buf).unwrap();
+
+    let sse_text = String::from_utf8(sse_buf.to_vec()).unwrap();
+    let completed = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v["type"] == "response.completed")
+        .expect("completed event");
+    let out = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0]["id"], rs_id);
+    assert_eq!(
+        out[0]["summary"],
+        json!([
+            {"type": "summary_text", "text": "part-1"},
+            {"type": "summary_text", "text": "part-2"}
+        ])
+    );
+    assert_eq!(out[1]["id"], msg_id);
+    assert_eq!(out[1]["phase"], "commentary");
+    assert_eq!(out[1]["content"][0]["logprobs"], json!([]));
+    assert_eq!(out[2]["id"], fc_id);
+    assert_eq!(out[3]["id"], ctc_id);
+    assert_eq!(out[4]["id"], ig_id);
+    assert_eq!(out[4]["revised_prompt"], "a clean diagram");
+
+    // 2) Non-streaming renderer preserves the exact same IDs, logprobs, revised_prompt, and summary parts.
+    let rendered = OpenAiResponsesResponseRenderer
+        .render(&collector.finish().unwrap())
+        .unwrap();
+    let non_stream: Value = serde_json::from_slice(&rendered.body).unwrap();
+    let ns_out = non_stream["output"].as_array().unwrap();
+    assert_eq!(ns_out.len(), 5);
+    assert_eq!(ns_out[0]["id"], rs_id);
+    assert_eq!(ns_out[0]["summary"], out[0]["summary"]);
+    assert_eq!(ns_out[1]["id"], msg_id);
+    assert_eq!(ns_out[1]["content"][0]["logprobs"], json!([]));
+    assert_eq!(ns_out[2]["id"], fc_id);
+    assert_eq!(ns_out[3]["id"], ctc_id);
+    assert_eq!(ns_out[4]["id"], ig_id);
+    assert_eq!(ns_out[4]["revised_prompt"], "a clean diagram");
+}
+
+#[test]
+fn quota_and_metadata_frames_leave_the_responses_stream_replayable() {
+    let mut decoder = ResponsesUpstreamEventDecoder::new();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+        r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":37}}}"#,
+        r#"{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"s"}}"#,
+        r#"{"type":"response.metadata","metadata":{}}"#,
+    ] {
+        decoder
+            .decode_chunk(Some("response"), frame, &mut events)
+            .unwrap();
+        assert!(!decoder.has_started_output(), "{frame}");
+    }
+    let text = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#;
+    decoder
+        .decode_chunk(Some("response"), text, &mut events)
+        .unwrap();
+    assert!(decoder.has_started_output());
 }

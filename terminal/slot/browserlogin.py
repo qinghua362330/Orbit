@@ -146,6 +146,7 @@ class Login:
         self._plan_lock = threading.Lock()
         self._plan_epoch = 0
         self._plan = None
+        self.capacity_cache = None
         self._last_id = None
         # Contains no account data. A failed final check must not enable API
         # traffic for an unconfirmed account, even across a gateway restart.
@@ -620,6 +621,12 @@ class Login:
                             self.on_account_change()
         return dict(verdict)
 
+    @property
+    def plan_epoch(self):
+        # Read under self.lock. Every login or observed account transition
+        # invalidates the short-lived scheduling projection as well.
+        return self._generation, self._plan_epoch
+
     def subscription(self):
         """Coalesce only plan readers. Never hold the login lock across a CLI."""
         if self.official is None or self.command is not None:
@@ -631,7 +638,7 @@ class Login:
                 if self.current is not None:
                     return {"status": "busy"}
                 self.check_ready()
-                epoch = self._generation, self._plan_epoch
+                epoch = self.plan_epoch
                 home = self.home
             version = quota.subscription_version(home)
             with self.lock:
@@ -651,6 +658,9 @@ class Login:
             except (OSError, Failure, ValueError, RecursionError):
                 result = {"status": "unavailable"}
             if quota.subscription_version(home) != version:
+                with self.lock:
+                    if epoch == self.plan_epoch:
+                        self._plan_epoch += 1
                 return {"status": "busy"}
             with self.lock:
                 if (
@@ -662,10 +672,13 @@ class Login:
                     return {"status": "busy"}
                 ttl = SUBSCRIPTION_TTL if result["status"] == "ok" else 10
                 self._plan = (epoch, version, time.monotonic() + ttl, result.copy())
+                if self.capacity_cache is not None:
+                    self.capacity_cache.project(epoch, version, result)
                 return result
         except (OSError, Failure, ValueError, RecursionError):
             with self.lock:
                 self._plan = None
+                self._plan_epoch += 1
             return {"status": "unavailable"}
         finally:
             self._plan_lock.release()

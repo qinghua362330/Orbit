@@ -8,7 +8,7 @@
 //! - [`RouteOwnership::validate`] refuses a manifest with routes Rust cannot serve.
 //!
 //! The embedded copy under `assets/` is byte-identical to `contracts/routes.json`
-//! (`scripts/ci/check-contracts.mjs` fails on drift).
+//! (`tools/ci/check-contracts.mjs` fails on drift).
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -468,7 +468,7 @@ impl RouteOwnership {
             .collect();
         json!({
             "manifest_routes": self.manifest.entries().len(),
-            // Constant; `scripts/ci/route-ownership/probe.py` reads it.
+            // Constant; `tools/ci/route-ownership/probe.py` reads it.
             "needs_node": false,
             "owners": groups,
             "forwarded": {
@@ -663,7 +663,7 @@ mod tests {
                 if pattern == "*" {
                     continue;
                 }
-                // The same substitution scripts/ci/route-ownership/probe.py makes.
+                // The same substitution tools/ci/route-ownership/probe.py makes.
                 let concrete: String = pattern
                     .replace("{model}", "gemini-2.5-pro")
                     .split('/')
@@ -749,6 +749,20 @@ mod tests {
         );
         // The default (nothing requested) validates.
         assert!(RouteOwnership::embedded_default().validate().is_ok());
+    }
+
+    #[test]
+    fn remediation_and_mortality_routes_reach_the_panel() {
+        let o = RouteOwnership::embedded_default();
+        for (method, path) in [
+            ("POST", "/api/panel/remediation/recover"),
+            ("GET", "/api/panel/analytics/pool-mortality"),
+        ] {
+            assert!(
+                o.should_serve_control_plane_http_in_rust(method, path),
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]

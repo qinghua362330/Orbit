@@ -11,7 +11,12 @@ COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
 COPY config/capacity-defaults.json /src/config/capacity-defaults.json
-RUN pnpm build && node scripts/compress-dist.mjs
+ARG ORBIT_LINUX=0
+ARG VITE_PANEL_BASE
+ARG VITE_TERMINAL_KVM
+RUN if [ "$ORBIT_LINUX" = 1 ]; then \
+      export VITE_TERMINAL_PLATFORM=linux VITE_PANEL_BASE="${VITE_PANEL_BASE:-/orbit}" VITE_TERMINAL_KVM="${VITE_TERMINAL_KVM:-1}"; \
+    fi && pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
 RUN apt-get update \
@@ -54,7 +59,7 @@ RUN ./upx -d /wrap/cli-node && node patch-wrap-reader.mjs /wrap/cli-node \
 
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 python3-numpy postgresql-client tzdata \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -64,10 +69,18 @@ COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+# "owner/repo@vX.Y.Z" in images release.yml builds from a tag, else empty. Only an official
+# release asks the host maintenance service to follow it (docs/gemini-maintenance.md).
+ARG OFFICIAL_RELEASE=
+RUN printf '%s\n' "${OFFICIAL_RELEASE}" > OFFICIAL_RELEASE
+COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
+# Offline Dubias scorer: must match the path in vm2-monitors `dubias_scorer.rs`.
+COPY tools/dubias/ web/vendor/dubias/bank.json web/vendor/dubias/detector.bin ./quality/
+RUN echo '{"model":"gpt-6.3-astra"}' | python3 -IB quality/worker.py | grep -q '"code":"ready"'
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
@@ -87,12 +100,27 @@ RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && mkdir -p /opt/vm2api/src/lib/db/pg \
   && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
+# The isolated Orbit Compose service executes the mounted gateway directly.
+# Stage the matching helpers in the immutable layer without seeding host data.
+COPY deploy/terminal-linux/check_panel.py ./deploy/check_panel.py
+ARG ORBIT_LINUX=0
+ARG VITE_PANEL_BASE
+ARG VITE_TERMINAL_KVM
+RUN if [ "$ORBIT_LINUX" = 1 ]; then \
+      set -eu; \
+      set --; \
+      if [ "${VITE_TERMINAL_KVM:-1}" = 0 ]; then set -- --docker-only; fi; \
+      python3 -IB deploy/check_panel.py web/dist --base "${VITE_PANEL_BASE:-/orbit}" "$@"; \
+      for name in kin-kernel kin-proxy kin-egress kin-oauth-auth kin-computer; do \
+        test -x "image-bin/$name"; \
+        install -m 755 "image-bin/$name" "bin/$name"; \
+      done; \
+    fi
 ENV HOST=0.0.0.0 \
     PORT=8787 \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \

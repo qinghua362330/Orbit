@@ -34,6 +34,8 @@ import {
 } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
+  requestLimit,
+  requestLimitNote,
   seatTitle,
   slotNodeLabel,
   vmCredDead,
@@ -78,6 +80,7 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
+import { liveSeats, weekUsage } from './terminal-live'
 import { terminalRow, terminalTip } from './terminal-vm'
 import { TerminalColumn } from './terminal-vm-cells'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
@@ -158,14 +161,18 @@ type RowData = {
 function rowData(vm: Vm, now: number): RowData {
   const [, d7, total] = vmCostLedger(vm)
   const week = vmWeekOutcome(vm)
-  const occ = vmSessionOccupancy(vm)
+  const native = terminalRow(vm)
+  const seats = native && liveSeats(native.slot, native.usage)
+  const occ = native
+    ? seats && { used: seats.occupied, max: seats.limit }
+    : vmSessionOccupancy(vm)
   return {
     vm,
     health: healthSummary(vm.health_24h).pct,
     quota: slotQuota(vm, now),
     windows: vmWindows(vm, now).map(quotaReading),
     today: vmTodayStats(vm),
-    hasSeats: occ !== null,
+    hasSeats: !!occ,
     seatsUsed: occ ? occ.used : null,
     seatsMax: occ ? occ.max : null,
     queue:
@@ -210,7 +217,10 @@ const SORT_VALUE = {
   inflight: (r: RowData) =>
     terminalRow(r.vm) ? (r.vm.inflight ?? null) : r.inflight,
   spend: (r: RowData) => (terminalRow(r.vm) ? null : r.spend),
-  tokens: (r: RowData) => (terminalRow(r.vm) ? null : r.tokens),
+  tokens: (r: RowData) => {
+    const row = terminalRow(r.vm)
+    return row ? (weekUsage(row.usage)?.tokens ?? null) : r.tokens
+  },
   perReq: (r: RowData) => r.perReq,
   cache: (r: RowData) =>
     terminalRow(r.vm) && r.vm.cache_hit_rate == null ? null : r.today.hit,
@@ -498,7 +508,12 @@ function PriorityText({ vm }: { vm: Vm }) {
   if (!Number.isInteger(level) || level < 1 || level > 10) {
     return <span title='没有调度优先级'>P—</span>
   }
-  const mode = vm.schedule_level_mode === 'manual' ? '手动' : '自动'
+  const mode =
+    vm.schedule_level_mode === 'fixed'
+      ? '降智固定'
+      : vm.schedule_level_mode === 'manual'
+        ? '手动'
+        : '自动'
   return (
     <span title={`${mode} · 有效值 ${level}（1–10，数字越大越优先）`}>
       <b>P{level}</b> <small>{mode}</small>
@@ -892,7 +907,24 @@ function overflowShortfall(vm: Vm): string {
     vm.gemini && v.sticky_overflow_limit === 'kernel_not_reloaded'
       ? '宿主未更新或上限未应用'
       : OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]
-  return `；老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
+  return `老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
+}
+
+/** 请求中 / 现在的上限。上限变化时格子里直接能看到，差在哪里写在悬停提示里。 */
+function InflightCell({ vm, inflight }: { vm: Vm; inflight: number }) {
+  const max = requestLimit(vm) || '不限'
+  const title = [
+    `当前执行中请求 ${inflight}/${max}`,
+    requestLimitNote(vm.gemini ?? vm),
+    overflowShortfall(vm),
+  ]
+    .filter(Boolean)
+    .join('；')
+  return (
+    <span title={title}>
+      {inflight}/{max}
+    </span>
+  )
 }
 
 const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)
@@ -958,11 +990,7 @@ const COLS: Record<string, Col> = {
       r.inflight == null ? (
         NONE
       ) : (
-        <span
-          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}${overflowShortfall(r.vm)}`}
-        >
-          {zero(r.inflight)}
-        </span>
+        <InflightCell vm={r.vm} inflight={r.inflight} />
       ),
   },
   spend: {
@@ -989,10 +1017,10 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const native = terminalRow(vm)
   const item = (id: string, node?: ReactNode) => (
     <div key={id}>
-      <dt>{colLabel(id, scope)}</dt>
+      <dt>{colLabel(id, scope, [vm])}</dt>
       <dd>
         {native ? (
-          <TerminalColumn id={id} row={native} now={now} />
+          <TerminalColumn id={id} row={native} now={now} readOnly={readOnly} />
         ) : (
           (node ?? COLS[id].cell(r, now))
         )}
@@ -1003,6 +1031,7 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
     <dl className='extra ve-extra'>
       {readOnly ? null : item('exit')}
       {item('sched', <PriorityText vm={vm} />)}
+      {native ? item('seats') : null}
       {['fable', 'spend', 'tokens', 'perReq', 'cache'].map((id) => item(id))}
       <div>
         <dt>请求中 / 排队</dt>
@@ -1171,7 +1200,12 @@ const VmTableRow = memo(function VmTableRow({
           className={COLS[id].num ? 'num' : undefined}
         >
           {native && id !== '5h' && id !== '7d' && id !== 'health' ? (
-            <TerminalColumn id={id} row={native} now={now} />
+            <TerminalColumn
+              id={id}
+              row={native}
+              now={now}
+              readOnly={readOnly}
+            />
           ) : (
             COLS[id].cell(r, now)
           )}
@@ -1504,7 +1538,7 @@ export function VmTable({
                     )
                 }}
               >
-                {sortLabel(id, colLabel(id, scope))}
+                {sortLabel(id, colLabel(id, scope, vms))}
                 <ColResizer
                   id={id}
                   width={widths[id]}

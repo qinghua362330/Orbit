@@ -15,8 +15,6 @@ sys.dont_write_bytecode = True
 here = Path(__file__).resolve().parent
 slot = here if (here / "gateway.py").exists() else here.parent / "outputs" / "slot"
 sys.path.insert(0, str(slot))
-from gateway import start_gateway
-from mock_model import start_mock
 
 USER = {"role": "user", "content": "lookup order 42"}
 TEXT = {"role": "user", "content": "SDK 雪色 café"}
@@ -40,6 +38,8 @@ class SDKTests(unittest.TestCase):
     def setUpClass(cls):
         import anthropic
         import openai
+        from gateway import start_gateway
+        from mock_model import start_mock
 
         print("SDK versions", anthropic.__version__, openai.__version__, flush=True)
         stack = ExitStack()
@@ -171,6 +171,34 @@ class SDKTests(unittest.TestCase):
             self.assertGreaterEqual(sum(bool(d) for d in deltas), 2)
             self.assertEqual(stream.get_final_response().output_text, EXPECTED)
             print("Responses text deltas", deltas, flush=True)
+
+    def test_responses_delta_without_redeclaring_tools(self):
+        import openai
+
+        with self.oc.responses.stream(
+            model=MODEL, tools=[{"type": "function", **TOOL}], input=[USER]
+        ) as stream:
+            first = stream.get_final_response()
+        (call,) = first.output
+        output = {
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": [
+                {"type": "input_text", "text": "first"},
+                {"type": "input_text", "text": RESULT},
+            ],
+        }
+        delta = {"model": MODEL, "previous_response_id": first.id, "input": [output]}
+        final = self.oc.responses.create(**delta)
+        self.assertEqual(final.output_text, "result: first\n" + RESULT)
+        self.assertEqual([item.name for item in final.tools], [TOOL["name"]])
+        with self.assertRaises(openai.ConflictError) as conflict:
+            self.oc.responses.create(**delta)
+        self.assertEqual(conflict.exception.response.headers["x-should-retry"], "false")
+        with self.oc.responses.stream(
+            model=MODEL, previous_response_id=final.id, input="again"
+        ) as stream:
+            self.assertEqual(stream.get_final_response().output_text, "echo: again")
 
     def test_responses_tools(self):
         opts = {"model": MODEL, "tools": [{"type": "function", **TOOL}]}

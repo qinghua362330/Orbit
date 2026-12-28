@@ -69,7 +69,7 @@ EOF
 
 两种做法执行完，**先打开面板确认账号、密钥和槽位都在，再执行第 1 步**。数据不对时不要继续：改名前的库在备份目录里，原 `.env` 是 `.env.before-rename`（做法一是 `.env.before-kin-db-path`）。
 
-默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
+默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](archive/rust-pg-redis/storage-and-legacy.md)。
 
 ---
 
@@ -150,6 +150,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 - 最新一次迁移目录中的 SQLite、配置和元数据备份完整。存在 `snapshot-incomplete` 时中止，不自动改用更早的备份。
 - 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致（0 字节的 WAL 视为没有）。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
 - 旧版本生成的备份没有原库路径/身份记录，必须先核实服务使用的实际宿主机数据库路径，再显式指定 `--sqlite /actual/path/kin.db`；脚本仍会比较数据库和 WAL。该参数只用于核实原文件，不会修改容器挂载或 systemd 配置。
+- 蓝绿安装的另一个颜色已经退出。它还在运行时会继续写 PostgreSQL，脚本在停服前拒绝，怎么处理见 [BLUEGREEN.md](BLUEGREEN.md) 的「停止时没跑完的请求」。
 - Git 安装仅使用保留本地改动的检出；覆盖已暂存/未暂存修改、未跟踪文件或数据库/环境文件的检出将中止。
 
 例如，回滚旧备份时：
@@ -158,7 +159,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback --sqlite /actual/path/kin.db
 ```
 
-停服前检查不通过时，当前控制面与配置保持不变。停服失败时不切换配置；停服后再次检查失败时，控制面保持停止，需人工核实备份和当前状态后恢复。迁移曾执行离线 schema 追平（存在 `pre-catchup/`）时，追平后的数据库不一定兼容原运行时，脚本拒绝自动回退；应由管理员核实 `pre-catchup/` 原始快照和对应运行时后恢复。不要删除完整性标记或移走最新备份来绕过检查。
+停服前检查不通过时，当前控制面与配置保持不变。停服失败时不切换配置；停服后再次检查失败时，控制面保持停止，需人工核实备份和当前状态后恢复。过程和结果写进 `data/backups/rollback-<时间>.log.<随机后缀>`，开始时会打印路径，里面有恢复服务的命令；断开 SSH 后看它。迁移曾执行离线 schema 追平（存在 `pre-catchup/`）时，追平后的数据库不一定兼容原运行时，脚本拒绝自动回退；应由管理员核实 `pre-catchup/` 原始快照和对应运行时后恢复。不要删除完整性标记或移走最新备份来绕过检查。
 
 ### 回滚报“原 SQLite 或 WAL 与备份不一致”
 
@@ -186,9 +187,17 @@ EOF
 
 ### 回滚到 SQLite 之后，想再次迁移
 
-第 1 步不会清空 PostgreSQL。上次迁移的数据还在时直接重跑：已有的记录保留旧值（回滚期间在 SQLite 上的修改带不过去），没有账号分组关系时 `groups` 表会被 SQLite 的内容整表覆盖，最后校验失败、控制面停住。所以重跑第 1 步之前，先把旧库改名保留，再建一个同名空库。
+第 1 步不会清空 PostgreSQL。新版 `install.sh`（`curl … main` 取到的就是它，要等带这项检查的版本发布后）会在停服和写 PostgreSQL 之前查目标库，里面已有上次迁移或使用过的数据时直接中止：
 
-如果已经直接重跑、控制面停住了，先执行上面的 `curl … db-rollback` 恢复，再做下面的步骤。
+```
+PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）
+```
+
+看到这行提示时，控制面照常在运行。按下面的步骤把旧库改名保留、建一个同名空库，再重跑第 1 步。
+
+首次迁移中途失败、恢复后重试，也会看到这行提示。这时库里只有那次没完成的迁移写的数据，同样按下面改名。
+
+更早的 `install.sh` 没有这项检查，直接重跑会出问题：PostgreSQL 里已有的记录保留旧值（回滚期间在 SQLite 上的修改带不过去），没有账号分组关系时 `groups` 表会被 SQLite 的内容整表覆盖，最后校验失败、控制面停住。这时先执行上面的 `curl … db-rollback` 恢复，再做下面的步骤。
 
 ```bash
 sudo bash -eu <<'EOF'
@@ -204,7 +213,7 @@ SQL
 EOF
 ```
 
-然后重新执行第 1 步。旧库 `vm2api_before_remigrate_<时间>` 留在同一个 PostgreSQL 里，上次切换后写入的数据在里面，不会自动合并到新库。以上只适用于本机容器里的 PostgreSQL。
+然后重新执行第 1 步。旧库 `vm2api_before_remigrate_<时间>` 留在同一个 PostgreSQL 里，上次切换后写入的数据在里面，不会自动合并到新库。以上只适用于本机容器里的 PostgreSQL。用 `--database-url` 指向外部库时，请换一个空库；本机没有能用的 `psql` 或连不上时，脚本只打印一行提醒、不拦截。
 
 ---
 

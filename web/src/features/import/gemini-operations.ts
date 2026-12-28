@@ -8,6 +8,7 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import { untilNextPoll } from '@/lib/query-poll'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
 import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
@@ -56,11 +57,7 @@ export function geminiInventoryOptions() {
     retry: false,
     refetchInterval: ({ state }) => {
       const interval = geminiInventoryRefetchInterval(state.status, state.data)
-      if (!interval || state.fetchStatus !== 'idle') return false
-      // React Query 每次收到席位变化都会重设计时器。按上次清单响应算剩余时间。
-      const last = Math.max(state.dataUpdatedAt, state.errorUpdatedAt)
-      const elapsed = Math.max(0, Date.now() - last)
-      return Math.max(100, interval - elapsed)
+      return interval && untilNextPoll(state, interval)
     },
   })
 }
@@ -94,7 +91,10 @@ export const geminiProxyOptions = queryOptions({
     api<{
       proxies: GeminiProxy[]
       /** `bind_limit_gemini` is present when the server caps Gemini environments per row. */
-      config?: { bind_limit_gemini?: number | null }
+      config?: {
+        bind_limit_gemini?: number | null
+        degraded_pool_ids?: string[]
+      }
     }>('/api/panel/proxies', { signal }),
 })
 
@@ -245,13 +245,16 @@ export function geminiBatchProxyIds(
   chosenId: string,
   rows: readonly { id: string }[],
   count: number,
-  seats: GeminiSeats | null | undefined
+  seats: GeminiSeats | null | undefined,
+  /** Rows kept for degraded accounts: used only when chosen by hand. */
+  dedicatedIds: readonly string[] = []
 ): (string | null)[] {
   if (!seats) return Array.from({ length: count }, () => chosenId || null)
   const chosen = rows.find((proxy) => proxy.id === chosenId)
-  const ordered = chosen
-    ? [chosen, ...rows.filter((proxy) => proxy.id !== chosenId)]
-    : rows
+  const others = rows.filter(
+    (proxy) => proxy.id !== chosenId && !dedicatedIds.includes(proxy.id)
+  )
+  const ordered = chosen ? [chosen, ...others] : others
   const out: (string | null)[] = []
   for (const proxy of ordered) {
     const free = geminiSeatsOf(proxy.id, seats).free
@@ -697,7 +700,8 @@ export async function ensureGeminiOAuthImport({
 
 export const PAYLOAD_ISSUES = {
   gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_payload_source_missing:
+    '尚未安装 CRAGGemini 内核，订阅后请到「设置 › Google › 宿主」下载安装。',
   gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
   gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
   gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',

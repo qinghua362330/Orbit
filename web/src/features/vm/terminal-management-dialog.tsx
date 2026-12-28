@@ -54,6 +54,7 @@ export function TerminalManagementDialog({
     if (!open) close()
   })
   const write = useMutation({
+    networkMode: 'always',
     meta: { vmWrite: true },
     retry: false,
     gcTime: 0,

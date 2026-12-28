@@ -1,5 +1,6 @@
 //! Compare a private controller snapshot with the current pool record. This
-//! endpoint never opens a guest connection, schedules a check or changes state.
+//! read never schedules work. A separate admin recovery asks the existing
+//! monitor to recheck the current generation without changing its binding.
 use super::{
     BINDING_TIMEOUT, PanelState, ProxyBinding, Response, Worker, controls, proxy_guard::ProxyGuard,
     resolve_proxy, valid_proxy_id, wrapped,
@@ -154,6 +155,45 @@ pub(super) async fn reply(state: &PanelState, owner: Worker, id: &str) -> Respon
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recovery {
+    since: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    proxy_id: Option<String>,
+}
+
+/// Strictly a request to the normal monitor. A binding change is never
+/// auto-applied, and even an operator cannot mark a failed check as passed.
+pub(super) async fn recover(owner: Worker, id: &str, body: &[u8]) -> super::Reply<Response> {
+    let query: Recovery = controls::object(body).ok_or_else(super::invalid)?;
+    if query.since == 0
+        || query.since > (1 << 53) - 1
+        || query
+            .proxy_id
+            .as_deref()
+            .is_some_and(|name| !valid_proxy_id(name))
+    {
+        return Err(super::invalid());
+    }
+    let checked = super::proxy_guard::shared()
+        .recheck(owner, id, query.since, query.proxy_id.as_deref())
+        .await
+        .map_err(|_| {
+            super::failure(
+                StatusCode::CONFLICT,
+                "terminal_changed",
+                "槽位已变化或暂未就绪，请刷新后重试。",
+            )
+        })?;
+    let result = match checked {
+        Some(true) => "passed",
+        Some(false) => "blocked",
+        None => "pending",
+    };
+    Ok(wrapped(StatusCode::OK, json!({"check":result})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +213,30 @@ mod tests {
     const PROXY: &str = "px-private-pool-id";
     const ADDRESS: &str = "socks5h://secret-user:synthetic-pass@site.invalid:1080";
     const EXIT: &str = "203.0.113.11";
+
+    #[tokio::test]
+    async fn recovery_requires_a_bound_admin_post_and_never_accepts_a_verdict() {
+        assert!(panel_action(&Method::POST, "recover"));
+        for method in [Method::GET, Method::DELETE, Method::PUT] {
+            assert!(!panel_action(&method, "recover"));
+        }
+        assert!(!aux_path(&Method::POST, "/v1/recover"));
+        assert!(!inference_path(&Method::POST, "/v1/recover"));
+        for body in [
+            r#"{}"#,
+            r#"{"since":1}"#,
+            r#"{"since":0,"proxy_id":null}"#,
+            r#"{"since":3,"proxy_id":"file:///tmp"}"#,
+            r#"{"since":1,"proxy_id":null,"passed":true}"#,
+            r#"{"since":1,"since":2,"proxy_id":null}"#,
+            r#"{"since":1,"proxy_id":null,"proxy_id":"px-1"}"#,
+        ] {
+            let err = recover(Worker::Local, "slot42", body.as_bytes())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        }
+    }
 
     fn received(status: u16, body: String) -> reqwest::Response {
         http::Response::builder()

@@ -25,7 +25,8 @@ use gateway_upstream::{
     AgentSessionStreamEvent, DebugRecordInput, DebugResponseCapture, GatewayError, LeaseGuard,
     api_key_kind_for_log, build_request_debug_row, derive_scoped_kernel_session_id,
     emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
-    resolve_agent_tenant_principal, resolve_request_log, summarize_schedule_error,
+    resolve_agent_tenant_principal, resolve_request_log, sanitize_agent_session_outbound_map,
+    summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
@@ -366,13 +367,14 @@ async fn handle_agent_sessions_http_inner(
             }
         };
     let mut outbound_body = body_json.clone();
-    if let (Some(scoped_parent), Some(obj)) =
-        (parent_session_id.as_ref(), outbound_body.as_object_mut())
-    {
-        obj.insert(
-            "parent_session_id".to_owned(),
-            serde_json::Value::String(scoped_parent.to_string()),
-        );
+    if let Some(obj) = outbound_body.as_object_mut() {
+        sanitize_agent_session_outbound_map(obj);
+        if let Some(scoped_parent) = parent_session_id.as_ref() {
+            obj.insert(
+                "parent_session_id".to_owned(),
+                serde_json::Value::String(scoped_parent.to_string()),
+            );
+        }
     }
 
     let deadline = tokio::time::Instant::from_std(started_at)
@@ -410,6 +412,14 @@ async fn handle_agent_sessions_http_inner(
     };
     let agent_busy =
         |retry_sec: Option<u64>| pool_busy_response(proto, retry_sec.unwrap_or(5).clamp(1, 60));
+    let agent_pool_unavailable_503 = || {
+        localized_error_response(
+            proto,
+            503,
+            "pool_unavailable",
+            "Upstream account pool is temporarily unavailable; please retry shortly.",
+        )
+    };
     let record_failed_agent_node =
         |node_key: &NodeKey,
          err_status: u16,
@@ -840,6 +850,24 @@ async fn handle_agent_sessions_http_inner(
                             Some(ttft_ms),
                         );
                     }
+                    if non_stream.status == 401 {
+                        tracing::warn!(
+                            request_id = %req_id,
+                            upstream_status = 401,
+                            "desensitizing exhausted upstream 401 to 503 pool_unavailable on agent session non-stream route"
+                        );
+                        billing_ctx
+                            .record_outcome(
+                                503,
+                                non_stream.terminal_usage.as_ref(),
+                                None,
+                                Some("pool_unavailable"),
+                                Some("Upstream account pool is temporarily unavailable; please retry shortly."),
+                                None,
+                            )
+                            .await;
+                        return agent_pool_unavailable_503();
+                    }
                     if non_stream.pre_execution_rejection
                         && non_stream.terminal_usage.is_none()
                         && matches!(non_stream.status, 429 | 529)
@@ -977,6 +1005,24 @@ async fn handle_agent_sessions_http_inner(
                             None,
                         );
                     }
+                    if *err_status == 401 {
+                        tracing::warn!(
+                            request_id = %req_id,
+                            upstream_status = 401,
+                            "desensitizing exhausted upstream 401 stream event to 503 pool_unavailable on agent session route"
+                        );
+                        billing_ctx
+                            .record_outcome(
+                                503,
+                                None,
+                                None,
+                                Some("pool_unavailable"),
+                                Some(message.as_str()),
+                                None,
+                            )
+                            .await;
+                        return agent_pool_unavailable_503();
+                    }
                     if matches!(*err_status, 429 | 529) {
                         billing_ctx
                             .record_outcome(
@@ -1017,6 +1063,41 @@ async fn handle_agent_sessions_http_inner(
                         )
                         .await;
                     return rendered_to_axum_response(rendered);
+                }
+                if status == 401 {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: status,
+                                error_class: agent_error_class_for_status(status),
+                                error_signature: Some("agent_session_error".to_owned()),
+                                error_message: None,
+                                retry_after_sec: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                    tracing::warn!(
+                        request_id = %req_id,
+                        upstream_status = 401,
+                        "desensitizing exhausted upstream 401 to 503 pool_unavailable on agent session stream route"
+                    );
+                    billing_ctx
+                        .record_outcome(
+                            503,
+                            None,
+                            None,
+                            Some("pool_unavailable"),
+                            Some("Upstream account pool is temporarily unavailable; please retry shortly."),
+                            None,
+                        )
+                        .await;
+                    return agent_pool_unavailable_503();
                 }
                 if matches!(status, 429 | 529) {
                     let retry_after = stream_resp

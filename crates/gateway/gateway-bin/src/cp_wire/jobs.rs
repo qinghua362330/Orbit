@@ -15,6 +15,8 @@
 //!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
 //!   `routing.usage_probe`);
+//! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
+//! - **Codex credential keep-alive** (`codex-credential-keepalive`, dynamic leader interval);
 //! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
 //! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
 //!   `role.is_overlap()`);
@@ -32,6 +34,7 @@
 
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::inference::KernelSlots;
 use crate::cp_wire::monitors::Monitors;
 use crate::cp_wire::slots::{
     FlusherLifecycleStore, HostEgress, KernelWatchView, SlotPlane, TrackerSink,
@@ -195,6 +198,20 @@ impl UdsKernel {
             token,
         )
     }
+
+    fn slots(&self, vm: &Value, routing: &JsValue, health: &Value) -> Option<KernelSlots> {
+        let root = &self.plane.project_root;
+        KernelSlots::of(root, &self.env, process_arch(), vm, routing, health)
+    }
+
+    /// `launchRustKernel`: the current slot count first, then the start.
+    async fn relaunch(&self, vm: &Value, timeout_ms: u64) -> Value {
+        let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
+        if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
+            slots.write();
+        }
+        self.host.supervisor.restart(vm, timeout_ms, false).await
+    }
 }
 
 impl KernelPort for UdsKernel {
@@ -244,7 +261,7 @@ impl KernelPort for UdsKernel {
             } else {
                 30_000
             };
-            let r = self.host.supervisor.restart(&v, timeout, false).await;
+            let r = self.relaunch(&v, timeout).await;
             let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
             Ok(Ensured {
                 ok: r.get("ok") == Some(&Value::Bool(true)),
@@ -258,8 +275,31 @@ impl KernelPort for UdsKernel {
     fn restart<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Value> {
         Box::pin(async move {
             let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            self.host.supervisor.restart(&v, 30_000, false).await
+            self.relaunch(&v, 30_000).await
         })
+    }
+
+    fn slot_mismatch(&self, vm: &JsObject, health: &Value, routing: &JsValue) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        let slots = self.slots(&v, routing, health)?;
+        // A reload that is already queued applies the new count as well.
+        let queued = (self.plane.runtime.idle_reload.get())
+            .is_some_and(|idle| idle.is_pending(v["id"].as_str().unwrap_or_default()));
+        if queued || slots.uses_cc_node() {
+            return None;
+        }
+        slots.mismatch(health)
+    }
+
+    fn configured_slots(&self, vm: &JsObject) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        self.slots(&v, &JsValue::object(), &Value::Null)?
+            .configured()
+    }
+
+    fn hop_inflight(&self, vm_id: &str) -> u32 {
+        let sched = &self.plane.runtime.sched;
+        sched.node_inflight(&format!("claude_vm:{vm_id}"))
     }
 
     /// The supervisor's start control (`starts`): a create / credential import / install boot of
@@ -549,11 +589,11 @@ impl vm2_oauth::monitor::MonitorHost for RefreshHost {
 
     fn slot_ref(&self, vm: &Value) -> Option<vm2_oauth::refresh::SlotRef> {
         let id = vm.get("id")?.as_str()?;
-        Some(crate::cp_wire::refresh_record::refresh_slot_ref_with(
+        Some(crate::cp_wire::refresh_record::refresh_slot_ref(
             &self.plane.project_root,
             id,
             vm,
-            self.ipv6_enabled(),
+            || self.ipv6_enabled(),
         ))
     }
 
@@ -877,6 +917,90 @@ pub fn register_usage_probe(
     );
 }
 
+/// Independent of usage probes: renew near-expiry Codex credentials through their existing owner.
+pub fn register_codex_credential_keepalive(
+    runner: &Arc<JobRunner>,
+    codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
+    live_routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    role: Arc<RoleCell>,
+) {
+    let last = Arc::new(parking_lot::Mutex::new(None::<std::time::Instant>));
+    runner.register(
+        JobSpec::leader("codex-credential-keepalive", Duration::from_secs(5))
+            .initial_delay(Duration::from_secs(5))
+            .must_finish(),
+        job(move |ctx| {
+            let codex_cred = Arc::clone(&codex_cred);
+            let live_routing = Arc::clone(&live_routing);
+            let last = Arc::clone(&last);
+            let role = Arc::clone(&role);
+            async move {
+                // must_finish protects the current exchange; role closure still stops new slots.
+                let should_stop = || ctx.should_stop() || !role.state().leader_jobs;
+                let cfg = vm2_oauth::monitor::normalize_credential_refresh_config(
+                    (live_routing)().get("credential_refresh"),
+                );
+                if !cfg.enabled || should_stop() {
+                    return Ok(JobOutcome::Skipped("disabled_or_stopped".into()));
+                }
+                let due = {
+                    let mut last = last.lock();
+                    let due = match *last {
+                        Some(at) => at.elapsed() >= Duration::from_secs(cfg.interval_sec),
+                        None => cfg.run_on_start,
+                    };
+                    if last.is_none() || due {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    due
+                };
+                if !due {
+                    return Ok(JobOutcome::Skipped("not_due".into()));
+                }
+                let (refreshed, failed) = codex_cred
+                    .codex_credential_keepalive(
+                        vm2_jscompat::time::now_millis() as i64,
+                        should_stop,
+                    )
+                    .await;
+                tracing::info!(
+                    refreshed,
+                    failed,
+                    "Codex credential keep-alive pass finished"
+                );
+                Ok(JobOutcome::Done)
+            }
+        }),
+    );
+}
+
+/// `siwc-keepalive` (leader, daily): refreshes ChatGPT sign-in credentials that have not rotated for
+/// 7 days, so the 30-day refresh token never lapses on an idle slot.
+pub fn register_siwc_keepalive(
+    runner: &Arc<JobRunner>,
+    codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
+) {
+    runner.register(
+        JobSpec::leader("siwc-keepalive", Duration::from_secs(24 * 3600))
+            .initial_delay(Duration::from_secs(600))
+            .must_finish(),
+        job(move |ctx| {
+            let codex_cred = Arc::clone(&codex_cred);
+            async move {
+                let now_ms = vm2_jscompat::time::now_millis() as i64;
+                let (refreshed, failed) = codex_cred
+                    .siwc_keepalive(now_ms, || ctx.should_stop())
+                    .await;
+                if refreshed + failed == 0 {
+                    return Ok(JobOutcome::Skipped("not_due".into()));
+                }
+                tracing::info!(refreshed, failed, "SIWC keep-alive pass finished");
+                Ok(JobOutcome::Done)
+            }
+        }),
+    );
+}
+
 /// Inputs of [`register`].
 pub struct JobRegisterInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
@@ -893,6 +1017,7 @@ pub struct JobRegisterInputs<'a> {
     pub panel_state: &'a vm2_panel::PanelState,
     pub usage_deps: Arc<vm2_panel::usage::UsageDeps>,
     pub usage_plane: Arc<Usage>,
+    pub codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
     pub backup: Arc<vm2_panel::backup::BackupService>,
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub gemini_plane: &'a GeminiPlane,
@@ -1066,12 +1191,23 @@ pub fn register(
         vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
     }
     vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
+    vm2_crag::shop::jobs::register_seat_settlement(runner, Arc::clone(&i.host.subscription));
 
     // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);
 
     // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
+
+    register_codex_credential_keepalive(
+        runner,
+        Arc::clone(&i.codex_cred),
+        Arc::clone(&i.live_routing),
+        Arc::clone(&i.role),
+    );
+
+    // ChatGPT sign-in keep-alive (Leader-only, daily).
+    register_siwc_keepalive(runner, i.codex_cred);
 
     // Dashboard usage aggregator (Leader-only, 60 s).
     vm2_panel::aggregator::register_job(
@@ -1100,28 +1236,18 @@ pub fn register(
             .timeout(Duration::from_secs(10)),
         job(move |_ctx| {
             let (t, s) = (Arc::clone(&tracker), Arc::clone(&lstore));
-            async move { t.flush(s.as_ref()).await.map(|()| JobOutcome::Done) }
+            async move {
+                crate::cp_wire::slots::flush_lifecycles(&t, &s)
+                    .await
+                    .map(|()| JobOutcome::Done)
+            }
         }),
     );
 
     // Account quota write-behind (`account-quota-flusher`, 1 s, Leader): drains the rows the
     // account book queued (passive header windows #4016, official probes, tier / limit edits)
     // into PG `accounts`. Without it they only reached PG at shutdown or demote.
-    let quota_flusher = i.quota_flusher;
-    runner.register(
-        JobSpec::leader("account-quota-flusher", Duration::from_secs(1))
-            .initial_delay(Duration::from_secs(1))
-            .timeout(Duration::from_secs(30)),
-        job(move |_ctx| {
-            let f = quota_flusher.clone();
-            async move {
-                f.flush()
-                    .await
-                    .map(|_| JobOutcome::Done)
-                    .map_err(|e| e.to_string())
-            }
-        }),
-    );
+    register_quota_flusher(runner, i.quota_flusher);
 
     // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread). Then drop
     // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
@@ -1175,4 +1301,279 @@ pub fn register(
     );
 
     out
+}
+
+const QUOTA_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+fn register_quota_flusher(
+    runner: &Arc<JobRunner>,
+    quota_flusher: vm2_store::flushers::QuotaFlusher,
+) {
+    runner.register(
+        JobSpec::leader("account-quota-flusher", QUOTA_FLUSH_INTERVAL)
+            .initial_delay(QUOTA_FLUSH_INTERVAL)
+            .timeout(Duration::from_secs(30)),
+        job(move |_ctx| {
+            let f = quota_flusher.clone();
+            async move {
+                f.flush()
+                    .await
+                    .map(|_| JobOutcome::Done)
+                    .map_err(|e| e.to_string())
+            }
+        }),
+    );
+}
+
+/// A blocked PG write must not consume the handover release deadline. Give the final
+/// drain one tick; if it is still blocked the old process keeps the batch for shutdown.
+pub(crate) async fn flush_quota_on_demote(flusher: &vm2_store::flushers::QuotaFlusher) {
+    match tokio::time::timeout(QUOTA_FLUSH_INTERVAL, flusher.flush()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "quota flush failed during demotion"),
+        Err(_) => tracing::warn!("quota flush timed out during demotion"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_jobs::TriggerResult;
+    use vm2_store::flushers::QuotaFlusher;
+    use vm2_store::repos::accounts::{AllocationInput, WindowUpdate};
+
+    async fn with_quota_store(test: impl AsyncFnOnce(vm2_store::Store)) {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("quota_{}", uuid::Uuid::new_v4().simple());
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await
+                .unwrap();
+            c.batch_execute(vm2_store::migrations::EMBEDDED_MIGRATIONS[0].1)
+                .await
+                .unwrap();
+        }
+        test(store).await;
+        let c = pool.get().await.unwrap();
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+
+    fn snapshot(f: &QuotaFlusher, id: &str, status: &str) {
+        f.account(
+            serde_json::from_value(serde_json::json!({
+                "account_id": id, "unified": {"5h": {"status": status}}
+            }))
+            .unwrap(),
+        );
+        f.window(WindowUpdate {
+            account_id: id.into(),
+            session_window_status: Some(status.into()),
+            ..Default::default()
+        });
+    }
+
+    async fn blocked_writer(c: &deadpool_postgres::Object, table: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = c
+                    .query_opt(
+                        "SELECT FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                        &[&table],
+                    )
+                    .await
+                    .unwrap();
+                if waiting.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("quota writer did not reach PG")
+    }
+
+    /// Writers which still wait for `table`, once PG had time to learn that they were given up.
+    async fn abandoned_writers(c: &deadpool_postgres::Object, table: &str) -> i64 {
+        let mut waiting = 0;
+        for _ in 0..40 {
+            waiting = c
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE NOT granted AND relation = $1::text::regclass",
+                    &[&table],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        waiting
+    }
+
+    async fn cancel_quota_flush(demote: bool) {
+        with_quota_store(async |store| {
+            let f = QuotaFlusher::new(store.clone());
+            snapshot(&f, "a", "active");
+            snapshot(&f, "b", "active");
+            f.allocation("a", AllocationInput::default());
+            let role = RoleCell::new(vm2_core::role::Role::Leader);
+            let runner = JobRunner::new(tokio::runtime::Handle::current(), role.subscribe(), Duration::ZERO);
+            register_quota_flusher(&runner, f.clone());
+            let c = store.db().write().await.unwrap();
+            c.batch_execute("BEGIN; LOCK TABLE accounts IN SHARE MODE").await.unwrap();
+            let jobs = runner.clone();
+            let run = tokio::spawn(async move { jobs.trigger("account-quota-flusher").await });
+            blocked_writer(&c, "accounts").await;
+            if demote {
+                snapshot(&f, "b", "blocked");
+                role.stop_leader_jobs();
+                assert_eq!(runner.cancel_leader_runs(), ["account-quota-flusher"]);
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(31)).await;
+                tokio::time::resume();
+            }
+            let reason = if demote { "cancelled" } else { "timeout" };
+            assert_eq!(run.await.unwrap(), TriggerResult::Ran(Err(reason.into())));
+            assert_eq!(abandoned_writers(&c, "accounts").await, 0);
+            let next = store.db().hot().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), next.simple_query("SELECT 1"))
+                .await.expect("a busy connection went back to the pool").unwrap();
+            drop(next);
+            let row = c.query_one(
+                "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM account_allocations)",
+                &[],
+            ).await.unwrap();
+            assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+            assert_eq!(f.pending(), (2, 2, 1));
+            if demote {
+                tokio::time::timeout(Duration::from_secs(2), flush_quota_on_demote(&f))
+                    .await.expect("blocked quota write delayed handover");
+                assert_eq!(f.pending(), (2, 2, 1));
+            }
+            c.batch_execute("ROLLBACK").await.unwrap();
+            assert_eq!(f.flush().await.unwrap(), (2, 2, 1));
+            assert_eq!(f.pending(), (0, 0, 0));
+            let status = if demote { "blocked" } else { "active" };
+            for (id, expected) in [("a", "active"), ("b", status)] {
+                let row = c.query_one(
+                    "SELECT extra::jsonb #>> '{unified,5h,status}', session_window_status
+                     FROM accounts WHERE id = $1",
+                    &[&id],
+                ).await.unwrap();
+                assert_eq!(row.get::<_, &str>(0), expected);
+                assert_eq!(row.get::<_, &str>(1), expected);
+            }
+            assert_eq!(store.accounts().allocation_count("a").await.unwrap(), 1);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_timeout_restores_batch() {
+        cancel_quota_flush(false).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_demotion_preserves_newer_snapshot() {
+        cancel_quota_flush(true).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_cancelled_after_commit_keeps_distinct_samples_once() {
+        with_quota_store(async |store| {
+            let f = QuotaFlusher::new(store.clone());
+            let sample = AllocationInput {
+                at: Some("2026-01-01T00:00:00.000Z".into()),
+                ..Default::default()
+            };
+            f.allocation("a", sample.clone());
+            let c = store.db().write().await.unwrap();
+            // Stop the server inside COMMIT, then let it commit without polling the caller again.
+            c.batch_execute(
+                "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN LOCK TABLE account_runtime IN ACCESS SHARE MODE; RETURN NEW; END $$;
+                CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON account_allocations
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()",
+            )
+            .await
+            .unwrap();
+            c.batch_execute("BEGIN; LOCK TABLE account_runtime IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let mut flush = Box::pin(f.flush());
+            tokio::select! {
+                result = &mut flush => panic!("expected a blocked commit, got {result:?}"),
+                _ = blocked_writer(&c, "account_runtime") => {}
+            }
+            c.batch_execute("ROLLBACK").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !c
+                    .query_one("SELECT EXISTS (SELECT FROM account_allocations)", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("commit was not visible");
+            drop(flush);
+            assert_eq!(f.pending(), (0, 0, 1));
+            f.allocation("a", sample);
+            f.flush().await.unwrap();
+            assert_eq!(store.accounts().allocation_count("a").await.unwrap(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_lifecycle_flush_ends_in_pg_and_is_written_by_the_next_one() {
+        with_quota_store(async |store| {
+            let c = store.db().write().await.unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            let f = vm2_store::flushers::LifecycleFlusher::new(store.clone());
+            let event = serde_json::json!({
+                "provider": "openai", "slot_id": "slot", "event_type": "imported"
+            });
+            f.event(event.as_object().unwrap());
+            let table = "credential_lifecycle_events";
+            c.batch_execute(&format!("BEGIN; LOCK TABLE {table} IN SHARE MODE"))
+                .await
+                .unwrap();
+            let mut flush = Box::pin(f.flush());
+            tokio::select! {
+                result = &mut flush => panic!("expected a blocked write, got {result:?}"),
+                _ = blocked_writer(&c, table) => {}
+            }
+            drop(flush);
+            assert_eq!(abandoned_writers(&c, table).await, 0);
+            c.batch_execute("ROLLBACK").await.unwrap();
+            assert_eq!(f.flush().await.unwrap(), (0, 0, 1));
+        })
+        .await;
+    }
 }

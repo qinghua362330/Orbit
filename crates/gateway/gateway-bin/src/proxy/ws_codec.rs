@@ -1,46 +1,13 @@
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
-    // The upgrade precedes response.create. The selected vendor is checked per turn.
-    if let Some(vendors) = routing_raw
-        .get("vendors")
-        .and_then(serde_json::Value::as_object)
-    {
-        return vendors
-            .values()
-            .any(|v| v["scheduler"]["websocket_enabled"] == true);
-    }
-    let root = routing_raw
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing_raw);
-    let ws_ok = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(serde_json::Value::as_bool)
-        != Some(false);
-    let codex_ws_ok = root
-        .get("codex")
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(serde_json::Value::as_bool)
-        != Some(false);
-    ws_ok && codex_ws_ok
+    gateway_proto::is_responses_websocket_enabled(routing_raw)
 }
 
 pub(super) fn codex_upstream_transport_is_http(routing_raw: &serde_json::Value) -> bool {
-    if !is_responses_websocket_enabled(routing_raw) {
-        return true;
-    }
-    let root = routing_raw
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing_raw);
-    root.get("codex")
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+    gateway_proto::codex_upstream_transport_is_http(routing_raw)
 }
 
 pub(crate) const RESPONSES_WS_QUEUE_LIMIT: usize = 32;
@@ -122,6 +89,34 @@ pub(crate) fn ws_error_frame(
     ws_error_frame_value(status, err_type, code, message, param, details, request_id).to_string()
 }
 
+// The WS upgrade has already committed HTTP headers. Forward only a bounded
+// integer Retry-After delay inside the error event for 429/503 responses.
+pub(super) fn ws_retry_after(frame: &mut serde_json::Value, seconds: Option<u64>) {
+    if !matches!(frame["status"].as_u64(), Some(429 | 503)) {
+        return;
+    }
+    if let Some(delay) = seconds.filter(|s| (1..=605_100).contains(s)) {
+        frame["headers"]["retry-after"] = json!(delay.to_string());
+    }
+}
+
+pub(super) fn ws_rendered_error_frame(
+    response: &gateway_proto::wire::RenderedClientResponse,
+) -> serde_json::Value {
+    let mut frame = ws_http_error_to_frame(response.status.as_u16(), &response.body);
+    let values = response.headers.get_all(http::header::RETRY_AFTER);
+    let mut values = values.iter();
+    if let (Some(raw), None) = (values.next(), values.next()) {
+        let seconds = raw
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok());
+        ws_retry_after(&mut frame, seconds);
+    }
+    frame
+}
+
 pub(crate) fn ws_http_error_to_frame(status: u16, raw_body: &[u8]) -> serde_json::Value {
     let parsed: Option<serde_json::Value> = serde_json::from_slice(raw_body).ok();
     let err = parsed
@@ -178,6 +173,15 @@ pub(crate) fn is_ws_protocol_warmup(body: &serde_json::Map<String, serde_json::V
 
 pub(crate) fn decode_ws_response_create_frame(
     frame_bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Value> {
+    decode_ws_response_create_envelope(frame_bytes, &[])
+}
+
+/// A native guest can opt into strict controls while ordinary upstream
+/// requests keep vm2api's inner-value precedence and previous-ID handling.
+pub(super) fn decode_ws_response_create_envelope(
+    frame_bytes: &[u8],
+    strict_fields: &[&str],
 ) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Value> {
     let root: serde_json::Value = serde_json::from_slice(frame_bytes).map_err(|_| {
         ws_error_frame_value(
@@ -264,6 +268,22 @@ pub(crate) fn decode_ws_response_create_frame(
                     None,
                     None,
                 ));
+            }
+        }
+        for &key in strict_fields {
+            if let Some(value) = outer.remove(key) {
+                if merged.get(key).is_some_and(|inner| *inner != value) {
+                    return Err(ws_error_frame_value(
+                        400,
+                        "invalid_request_error",
+                        "conflicting_response_fields",
+                        "Conflicting response.create and response fields",
+                        Some(key),
+                        None,
+                        None,
+                    ));
+                }
+                merged.insert(key.to_owned(), value);
             }
         }
         if !merged.contains_key("generate") {
@@ -446,15 +466,17 @@ pub(super) fn ws_extract_request_defaults(
     (!out.is_empty()).then_some(out)
 }
 
+// Continuation probes usually inspect a full transcript. Borrow array items
+// until replay expansion actually needs to materialize an owned Vec.
 pub(crate) fn normalize_ws_responses_input(
     input: Option<&serde_json::Value>,
-) -> Vec<serde_json::Value> {
+) -> Cow<'_, [serde_json::Value]> {
     match input {
-        Some(serde_json::Value::String(s)) if !s.is_empty() => {
-            vec![json!({ "type": "message", "role": "user", "content": s })]
-        }
-        Some(serde_json::Value::Array(items)) => items.clone(),
-        _ => Vec::new(),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Cow::Owned(vec![
+            json!({ "type": "message", "role": "user", "content": s }),
+        ]),
+        Some(serde_json::Value::Array(items)) => Cow::Borrowed(items),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
@@ -519,9 +541,12 @@ pub(crate) fn expand_ws_previous_response(
             }
         }
     }
-    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
+    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input)).into_owned();
     expanded.extend(snapshot.output.iter().cloned());
-    expanded.extend(normalize_ws_responses_input(body.get("input")));
+    match body.remove("input") {
+        Some(serde_json::Value::Array(items)) => expanded.extend(items),
+        value => expanded.extend(normalize_ws_responses_input(value.as_ref()).into_owned()),
+    }
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
 }
 
@@ -557,7 +582,7 @@ fn estimate_ws_map_bytes(map: Option<&serde_json::Map<String, serde_json::Value>
     .unwrap_or(0)
 }
 
-fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
+pub(super) fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
     items.iter().any(|item| {
         if item
             .get("role")
@@ -580,12 +605,58 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Per-frame Codex window, independent of the handshake and the sticky session id.
+#[derive(Clone, Copy)]
+pub(super) struct CodexWindow {
+    thread: uuid::Uuid,
+    number: u64,
+}
+
+impl CodexWindow {
+    pub(super) fn from_frame(body: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let meta = body.get("client_metadata")?;
+        let (thread, number) = meta.get("x-codex-window-id")?.as_str()?.rsplit_once(':')?;
+        if meta.get("thread_id")?.as_str()? != thread || !number.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            thread: thread.parse().ok()?,
+            number: number.parse().ok()?,
+        })
+    }
+
+    pub(super) fn replaced_by(self, body: &serde_json::Map<String, serde_json::Value>) -> bool {
+        let Some(current) = CodexWindow::from_frame(body) else {
+            return false;
+        };
+        if current.thread != self.thread || current.number <= self.number {
+            return false;
+        }
+        let Some(items) = body.get("input").and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        let mut developer = false;
+        let mut user = false;
+        for item in items {
+            match (item["type"].as_str(), item["role"].as_str()) {
+                (Some("additional_tools"), Some("developer")) => {}
+                (Some("message"), Some("developer")) => developer = true,
+                (Some("message"), Some("user")) => user = true,
+                _ => return false,
+            }
+        }
+        developer && user
+    }
+}
+
 pub(crate) struct WsConnectionReplay {
     max_items: usize,
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
     latest_global: Option<(String, gateway_upstream::ResponseMetadata)>,
+    pub(super) last_codex_window: Option<CodexWindow>,
     total_bytes: usize,
 }
 
@@ -597,6 +668,7 @@ impl WsConnectionReplay {
             items: HashMap::new(),
             order: VecDeque::new(),
             latest_global: None,
+            last_codex_window: None,
             total_bytes: 0,
         }
     }
@@ -696,6 +768,16 @@ impl WsConnectionReplay {
         self.latest_global = Some((id, metadata));
     }
 
+    /// Codex may summarize on a separate socket, then send an ordinary developer/user
+    /// history on this one. A window change alone must not drop tool results or deltas.
+    pub(super) fn is_codex_replacement(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        self.last_codex_window
+            .is_some_and(|window| window.replaced_by(body))
+    }
+
     pub(super) fn implicit_global(
         &self,
         body: &serde_json::Map<String, serde_json::Value>,
@@ -770,7 +852,10 @@ impl WsConnectionReplay {
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, last_snap, true);
+                    // Keep the authorized owner and chain id, but not the old window.
+                    if !self.is_codex_replacement(body) {
+                        expand_ws_previous_response(body, last_snap, true);
+                    }
                     return Ok(chain_sid);
                 }
             }

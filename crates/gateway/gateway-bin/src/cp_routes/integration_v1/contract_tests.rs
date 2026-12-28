@@ -322,7 +322,7 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
         (
             "POST",
             "vms",
-            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_mode":"auto","enable_3os":true,"machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
+            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
         ),
         ("POST", "vms", json!({"zone":"eu","region":"us"})),
         (
@@ -1568,5 +1568,86 @@ async fn api_key_extension_fields_and_routes_only_when_installed() {
         send(&rt, "GET", "sample", Value::Null).await.1["data"],
         "/api/panel/sample"
     );
+    cleanup.await;
+}
+
+#[test]
+fn pool_mortality_route_matches_any_readonly_scope_and_rejects_post() {
+    let matched = match_integration_route(
+        &HttpMethod::GET,
+        &format!("{INTEGRATION_PREFIX}/analytics/pool-mortality"),
+    )
+    .expect("GET analytics/pool-mortality must match");
+    match matched {
+        MatchedRoute::DelegateAnyScope {
+            any_of_scopes,
+            panel_path,
+        } => {
+            assert_eq!(any_of_scopes, &["overview:read", "analytics:read"]);
+            assert_eq!(panel_path, "/api/panel/analytics/pool-mortality");
+        }
+        _ => panic!("expected DelegateAnyScope"),
+    }
+    assert!(
+        match_integration_route(
+            &HttpMethod::POST,
+            &format!("{INTEGRATION_PREFIX}/analytics/pool-mortality"),
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn pool_mortality_accepts_overview_or_analytics_read_and_denies_other_scopes() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "pmscope").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        let uri = req.uri().to_string();
+        axum::Json(json!({
+            "ok": true,
+            "data": { "forwarded": uri }
+        }))
+    });
+    let rt = runtime(store.clone(), panel);
+
+    set_scopes(&store, &["vms:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=24h",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(out["error"]["code"], "scope_denied");
+
+    set_scopes(&store, &["overview:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=6h",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["data"]["forwarded"],
+        "/api/panel/analytics/pool-mortality?window=6h"
+    );
+
+    set_scopes(&store, &["analytics:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=7d&pool_ids=p1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["data"]["forwarded"],
+        "/api/panel/analytics/pool-mortality?window=7d&pool_ids=p1"
+    );
+
     cleanup.await;
 }

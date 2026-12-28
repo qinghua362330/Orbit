@@ -12,7 +12,8 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    AcquireRequest, LeaseId, MemberRole, NodeKey, NodeType, PoolId, Provider, ScopedSessionKey,
+    AcquireRequest, BackendNodeConfig, LeaseId, MemberRole, NodeKey, NodeType, PoolConfig, PoolId,
+    PoolMemberConfig, Provider, ScopedSessionKey,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -37,6 +38,7 @@ pub enum TicketPriority {
 /// (or rolled back & relayed by `AdmissionTicketGuard::drop` if the waiter cancelled).
 #[derive(Clone, Debug)]
 pub struct ReservedSlot {
+    pub(crate) publication: crate::lease::SessionPublication,
     pub lease_id: LeaseId,
     pub node_key: NodeKey,
     pub node_type: NodeType,
@@ -53,6 +55,7 @@ pub struct ReservedSlot {
     pub parent_session_key: Option<ScopedSessionKey>,
     pub(crate) ancestors: Option<Arc<crate::lease::SessionAncestor>>,
     pub daily_account_key: Option<CompactString>,
+    pub daily_image_account_key: Option<CompactString>,
     /// Shared upstream account key reserved in `AccountConcurrency` for this slot.
     pub account_key: Option<CompactString>,
     pub reserved_at_ms: u64,
@@ -83,6 +86,23 @@ impl AdmissionTicket {
         self.claimed
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Whether `node` may take this ticket once it has room.
+    pub fn accepts(
+        &self,
+        snap: &crate::snapshot::IndexedSnapshot,
+        pool: &PoolConfig,
+        member: &PoolMemberConfig,
+        node: &BackendNodeConfig,
+    ) -> bool {
+        self.only_node
+            .as_ref()
+            .is_none_or(|only| *only == node.node_key)
+            && snap
+                .excluded_from_virtual_by_exclusive_pool(&pool.id, &node.node_key, &self.req)
+                .is_none()
+            && crate::admission::request_matches_static_node(pool, member, node, &self.req)
     }
 
     #[inline]

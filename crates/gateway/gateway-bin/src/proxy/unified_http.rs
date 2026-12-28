@@ -516,6 +516,7 @@ async fn handle_unified_http_inner(
         pre_verified_api_key,
         super::KeyOperation::Other,
         Some((req_id.as_str(), &parts)),
+        None,
     )
     .await
     {
@@ -532,15 +533,19 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
-    if endpoint_kind.is_count_tokens()
-        && vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str())
-    {
+    let is_terminal = vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str());
+    if endpoint_kind.is_count_tokens() && is_terminal {
+        let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, "anthropic");
         return crate::terminal_slots::payload::count(
             api_key,
             parts,
             plain_bytes,
-            endpoint_kind,
-            &routing_snap.raw,
+            crate::terminal_slots::client_admission::Policy::new(
+                Arc::clone(dp.failover.pre_dispatch()),
+                routing_snap,
+                req_id,
+                endpoint_kind,
+            ),
         )
         .await;
     }
@@ -557,9 +562,15 @@ async fn handle_unified_http_inner(
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
     });
-    let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
-        Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
-        None => routing_snap,
+    // Terminal keys are pinned to Claude even on OpenAI-compatible wires.
+    // Keep the same applied settings as the Responses WebSocket path.
+    let routing_snap = if is_terminal {
+        dp.fleet_store.routing_for_vendor(routing_snap, "anthropic")
+    } else {
+        match ingress.routing_vendor(dp.fleet_store.as_ref()) {
+            Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
+            None => routing_snap,
+        }
     };
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let keepalive_plan = ingress.keepalive(&routing_snap.raw, panel_diagnostics);
@@ -580,9 +591,8 @@ async fn handle_unified_http_inner(
 
     // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
-    // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
-    // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
-    // in `FailoverRunner::execute_unified` (SSOT).
+    // Ordinary requests run Claude client admission in FailoverRunner. Terminal
+    // inference and local counts use that same gate once, after their model ACL.
     let api_key = &ingress.context().api_key;
 
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
@@ -665,7 +675,7 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
-    if vm2_panel::handlers::keys::is_terminal_key_id(api_key.id.as_str()) {
+    if is_terminal {
         return crate::terminal_slots::inference(
             dp,
             api_key,
@@ -673,7 +683,16 @@ async fn handle_unified_http_inner(
             plain_bytes,
             (inflight, conc_permit, permits.terminal),
             proto,
-            (req_deadline, terminal_clock),
+            (
+                req_deadline,
+                terminal_clock,
+                crate::terminal_slots::client_admission::Policy::new(
+                    Arc::clone(dp.failover.pre_dispatch()),
+                    routing_snap,
+                    req_id,
+                    endpoint_kind,
+                ),
+            ),
         )
         .await;
     }
@@ -698,18 +717,40 @@ async fn handle_unified_http_inner(
                 let api_key = ingress.into_context().api_key;
                 let inflight_owned =
                     Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
-                return crate::p2_routes::handle_image_model_bridge(
-                    dp,
-                    proto,
-                    req_id,
-                    parts,
-                    Arc::unwrap_or_clone(inbound_val),
-                    req_model,
-                    api_key,
-                    conc_permit,
-                    inflight_owned,
-                    ingress_started_at,
-                    req_deadline,
+                let deadline = ingress_started_tokio
+                    + std::time::Duration::from_millis(
+                        gateway_upstream::effective_image_deadline_ms(
+                            eff_cfg.total_retry_deadline_ms,
+                        ),
+                    );
+                let user_agent = parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let dp = dp.clone();
+                let run = Box::pin(async move {
+                    crate::p2_routes::handle_image_model_bridge(
+                        &dp,
+                        proto,
+                        req_id,
+                        parts,
+                        Arc::unwrap_or_clone(inbound_val),
+                        req_model,
+                        api_key,
+                        conc_permit,
+                        inflight_owned,
+                        ingress_started_at,
+                        deadline,
+                    )
+                    .await
+                });
+                return crate::p2_routes::image_keepalive::respond(
+                    keepalive_plan,
+                    Some(endpoint_kind),
+                    user_agent,
+                    run,
                 )
                 .await;
             }
@@ -894,7 +935,7 @@ fn unified_error_canonical(
             let (status, code_str, retryable) = if is_model_unsupported {
                 (404, "model_not_found", false)
             } else if is_queue_full {
-                (503, "pool_capacity_exhausted", true)
+                (429, "pool_queue_full", true)
             } else {
                 let st = sched_err.http_status_code();
                 (st, sched_err.code().as_str(), st == 429 || st >= 500)
@@ -933,18 +974,43 @@ fn unified_error_canonical(
             },
             None,
         ),
+        other => (gateway_error_to_canonical(other), None),
+    }
+}
+
+/// Pure status/code mapping for non-scheduler `GatewayError` variants so timeouts return 504,
+/// store/queue saturation returns 503, and genuine upstream transport errors remain 502.
+pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamError {
+    match err {
+        GatewayError::UpstreamTimeout(msg) => {
+            warn!(error = %msg, "unified dataplane upstream timeout");
+            CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: msg,
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
+        GatewayError::Store(store_err) => {
+            warn!(error = %store_err, "unified dataplane store unavailable");
+            CanonicalStreamError {
+                code: CompactString::const_new("service_unavailable"),
+                message: store_err.to_string(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
         e => {
             warn!(error = %e, "unified dataplane execution error");
-            (
-                CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: e.to_string(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                },
-                None,
-            )
+            CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
         }
     }
 }
@@ -1037,7 +1103,7 @@ impl PreCommitErrorCtx {
 
 /// Recovers the canonical error from a rendered JSON error response so it can be re-encoded as
 /// the inbound protocol's SSE error event with the same status and code.
-pub(super) fn canonical_from_rendered(
+pub(crate) fn canonical_from_rendered(
     proto: WireProtocol,
     rendered: &gateway_proto::wire::RenderedClientResponse,
 ) -> CanonicalStreamError {
@@ -1171,4 +1237,32 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::gateway_error_to_canonical;
+    use gateway_upstream::GatewayError;
+
+    #[test]
+    fn gateway_error_to_canonical_splits_504_503_502() {
+        let timeout_err =
+            gateway_error_to_canonical(GatewayError::UpstreamTimeout("first-byte timeout".into()));
+        assert_eq!(timeout_err.status, 504);
+        assert_eq!(timeout_err.code.as_str(), "gateway_timeout");
+        assert!(timeout_err.retryable);
+
+        let store_err = gateway_error_to_canonical(GatewayError::Store(
+            gateway_store::StoreError::Database("pool saturated".into()),
+        ));
+        assert_eq!(store_err.status, 503);
+        assert_eq!(store_err.code.as_str(), "service_unavailable");
+        assert!(store_err.retryable);
+
+        let transport_err =
+            gateway_error_to_canonical(GatewayError::Upstream("connection reset".into()));
+        assert_eq!(transport_err.status, 502);
+        assert_eq!(transport_err.code.as_str(), "upstream_error");
+        assert!(transport_err.retryable);
+    }
 }

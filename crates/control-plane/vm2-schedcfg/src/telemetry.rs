@@ -78,28 +78,25 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
         crate::js::path(Some(vm), &["proxy", "id"]),
         prop(Some(vm), "proxy_id"),
     );
-    let vm_id = prop(Some(vm), "id")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| to_js_string(Some(v)));
-    let mut hit = if truthy(pid) {
+    // A stale reverse listing cannot stand in for a deleted, explicitly named exit.
+    let hit = if truthy(pid) {
         let id = to_js_string(pid);
         pool.rows
             .iter()
             .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str()))
     } else {
-        None
+        prop(Some(vm), "id")
+            .and_then(Value::as_str)
+            .and_then(|vid| {
+                pool.rows.iter().find(|r| {
+                    vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
+                        .iter()
+                        .any(|b| b == vid)
+                })
+            })
     };
-    if hit.is_none() {
-        if let Some(vid) = &vm_id {
-            hit = pool.rows.iter().find(|r| {
-                vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
-                    .iter()
-                    .any(|b| b == vid)
-            });
-        }
-    }
     let Some(row) = hit else {
-        return true;
+        return !truthy(pid);
     };
     let row_v = JsValue::Object(row.clone());
     if vm2_sched_helpers::slot::socks::proxy_blocked_reason(Some(&row_v), pool.ipv6_enabled)
@@ -107,7 +104,8 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
     {
         return false;
     }
-    let enabled = row.get("enabled") != Some(&JsValue::Bool(false));
+    // PG row_to_json supplies INTEGER 0/1, the in-memory pool supplies booleans.
+    let enabled = row.get("enabled").is_some_and(JsValue::truthy);
     if vm2_sched_helpers::slot::naming::is_local_egress_proxy(Some(&row_v)) {
         return enabled;
     }
@@ -151,6 +149,9 @@ pub struct SlotLive {
     /// `TelemetrySource::ControlPlane` fact: the engine ignores it for data-plane-owned node types,
     /// whose ledger the data plane feeds itself, so the two writers never overwrite each other.
     pub daily_sessions_used: Option<u32>,
+    /// Images generated today by this Codex slot's account in the gate's reset zone
+    /// (hydrated from PG `usage_logs`). `None` = omitted (zero diff when off).
+    pub daily_images_used: Option<u32>,
 }
 
 /// What `#resolveClaudeGateInputs` resolved plus the per-slot live gate state.
@@ -480,13 +481,18 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 &sctx,
                 l.daily_sessions_used,
             ) {
-                if let (Some(restricted_ids), Value::Object(m)) =
-                    (input.openai_degraded_restricted_vm_ids.as_ref(), &mut u)
-                {
+                if let (Some(states), Value::Object(m)) = (input.openai_degraded.as_ref(), &mut u) {
+                    m.insert(
+                        "openai_degraded".into(),
+                        Value::Bool(states.contains_key(&id)),
+                    );
                     m.insert(
                         "openai_degraded_restricted".into(),
-                        Value::Bool(restricted_ids.contains(&id)),
+                        Value::Bool(states.get(&id) == Some(&true)),
                     );
+                }
+                if let (Some(used), Value::Object(m)) = (l.daily_images_used, &mut u) {
+                    m.insert("daily_images_used".into(), json!(used));
                 }
                 out.push(u);
             }
@@ -594,6 +600,77 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reload_keeps_weight_separate_from_restriction_and_quota() {
+        let now = 1_800_000_000_000u64;
+        let reset = now + 36 * 3_600_000;
+        let mut input = crate::TopologyInput {
+            now_ms: now as f64,
+            vms: vec![
+                json!({"id":"c", "platform":"openai", "status":"running", "codex":{}, "policy":{"priority":10}, "schedule_level_manual":8, "reset_7d":reset}),
+            ],
+            db_pools: vec![
+                json!({"id":"p", "members":[{"node_type":"codex_vm","node_id":"c","weight_tier_override":9,"sub_weight_override":23}]}),
+            ],
+            routing: json!({"vendors":{"openai":{"scheduler":{"reset_priority":false}}}}),
+            ..Default::default()
+        };
+        let live = BatchLive {
+            ipv6_enabled: false,
+            proxy_pool: None,
+            ctx: &LiveCtx::default(),
+            omit_codex_dynamic: true,
+            slot_live: &|_| SlotLive::default(),
+            gemini_external: &|_, _| 0.0,
+        };
+        for gate in [None, Some(false), Some(true), None] {
+            input.openai_degraded = Some(gate.map(|r| ("c".to_string(), r)).into_iter().collect());
+            let config = crate::build_config_snapshot(&input).snapshot;
+            let node = &config["nodes"][0];
+            assert_eq!(node["weight_tier"], if gate.is_some() { 1 } else { 6 });
+            let pool = config["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "p")
+                .unwrap();
+            assert!(pool["members"][0]["weight_tier_override"].is_null());
+            assert_eq!(pool["members"][0]["sub_weight_override"], 23);
+            let row: scheduler_proto::NodeTelemetryUpdate =
+                serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
+            assert_eq!(row.openai_degraded, Some(gate.is_some()));
+            assert_eq!(row.openai_degraded_restricted, Some(gate == Some(true)));
+            assert_eq!(row.codex_weight_reset_7d_at_ms, Some(reset));
+            assert_eq!(row.quota_reset_7d_at_ms, None);
+        }
+        input.openai_degraded = None;
+        let unknown = build_telemetry_batch(&input, &live).remove(0);
+        assert!(unknown.get("openai_degraded").is_none());
+        assert!(unknown.get("openai_degraded_restricted").is_none());
+    }
+
+    #[test]
+    fn proxy_readiness_uses_reverse_bindings_only_for_legacy_slots() {
+        use vm2_sched_helpers::slot::json_bridge::object_from_serde;
+        let ready = |vm: &Value, row: Value| {
+            let rows = [object_from_serde(&row).unwrap()];
+            let pool = ProxyView {
+                rows: &rows,
+                ipv6_enabled: false,
+            };
+            claude_update(vm, None, 0., false, Some(&pool), None).unwrap()["proxy_ready"] == true
+        };
+        let vm = json!({"id":"vm-1", "status":"running", "proxy":{"id":"px-1"}});
+        let stale = json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":1});
+        assert!(!ready(&vm, stale));
+        assert!(ready(&vm, json!({"id":"px-1", "enabled":1})));
+        let legacy = json!({"id":"vm-1", "status":"running"});
+        assert!(!ready(
+            &legacy,
+            json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":false})
+        ));
+    }
 
     fn update(vm: Value) -> Value {
         claude_update_live(

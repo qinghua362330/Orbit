@@ -206,6 +206,37 @@ fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and
 }
 
 #[test]
+fn multipart_image_edit_integer_fields_pass_the_image_key_checks() {
+    let parse = |partial_images: &str| {
+        let mut raw = Vec::new();
+        for (name, value) in [
+            ("model", "gpt-image-2.6-sunburst"),
+            ("prompt", "Add a hat"),
+            ("stream", "true"),
+            ("partial_images", partial_images),
+            ("output_compression", "80"),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        raw.extend_from_slice(
+            b"--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n0000\r\n--b--\r\n",
+        );
+        let body = normalize_image_edit_body(&raw, "multipart/form-data; boundary=b", false)
+            .expect("multipart image edit must parse");
+        let model = gateway_ir::resolve_image_model("gpt-image-2.6-sunburst").unwrap();
+        ImageRequest::parse(body, model, "/v1/images/edits").is_ok()
+    };
+    assert!(parse("2"));
+    assert!(!parse("1.5"));
+    assert!(!parse("4"));
+}
+
+#[test]
 fn parse_iso_timestamp_handles_multibyte_utf8_timezone() {
     assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—:0").is_none());
     assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—").is_none());
@@ -1222,6 +1253,19 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     assert!(resp_sse.contains("event: response.completed\n"));
     assert!(!resp_sse.contains("[DONE]"));
 
+    // A GIF product keeps its own MIME label.
+    let gif = json!({ "output_format": "gif", "data": [{ "b64_json": "R0lG" }] });
+    let ImageBridgeRendered::Json(gif_chat) =
+        render_image_model_answer(WireProtocol::OpenAiChat, &gif, "gpt-image-2", false, false)
+            .unwrap()
+    else {
+        panic!("expected chat JSON");
+    };
+    assert_eq!(
+        gif_chat["choices"][0]["message"]["content"],
+        "![image 1](data:image/gif;base64,R0lG)"
+    );
+
     // 5. Empty upstream data -> upstream_invalid_body
     let empty_err = render_image_model_answer(
         WireProtocol::OpenAiChat,
@@ -1232,20 +1276,6 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     )
     .unwrap_err();
     assert_eq!(empty_err.code, "upstream_invalid_body");
-
-    // 6. Stream errors
-    let chat_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiChat,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(chat_err_sse.starts_with("data: ") && chat_err_sse.contains("\"code\":\"boom\""));
-    let resp_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiResponses,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(
-        resp_err_sse.starts_with("event: error\n") && resp_err_sse.contains("\"code\":\"boom\"")
-    );
 }
 
 #[tokio::test]
@@ -1492,7 +1522,10 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
     }
 
-    struct StubFleet;
+    #[derive(Default)]
+    struct StubFleet {
+        gemini_probed: std::sync::atomic::AtomicBool,
+    }
     impl FleetSnapshotStore for StubFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
             Arc::new(RoutingSnapshot::default())
@@ -1511,6 +1544,17 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
         fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
             Err(StoreError::NotFound("unused".to_owned()))
+        }
+        fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+            if !self.gemini_probed.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let ids: &[&str] = match node_key {
+                "gemini_env:a" => &["gemini-3.1-pro-low", "gemini-3.1-pro-high"],
+                "gemini_env:b" => &["claude-opus-5-5-high", "gemini-2.5-flash"],
+                _ => return None,
+            };
+            Some(Arc::new(ids.iter().map(|id| (*id).to_owned()).collect()))
         }
     }
 
@@ -1613,6 +1657,31 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         ..PoolConfig::default()
     };
 
+    let gemini = |id: &str| {
+        let key = format!("gemini_env:{id}");
+        make_node(&key, NodeType::GeminiEnv, id, Provider::Google, None)
+    };
+    let gemini_pool = |pool: &'static str, envs: &[&str]| PoolConfig {
+        id: CompactString::const_new(pool),
+        enabled: true,
+        provider_scope: ProviderScope::Google,
+        members: envs
+            .iter()
+            .map(|id| PoolMemberConfig {
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::from(*id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 0,
+            })
+            .collect(),
+        ..PoolConfig::default()
+    };
+
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-models-scope"),
@@ -1620,8 +1689,12 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            nodes: vec![codex_pro, codex_free, claude_vm],
-            pools: vec![pool_openai],
+            nodes: vec![codex_pro, codex_free, claude_vm, gemini("a"), gemini("b")],
+            pools: vec![
+                pool_openai,
+                gemini_pool("__virtual_gemini__", &["a", "b"]),
+                gemini_pool("pool_gem_a", &["a"]),
+            ],
             ..Default::default()
         },
         active_sticky_bindings: vec![],
@@ -1693,8 +1766,34 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         },
     );
 
+    keys.insert(
+        "k_gem".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "gemini" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_gem_a".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_a"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_gem_a")],
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "gemini",
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_gem_a"
+            })),
+            ..Default::default()
+        },
+    );
+
     let auth: Arc<dyn AuthStore> = Arc::new(StubAuth { keys });
-    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+    let stub_fleet = Arc::new(StubFleet::default());
+    let fleet: Arc<dyn FleetSnapshotStore> = stub_fleet.clone();
     let log: Arc<dyn LogSink> = Arc::new(StubLog);
     let crag = Arc::new(CragUdsClient::new(
         std::env::temp_dir(),
@@ -1863,6 +1962,43 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+
+    // 6. Gemini models come from what the key's own accounts were probed to offer, minus the ones
+    // switched off by the policy. Without probe data the policy list stands in.
+    let list = |key: &'static str, route: ModelsEndpointRoute| {
+        let call = &call;
+        async move {
+            let (st, v) = call(key, route).await;
+            assert_eq!(st, StatusCode::OK);
+            let (rows, field) = match v["data"].as_array() {
+                Some(rows) => (rows, "id"),
+                None => (v["models"].as_array().unwrap(), "name"),
+            };
+            rows.iter()
+                .map(|m| m[field].as_str().unwrap().replace("models/", ""))
+                .collect::<std::collections::BTreeSet<_>>()
+        }
+    };
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    let v1 = || ModelsEndpointRoute::ListOpenAi { v1: true };
+    for key in ["k_gem", "k_gem_a"] {
+        let fallback = list(key, v1()).await;
+        assert!(fallback.contains("gemini-4-neon"), "{key}: {fallback:?}");
+        assert!(
+            !fallback.contains("gemini-2.5-flash"),
+            "{key}: {fallback:?}"
+        );
+    }
+    stub_fleet
+        .gemini_probed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for route in [v1(), ModelsEndpointRoute::ListGeminiV1Beta] {
+        assert_eq!(
+            list("k_gem", route).await,
+            set(&["anti-claude-opus-5-5", "gemini-3.1-pro"])
+        );
+        assert_eq!(list("k_gem_a", route).await, set(&["gemini-3.1-pro"]));
+    }
 }
 
 #[tokio::test]
@@ -1894,4 +2030,52 @@ async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
     for leaked in ["vm-7", "__virtual_codex__", "details", "no eligible"] {
         assert!(!text.contains(leaked), "{leaked} leaked: {text}");
     }
+}
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
+}
+
+#[test]
+fn codex_op_headers_drop_workspace_metadata_only_when_asked() {
+    let turn = json!({"session_id": "s1", "workspaces": {"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }}});
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_str(&turn.to_string()).unwrap(),
+    );
+    let sent = |strip, scope| {
+        let out = build_sanitized_codex_op_headers(&headers, false, strip, "cvm1", scope);
+        serde_json::from_str::<serde_json::Value>(&out["x-codex-turn-metadata"]).unwrap()
+    };
+    assert_eq!(sent(false, None), turn);
+    assert_eq!(sent(true, None), json!({"session_id": "s1"}));
+
+    // Key isolation rewrites the same header; both settings apply together.
+    let routing = json!({"codex": {"session_isolation_by_key": true}});
+    let scope = gateway_platform::codex_oauth::CodexKeyScope::from_routing(&routing, "key-a");
+    assert_eq!(
+        sent(true, scope),
+        json!({"session_id": scope.unwrap().id("s1")})
+    );
 }

@@ -207,6 +207,8 @@ describe('测试失败只返回固定诊断和受信请求 ID', () => {
   const receipt = 'req_' + 'b'.repeat(32)
   it.each([
     ['409', '会话冲突'],
+    ['403', '是否暂停接单'],
+    ['terminal_dispatch_paused', '槽位已暂停接单'],
     ['terminal_proxy_unavailable', '同步出口'],
     ['raw-private-code', '模型未正常完成'],
   ])(
@@ -243,6 +245,7 @@ describe('测试失败只返回固定诊断和受信请求 ID', () => {
   )
   it.each([
     [503, 'terminal_proxy_unavailable', '同步出口'],
+    [403, 'terminal_dispatch_paused', '槽位已暂停接单'],
     [403, 'api_key_expired', '已过期'],
     [403, 'api_key_disabled', '已停用'],
     [401, 'authentication_error', '身份验证失败'],
@@ -254,13 +257,16 @@ describe('测试失败只返回固定诊断和受信请求 ID', () => {
     'HTTP %i 报错 %s 有明确处理建议，不重试',
     async (status, code, hint) => {
       local()
+      // A pause rejects before the model turn and has no usage receipt.
+      const preclaim = code === 'terminal_dispatch_paused'
+      const requestId = preclaim ? receipt.replace('req_', 'pre_') : receipt
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(fixture())
         .mockResolvedValueOnce(
           Response.json(
             { error: { code, message: 'secret-value' } },
-            { status, headers: { 'X-Request-ID': receipt } }
+            { status, headers: { 'X-Request-ID': requestId } }
           )
         )
       vi.stubGlobal('fetch', fetch)
@@ -269,7 +275,7 @@ describe('测试失败只返回固定诊断和受信请求 ID', () => {
       expect(error).toMatchObject({
         stage: 'message',
         status,
-        receipt,
+        receipt: preclaim ? undefined : receipt,
         uncertain: false,
         code: status === 409 ? undefined : code,
         message: expect.stringContaining(hint),
@@ -280,6 +286,21 @@ describe('测试失败只返回固定诊断和受信请求 ID', () => {
       expect(fetch).toHaveBeenCalledTimes(2)
     }
   )
+  it('旧节点的通用 403 提示检查接单和 Key 权限，不认定已暂停', () => {
+    const error = new ProbeFailure('message', 403, '403')
+    expect(error.code).toBeUndefined()
+    expect(error.message).toContain('权限')
+    expect(error.message).toContain('是否暂停接单')
+    expect(error.message).not.toContain('槽位已暂停接单')
+    for (const failure of [
+      new ProbeFailure('message', 401, 'terminal_dispatch_paused'),
+      new ProbeFailure('key', 403, 'terminal_dispatch_paused'),
+      new ProbeFailure('runtime', 403, 'unknown'),
+    ]) {
+      expect(failure.code).toBeUndefined()
+      expect(failure.message).not.toContain('暂停接单')
+    }
+  })
   it.each([
     ['private-error', receipt + 'x'],
     ['__proto__', receipt.toUpperCase()],

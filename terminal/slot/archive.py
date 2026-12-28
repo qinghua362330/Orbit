@@ -577,6 +577,7 @@ class Archive:
         alternates=(),
         echoes=(),
         search_from=None,
+        batch=None,
     ):
         # Only the transition writing a new user turn may insert a row.
         expected = {
@@ -622,10 +623,18 @@ class Archive:
         # A stale worker must never insert a row after an explicit release.
         statement = _UPDATE if slot.version else _INSERT
         db = self._db()
-        reserve = phase == "running" and slot.input_digest is not None
-        if reserve or echoes:
+        # An ordinary tool delivery has no input_digest. A synchronized
+        # client ID replacement does: commit it before publishing to MCP.
+        reserve = phase in ("running", "delivering") and slot.input_digest is not None
+        if batch and phase != "waiting_tool":
+            raise Failure(409, "Invalid tool handoff transition")
+        unique_batch = False
+        atomic = reserve or echoes or batch
+        if atomic:
             db.execute("BEGIN IMMEDIATE")
         try:
+            if reserve and phase == "delivering":
+                self.check_input(slot.owner, slot.input_digest, slot.affinity)
             if db.execute(statement, fields).rowcount != 1:
                 raise Failure(409, "Session changed. Reload before continuing.")
             if reserve:
@@ -642,19 +651,35 @@ class Archive:
                         "INSERT OR IGNORE INTO history_inputs VALUES (?,?,?)",
                         (fields["owner"], alternate, slot.id),
                     )
+            if batch:
+                # Reuse the owner-scoped, session-lifetime input index. Only a
+                # digest is retained. This deliberately includes retired claims
+                # and sessions whose callers have never submitted a result.
+                unique_batch = (
+                    db.execute(
+                        "SELECT 1 FROM history_inputs WHERE owner=? AND fingerprint=? LIMIT 1",
+                        (fields["owner"], batch),
+                    ).fetchone()
+                    is None
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO history_inputs VALUES (?,?,?)",
+                    (fields["owner"], batch, slot.id),
+                )
             if echoes:
                 db.executemany(
                     "INSERT INTO history_echoes VALUES (?,?,?,?,?,?,?)",
                     ((*echo, slot.id) for echo in echoes),
                 )
-            if reserve or echoes:
+            if atomic:
                 db.execute("COMMIT")
         except BaseException:
-            if (reserve or echoes) and db.in_transaction:
+            if atomic and db.in_transaction:
                 db.execute("ROLLBACK")
             raise
         slot.phase = phase
         slot.version += 1
+        return unique_batch
 
     @_storage
     def interrupt(self, slot, reason=None):

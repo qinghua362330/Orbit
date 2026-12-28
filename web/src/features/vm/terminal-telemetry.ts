@@ -1,7 +1,9 @@
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
+import { sessionEpoch } from '@/lib/session'
 import { sameTerminal } from './terminal-commands'
 import { terminalPath, terminalRoot, type TerminalSlot } from './terminal-slots'
+import { checkTerminalWriter, TerminalWriteError } from './terminal-write'
 
 export const policyLabels = {
   disable_nonessential_traffic: '关闭非必要流量',
@@ -44,6 +46,7 @@ export function canManagePolicy(slot: TerminalSlot) {
 
 class PolicyError extends Error {}
 export function policyIssue(error: unknown) {
+  if (error instanceof TerminalWriteError) return error.message
   if (error instanceof PolicyError) return error.message
   if (error instanceof ApiError) {
     if (error.status === 409) return '槽位正忙或设置已变更，请稍后重新读取。'
@@ -93,7 +96,8 @@ async function publish(
   client: QueryClient,
   slot: TerminalSlot,
   revision: number,
-  flags: TerminalFlags
+  flags: TerminalFlags,
+  epoch: number
 ) {
   const queryKey = policyKey(slot)
   await client.cancelQueries({ queryKey, exact: true })
@@ -105,6 +109,7 @@ async function publish(
     disable_feedback_survey: flags.disable_feedback_survey,
     disable_feedback_command: flags.disable_feedback_command,
   })
+  checkTerminalWriter(epoch, client)
   const receipt = parsePolicy(
     await api<TerminalPolicy>(route(slot), {
       ...options,
@@ -113,8 +118,10 @@ async function publish(
       signal: AbortSignal.timeout(45_000),
     })
   )
+  checkTerminalWriter(epoch, client)
   const current = await read(slot, AbortSignal.timeout(30_000))
   await client.cancelQueries({ queryKey, exact: true })
+  checkTerminalWriter(epoch, client)
   client.setQueryData(queryKey, current)
   if (
     current.revision !== receipt.revision ||
@@ -142,6 +149,8 @@ export async function savePolicies(
   ) {
     throw new PolicyError('请选择运行中的原生槽。')
   }
+  const epoch = sessionEpoch()
+  checkTerminalWriter(epoch, client)
   const all = await api<TerminalSlot[]>(terminalRoot, {
     ...options,
     signal: AbortSignal.timeout(30_000),
@@ -151,10 +160,12 @@ export async function savePolicies(
   const failed: { slot: string; message: string }[] = []
   for (const slot of slots) {
     try {
+      checkTerminalWriter(epoch, client)
       const matches = all.filter((s) => s.id === slot.id)
       if (
         matches.length !== 1 ||
         !sameTerminal(slot, matches[0]) ||
+        slot.since !== matches[0].since ||
         !canManagePolicy(matches[0])
       )
         throw new PolicyError('槽位已变化，请刷新。')
@@ -162,9 +173,11 @@ export async function savePolicies(
         revision === undefined
           ? await read(slot, AbortSignal.timeout(30_000))
           : null
+      checkTerminalWriter(epoch, client)
       if (before && sameFlags(flags, before))
         client.setQueryData(policyKey(slot), before)
-      else await publish(client, slot, before?.revision ?? revision!, flags)
+      else
+        await publish(client, slot, before?.revision ?? revision!, flags, epoch)
       verified.push(slot.id)
     } catch (error) {
       failed.push({ slot: slot.id, message: policyIssue(error) })

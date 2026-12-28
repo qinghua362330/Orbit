@@ -73,8 +73,23 @@ def test_maintenance_remote_release_resolution_and_version_ordering():
         else:
             raise AssertionError(f"resolve_release accepted invalid tag {invalid!r}")
 
-    # Legacy non-CRAG bundles remain strictly pinned to catalog.json.
+    # Without a bundled release, no id means the newest release of the subscription.
+    pinned_release, daemon.release = daemon.release, None
+    assert daemon.resolve_release(None) == {
+        "id": None, "version": None, "cli_version": None, "pinned": False,
+    }
+    assert daemon.resolve_release("payload-2026.11.25-gemini-0.4.7")["version"] == "0.4.7"
     daemon.crag_bundle = False
+    for release_id in (None, "payload-2026.11.25-gemini-0.4.7"):
+        try:
+            daemon.resolve_release(release_id)
+        except gm.Failure as error:
+            assert (error.status, error.code) == (409, "gemini_maintenance_local_payload_source_required")
+        else:
+            raise AssertionError("local-only bundle resolved a release")
+    daemon.release = pinned_release
+
+    # Legacy non-CRAG bundles remain strictly pinned to catalog.json.
     try:
         daemon.resolve_release("payload-2026.11.25-gemini-0.4.7")
     except gm.Failure as error:
@@ -230,7 +245,8 @@ def test_agy_snapshot_checks_and_stat_cache():
         daemon.guard = threading.Lock()
         daemon.inspect_later = lambda: None
         daemon.service = SimpleNamespace(info=lambda: {})
-        daemon.bundle_version = daemon.control_plane_version = lambda: None
+        daemon.running_version = daemon.control_plane_version = lambda: None
+        daemon.sync_view = lambda info: None
         daemon.assess_sandbox = lambda *args, **kwargs: ("pass", None)
         daemon.payload_status = lambda pending: {
             "state": "installed" if daemon.current.exists() else "not_configured",
@@ -268,6 +284,26 @@ def test_agy_snapshot_checks_and_stat_cache():
             agy.chmod(0o644)
             expect("not executable", "fail", missing)
             assert semantic["file_sha256"].call_count == 5, "mode change did not invalidate cache"
+
+            # Exercise a filesystem where chmod and the preceding read share
+            # the same ctime tick. Keep the inode, bytes and timestamps fixed.
+            stamp = agy.lstat()
+            def same_tick(path, kind):
+                actual = path.lstat()
+                if path != agy:
+                    return actual
+                return SimpleNamespace(
+                    st_dev=stamp.st_dev, st_ino=stamp.st_ino, st_size=stamp.st_size,
+                    st_ctime_ns=stamp.st_ctime_ns, st_mtime_ns=stamp.st_mtime_ns,
+                    st_mode=actual.st_mode, st_uid=actual.st_uid, st_gid=actual.st_gid,
+                )
+
+            with patch.object(gm, "require_root", side_effect=same_tick):
+                agy.chmod(0o755)
+                expect("same tick restored", "pass", None)
+                agy.chmod(0o644)
+                expect("same tick revoked", "fail", missing)
+                assert semantic["file_sha256"].call_count == 7
             agy.unlink()
             expect("removed", "fail", missing)
 

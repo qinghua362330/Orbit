@@ -20,6 +20,7 @@ pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_runtime;
+pub mod shutdown;
 pub mod telemetry;
 mod terminal_panel;
 mod terminal_slots;
@@ -47,7 +48,7 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::ApiKeyAuthRecord;
+    use gateway_store::{ApiKeyAuthRecord, AuthStore, BillingDelta};
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -95,6 +96,8 @@ mod tests {
     #[test]
     fn telemetry_paths_match_node_parity() {
         assert!(is_telemetry_path("/api/event_logging/batch"));
+        assert!(is_telemetry_path("/api/event_logging/v2/batch"));
+        assert!(is_telemetry_path("/event_logging/v2/batch"));
         assert!(is_telemetry_path("/api/eval/sdk-123"));
         assert!(is_telemetry_path("/api/claude_code/metrics"));
         assert!(is_telemetry_path(
@@ -109,6 +112,10 @@ mod tests {
         );
         assert_eq!(
             telemetry_intercept_response("/api/event_logging/batch"),
+            json!({})
+        );
+        assert_eq!(
+            telemetry_intercept_response("/api/event_logging/v2/batch"),
             json!({})
         );
     }
@@ -161,7 +168,7 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert!(body.get("role").is_none());
 
-        // 2. Telemetry path short-circuit
+        // 2. Telemetry path short-circuit (including CC 2.1.337+ v2 event_logging batch)
         let resp = app
             .clone()
             .oneshot(
@@ -177,6 +184,23 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["metrics_logging_enabled"], true);
+
+        let resp_v2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/event_logging/v2/batch")
+                    .body(Body::from(r#"{"events":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_v2.status(), StatusCode::OK);
+        let body_v2: Value =
+            serde_json::from_slice(&resp_v2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_v2, json!({}));
 
         // 3. A panel route no Rust handler answers is a 404
         let resp = app
@@ -376,6 +400,8 @@ mod tests {
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
+        assert_eq!(body["billing_uncharged_requests"], 0);
+        assert_eq!(body["billing_staged_bills"], 0);
     }
 
     #[tokio::test]
@@ -428,6 +454,15 @@ mod tests {
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
+        // Nothing charges any more. A bill without a hold tells the two counts apart.
+        assert!(runtime.store.auth.stage_billing_overlay(&BillingDelta {
+            api_key_id: CompactString::const_new("stats"),
+            requests: 1,
+            ..BillingDelta::default()
+        }));
+        let snap = collector.snapshot();
+        assert_eq!(snap.billing_uncharged_requests, 0);
+        assert_eq!(snap.billing_staged_bills, 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

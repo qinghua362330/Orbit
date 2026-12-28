@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, loginRequest, loginTotpRequest } from '@/lib/api'
-import { panelSocketUrl, publicApiBase } from '@/lib/deployment'
+import { panelSocketUrl, publicApiBase, publicEndpoint } from '@/lib/deployment'
 import {
   apiBase,
   clearSession,
@@ -126,6 +126,12 @@ describe('Linux 终端槽沿用现有 vm2api 面板', () => {
     expect(sameOriginPanel()).toBe(true)
     expect(apiBase()).toBe(base)
     expect(publicApiBase('http://127.0.0.1:8787')).toBe(base)
+    vi.stubGlobal('window', { location })
+    expect(publicEndpoint('/v1/messages')).toBe(base + '/v1/messages')
+    expect(publicEndpoint('/orbit/v1/messages')).toBe(base + '/v1/messages')
+    expect(publicEndpoint('https://example.org/custom')).toBe(
+      'https://example.org/custom'
+    )
     expect(terminalPanelAllowed('panel.example', origin, base)).toBe(true)
     expect(terminalPanelAllowed('panel.example', origin, origin)).toBe(false)
     expect(
@@ -203,6 +209,7 @@ describe('Linux 终端槽沿用现有 vm2api 面板', () => {
         .flat()
         .find((item) => item.key === 'remove')
     expect(removal(vm)?.disabled).toBe(false)
+    expect(removal(vm)?.label).toBe('移入回收站')
     expect(removal(running)?.disabled).toBe(true)
   })
   it('真实请求路径带前缀，面板令牌不进入模型请求', async () => {

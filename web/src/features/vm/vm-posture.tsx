@@ -8,10 +8,10 @@ import { claudeTier } from '@/lib/vm-status'
 import { sumVmLifetimeUsage } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { DEGRADATION_LABEL, degradationKey } from './openai-degradation-state'
-import type { TerminalSlot } from './terminal-slots'
 import { terminalRow, terminalTierLabel } from './terminal-vm'
 import {
   average,
+  fleetSeatLimit,
   fleetSummary,
   quotaLevel,
   slotQuota,
@@ -57,13 +57,11 @@ const percent = (n: number | null) => (n == null ? '—' : `${Math.round(n)}%`)
 
 export function VmPlatformTabs({
   vms,
-  terminals,
   kind,
   showGoogle,
   onChange,
 }: {
   vms: Vm[]
-  terminals?: TerminalSlot[]
   kind: VmKindFilter
   /** Google 只对管理员开放。 */
   showGoogle: boolean
@@ -77,23 +75,14 @@ export function VmPlatformTabs({
           const items = vms.filter((vm) => matchesKind(vm, key))
           const counts = { normal: 0, restricted: 0, unavailable: 0 }
           for (const vm of items) counts[vmListState(vm)] += 1
-          const selected =
-            key === 'all' || key === 'claude' ? (terminals ?? []) : []
-          for (const terminal of selected) {
-            if (terminal.state === 'ready') counts.normal++
-            else if (terminal.state === 'error') counts.unavailable++
-            else counts.restricted++
-          }
           return {
             key,
             counts,
-            total: items.length + selected.length,
-            attention:
-              items.filter(needsAttention).length +
-              selected.filter((slot) => slot.state === 'error').length,
+            total: items.length,
+            attention: items.filter(needsAttention).length,
           }
         }),
-    [vms, terminals, showGoogle]
+    [vms, showGoogle]
   )
   return (
     <div role='group' aria-label='平台' className='ve-tabs'>
@@ -274,7 +263,7 @@ function OpenAiProfile({ vms }: { vms: Vm[] }) {
         ]}
       />
       <div className='ve-split'>
-        <Section title='降级检测' note='连续降智会转为受限' />
+        <Section title='降级检测' note='连续命中达到阈值才判为降级' />
         <Distribution
           parts={[
             {
@@ -536,11 +525,11 @@ export function VmPosture({
       }),
     [vms]
   )
-  const lifetime = useMemo(
-    () =>
-      vms.some((vm) => terminalRow(vm)) ? null : sumVmLifetimeUsage(vms).cost,
-    [vms]
-  )
+  const lifetime = useMemo(() => {
+    const managed = vms.filter((vm) => !terminalRow(vm))
+    if (vms.length && !managed.length) return null
+    return sumVmLifetimeUsage(managed).cost
+  }, [vms])
   const { counts, total } = summary
   const health = healthSummary(summary.health)
   const dim = STATES.some((state) => state === filter)
@@ -629,12 +618,15 @@ export function VmPosture({
           </div>
           <div className='ve-split'>
             <div className='ve-sh'>
-              <span title='北京时间'>今日费用</span>
+              <span title='北京时间'>
+                {summary.mixedSources ? '托管槽今日费用' : '今日费用'}
+              </span>
               <span
                 className='ve-life'
                 title='全周期总消耗：各槽位凭证累计，同一账号只算一次'
               >
-                全周期 {lifetime == null ? '—' : fmtUsd(lifetime, 2)}
+                {summary.mixedSources ? '托管槽全周期' : '全周期'}{' '}
+                {lifetime == null ? '—' : fmtUsd(lifetime, 2)}
               </span>
               <b>{summary.cost == null ? '—' : fmtUsd(summary.cost, 2)}</b>
             </div>
@@ -713,7 +705,10 @@ export function VmKpiBand({
       summary.health ? count(health.req) : '—',
       fmtHealthPct(health.pct),
     ],
-    ['今日费用', summary.cost == null ? '—' : fmtUsd(summary.cost, 2)],
+    [
+      summary.mixedSources ? '托管槽今日费用' : '今日费用',
+      summary.cost == null ? '—' : fmtUsd(summary.cost, 2),
+    ],
     [
       '5H 平均剩余',
       percent(average(vms.map((vm) => windowLeft(vm, '5h', now)))),
@@ -722,11 +717,7 @@ export function VmKpiBand({
       '7D 平均剩余',
       percent(average(vms.map((vm) => windowLeft(vm, '7d', now)))),
     ],
-    [
-      '占位',
-      seats.unknown ? '—' : seats.used,
-      `/ ${seats.unlimited ? '不限' : seats.max}`,
-    ],
+    ['占位', seats.unknown ? '—' : seats.used, `/ ${fleetSeatLimit(seats)}`],
     ['请求中', summary.requesting],
     ['槽内排队', summary.queued],
     ...own,

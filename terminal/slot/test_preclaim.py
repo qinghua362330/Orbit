@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from gateway import Handler
+from gateway import DispatchPaused, Handler
 from runtime import Failure
 from schema import Request, digest
 
@@ -63,6 +63,7 @@ class PreclaimTests(unittest.TestCase):
             base_url=None,
             timeout_tools=60,
             deepseek_key=None,
+            passive_quota=None,
             login=Mock(),
             claim=Mock(),
             drop=Mock(),
@@ -74,6 +75,20 @@ class PreclaimTests(unittest.TestCase):
         self.app.save_receipt.assert_not_called()
         self.app.drop.assert_not_called()
         self.app.record.assert_not_called()
+
+    def test_paused_slot_is_distinct_from_auth_failure_and_never_bills(self):
+        self.app.claim.side_effect = DispatchPaused()
+        with channel(self.app) as sock:
+            sock.sendall(packet())
+            status, headers, raw = receive(sock)
+            self.assertEqual(status, 403)
+            self.assertEqual(headers.get_all("X-Should-Retry"), ["false"])
+            self.assertRegex(headers["X-Request-ID"], r"^pre_[a-f0-9]{32}$")
+            self.assertNotIn("X-Session-ID", headers)
+            err = json.loads(raw)["error"]
+            self.assertEqual(err["type"], "permission_error")
+            self.assertEqual(err["code"], "terminal_dispatch_paused")
+        self.assert_no_dispatch()
 
     def test_authenticated_conflicts_reuse_tunnel_but_never_make_receipts(self):
         self.app.claim.side_effect = [

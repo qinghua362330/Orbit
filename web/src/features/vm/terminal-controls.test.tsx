@@ -1,5 +1,9 @@
 import type { ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
@@ -107,6 +111,7 @@ function quota(now = Date.now()): TerminalQuota {
   }
 }
 beforeEach(() => {
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
   vi.stubGlobal('location', {
     hostname: 'localhost',
     origin: 'http://localhost',
@@ -120,6 +125,26 @@ afterEach(() => {
   vi.unstubAllGlobals()
   apiFetch.mockReset()
   client.clear()
+})
+
+it('遥测保存拒绝离线、权限失效和本次启动已变化的写入', async () => {
+  const current = onlineManager.isOnline()
+  try {
+    onlineManager.setOnline(false)
+    await expect(savePolicies(client, [slot], edited)).rejects.toThrow('离线')
+    onlineManager.setOnline(true)
+    client.setQueryData(['panel', 'me'], { role: 'user' })
+    await expect(savePolicies(client, [slot], edited)).rejects.toThrow('管理员')
+    expect(apiFetch).not.toHaveBeenCalled()
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    reply([{ ...slot, since: 8 }])
+    const result = await savePolicies(client, [{ ...slot, since: 7 }], edited)
+    expect(result.verified).toEqual([])
+    expect(result.failed[0].message).toContain('已变化')
+    expect(apiFetch).toHaveBeenCalledTimes(1)
+  } finally {
+    onlineManager.setOnline(current)
+  }
 })
 
 describe('原生槽换号与手动终端', () => {

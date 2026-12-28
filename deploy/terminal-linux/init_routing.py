@@ -11,7 +11,7 @@ import stat
 from pathlib import Path
 
 # Pin the public file in this release. Never copy another deployment's settings.
-TEMPLATE_SHA256 = "734e1088ca7c788bd2ad35983a0055a28b4057d4bd39750fa5efd9395ee11cb5"
+TEMPLATE_SHA256 = "1816b2e798fd3d7f8ebda50dbd7c00a03bf5c51865e15ac761f48a72fa19c8ac"
 TEMPLATE = Path(__file__).absolute().parent.parent.parent / "config/routing.json"
 NAME = "routing.json"
 LIMIT = 8 * 1024 * 1024

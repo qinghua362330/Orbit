@@ -156,11 +156,6 @@ impl SlotsService {
         }
     }
 
-    pub fn with_create_runtime(mut self, rt: Arc<dyn super::create::SlotCreateRuntime>) -> Self {
-        self.create_runtime = Some(rt);
-        self
-    }
-
     /// P6b: the credential / seed routes' runtime and vm2-oauth's single writer.
     pub fn with_cred_runtime(
         mut self,
@@ -177,26 +172,9 @@ impl SlotsService {
         self
     }
 
-    pub fn with_fleet_runtime(mut self, rt: Arc<dyn super::fleet::SlotFleetRuntime>) -> Self {
-        self.fleet_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_sched_runtime(mut self, rt: Arc<dyn super::sched::SlotSchedRuntime>) -> Self {
-        self.sched_runtime = Some(rt);
-        self
-    }
-
+    #[cfg(test)]
     pub fn with_patch_runtime(mut self, rt: Arc<dyn super::patch::SlotPatchRuntime>) -> Self {
         self.patch_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_switch_runtime(
-        mut self,
-        rt: Arc<dyn vm2_slot::lifecycle::kernel_switch::KernelSwitchRuntime>,
-    ) -> Self {
-        self.switch_runtime = Some(rt);
         self
     }
 
@@ -760,6 +738,50 @@ pub async fn get_vm(
 mod tests {
     use super::*;
     use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
+
+    #[test]
+    fn codex_warm_policy_shows_plan_target_and_tightest_limit() {
+        let inputs = ListInputs {
+            routing: json!({"codex":{"ws_limits":{"warm_target":30},"quota":{"max_sessions":5}}}),
+            ..Default::default()
+        };
+        for (own, requested, effective) in [(None, 15, 5), (Some(9), 9, 5), (Some(0), 0, 0)] {
+            let raw = json!({"id":"vm-test","platform":"openai","codex":{"plan_type":"promax"},"policy":{"wsWarmTarget":own}});
+            let list = build_vm_list(
+                std::slice::from_ref(&raw),
+                &inputs,
+                PanelRole::Admin,
+                None,
+                0.,
+            );
+            let detail = build_vm_detail(
+                "vm-test",
+                Some(&raw),
+                &[],
+                &inputs,
+                &DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                0.,
+            )
+            .unwrap();
+            for vm in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(vm["scheduling_inherited"]["ws_warm_target"], 15);
+                assert_eq!(vm["ws_warm_target_override"], own.is_some());
+                assert_eq!(vm["ws_warm_target"], requested);
+                assert_eq!(vm["ws_warm_effective"], effective);
+                assert_eq!(
+                    vm["ws_warm_reasons"],
+                    if effective == 5 {
+                        json!(["quota_sessions"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn list_and_detail_report_the_saved_warmup_even_when_auto_start_is_off() {

@@ -47,6 +47,7 @@ import { canReclaimVm } from '@/features/vm/vm-owner'
 import { useVmPerms, type VmPerms } from '@/features/vm/vm-perms'
 import {
   canRun,
+  lifecycle,
   useTerminalCommand,
   type TerminalCommand,
 } from './terminal-commands'
@@ -404,7 +405,12 @@ export function terminalMenuGroups(
           run: () => command(key, [slot]),
         }
   }
-  const off = '请先启动槽位'
+  const off =
+    slot.state === 'stopping'
+      ? '槽位正在停止，请稍后再试'
+      : slot.state === 'booting'
+        ? '请等待槽位启动完成'
+        : '请先启动槽位'
   const runtime: SlotMenuItem[] = [
     {
       key: 'terminal',
@@ -428,7 +434,7 @@ export function terminalMenuGroups(
       label: start ? '启动' : '停止',
       icon: start ? Power : PowerOff,
       disabled: !canRun(slot, power),
-      title: busy,
+      title: busy || (!canRun(slot, power) ? off : undefined),
       run: () => command(power, [slot]),
     },
     {
@@ -513,26 +519,27 @@ export function terminalMenuGroups(
       ),
     ],
     [
-      unavailable(
-        'service',
-        '恢复服务',
-        LifeBuoy,
-        '原生槽没有托管内核恢复服务'
-      ),
+      {
+        key: 'service',
+        label: '恢复服务',
+        icon: LifeBuoy,
+        run: () => command('service', [slot]),
+      },
     ],
     runtime,
     [
-      unavailable(
-        'recover',
-        '恢复状态',
-        RotateCcw,
-        '原生槽不提供冷却或熔断重置',
-        true
-      ),
+      {
+        key: 'recover',
+        label: '恢复状态',
+        icon: RotateCcw,
+        disabled: !ready,
+        title: ready ? '重新检查当前槽的出口和授权' : off,
+        run: () => command('recover', [slot]),
+      },
       unavailable('reset', '重置实例', RotateCcw, '原生槽不支持重置实例', true),
       {
         key: 'remove',
-        label: '删除',
+        label: lifecycle.delete,
         icon: Trash2,
         destructive: true,
         disabled: !canRun(slot, 'delete'),

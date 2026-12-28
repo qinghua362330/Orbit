@@ -213,6 +213,16 @@ pub(super) fn non_stream_collection_ignores_ping_and_malformed_starts() {
     assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
     assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
     assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
+
+    // Images get 300s, and no default upstream timeout ends them earlier.
+    assert_eq!(crate::effective_image_deadline_ms(120_000), 300_000);
+    assert_eq!(crate::effective_image_deadline_ms(150), 150);
+    for (configured, expected) in [(180, 300), (600, 600), (5, 5)] {
+        assert_eq!(
+            crate::effective_image_timeout(Duration::from_secs(configured)),
+            Duration::from_secs(expected)
+        );
+    }
 }
 
 pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {
@@ -236,6 +246,53 @@ pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_b
         keepalive_pre_commit_deadline_ms(&cfg, &long, true, b"{}"),
         315_000
     );
+}
+
+pub(super) fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress() {
+    let cfg = FailoverConfig::default().resolve_with_routing(&json!({
+        "failover": {
+            "total_retry_deadline_ms": 120_000,
+            "first_byte_timeout_ms": 600_000
+        }
+    }));
+    let routing = json!({});
+    // OpenAI streaming with active keepalive honors `first_byte_timeout_ms + 10s` margin
+    // rather than truncating to `total_retry_deadline_ms` (120s).
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&cfg, &routing, ModelFamily::Openai, b"{}"),
+        610_000
+    );
+    let shorter = FailoverConfig::default().resolve_with_routing(&json!({
+        "failover": {
+            "total_retry_deadline_ms": 120_000,
+            "first_byte_timeout_ms": 300_000
+        }
+    }));
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&shorter, &routing, ModelFamily::Openai, b"{}"),
+        310_000
+    );
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&cfg, &routing, ModelFamily::Claude, b"{}"),
+        120_000
+    );
+
+    // UnifiedIngress on `/v1/responses` also widens its outer deadline to cover OpenAI's 600s budget.
+    let mut ingress = UnifiedIngress::from(UnifiedRequestContext {
+        request_id: "openai-ingress-dl".into(),
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#,
+        ),
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+    });
+    assert!(ingress.keepalive(&routing, false).is_some());
+    assert_eq!(ingress.keepalive_deadline_ms(&cfg, &routing), 610_000);
 }
 
 pub(super) fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
@@ -293,7 +350,316 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
     );
 }
 
-pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+mod final_only;
+
+struct BilingualReply;
+
+#[async_trait::async_trait]
+impl crate::prompt_translation::ReplyInjection for BilingualReply {
+    fn echo(&self) -> String {
+        "提示回显".into()
+    }
+
+    async fn translate(&self, text: &str, cancelled: bool) -> String {
+        assert!(!cancelled);
+        match text {
+            "Now the API files in /home/slot/workspace." => "文件译文 /home/slot/workspace".into(),
+            "EOF text" => "结尾译文".into(),
+            _ => panic!("意外的翻译原文：{text:?}"),
+        }
+    }
+
+    fn segment(&self, shown: &str, translated: &str) -> String {
+        format!("〔{shown}〕{translated}")
+    }
+}
+
+/// 永远等不到结果的翻译服务。
+struct StalledReply;
+
+#[async_trait::async_trait]
+impl crate::prompt_translation::ReplyInjection for StalledReply {
+    fn echo(&self) -> String {
+        String::new()
+    }
+
+    async fn translate(&self, _: &str, _: bool) -> String {
+        std::future::pending().await
+    }
+
+    fn segment(&self, _: &str, _: &str) -> String {
+        unreachable!("没有译文就不会封装")
+    }
+}
+
+/// 翻译等待期间占着执行位：客户端断开后必须马上返回，同批用量仍要记下供取消计费。
+#[tokio::test]
+async fn reply_translation_stops_when_the_client_disconnects_and_keeps_usage() {
+    for by_token in [false, true] {
+        let (tx, rx) = mpsc::channel(1);
+        let token = crate::codex_ws::CancelToken::new();
+        let mut reply = crate::reply_injection::ReplyStream::new(
+            Arc::new(StalledReply),
+            tx,
+            Some(token.clone()),
+        );
+        let mut output = TailOutput::new();
+        let mut mask = GenericStreamMaskState::default();
+        let mut reason = None;
+        let mut limiter = None;
+        let encode = encode_stream_events(
+            completed_tail(),
+            Some(&mut reply),
+            &mut output.restorer,
+            &mut limiter,
+            &mut output.encoder,
+            &mut output.usage,
+            &mut output.collector,
+            &mut output.saw_error_event,
+            &mut output.saw_refusal,
+            &mut reason,
+            &output.id_map,
+            &mut mask,
+            None,
+        );
+        let disconnect = async {
+            tokio::task::yield_now().await;
+            if by_token {
+                token.cancel();
+                Some(rx)
+            } else {
+                drop(rx);
+                None
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(encode, disconnect)
+        })
+        .await
+        .expect("断开后不能继续等翻译");
+        assert_eq!(mask.raw_usage.output_tokens, Some(2));
+        assert!(reason.is_some());
+    }
+}
+
+#[tokio::test]
+async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections() {
+    let mut events = sse_tail_before_tool_use_events();
+    let stop = events.pop().unwrap();
+    events.push(FlatStreamEvent::TextDelta {
+        index: 2,
+        text: "EOF text".into(),
+        phase: None,
+    });
+    events.push(FlatStreamEvent::Usage(FlatUsage {
+        output_tokens: Some(17),
+        ..FlatUsage::default()
+    }));
+    events.push(stop);
+
+    // 两个停止词只出现在展示段里，同时让限额器跨帧暂存英文尾字。
+    let mut limiter = ClientOutputLimiter::new(&["回显".into(), "译文".into()], None, None, false);
+    let (client, _connected) = mpsc::channel(1);
+    let mut reply =
+        crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
+    let mut output = TailOutput::new();
+    output
+        .id_map
+        .record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+    let mut encoder = gateway_proto::wire::anthropic::AnthropicStreamEncoder::new();
+    // 真正的遮罩前缀在工具/Stop 到来时才确定不匹配，不能被译文提前冲掉。
+    let cfg = PersonaResponseMaskConfig::build(
+        &["project.more".into(), "textbook".into()],
+        &Default::default(),
+        "[masked]",
+        false,
+    );
+    let mut mask = GenericStreamMaskState::new(cfg, None);
+    let mut reason = None;
+    let bytes = encode_stream_events(
+        events,
+        Some(&mut reply),
+        &mut output.restorer,
+        &mut limiter,
+        &mut encoder,
+        &mut output.usage,
+        &mut output.collector,
+        &mut output.saw_error_event,
+        &mut output.saw_refusal,
+        &mut reason,
+        &output.id_map,
+        &mut mask,
+        None,
+    )
+    .await;
+    let wire = std::str::from_utf8(&bytes).unwrap();
+    // 合并同块的增量，不依赖路径还原和停止词缓冲分别拆出多少帧。
+    let mut transcript = String::new();
+    for data in wire.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let frame: Value = serde_json::from_str(data).unwrap();
+        if let Some(text) = frame["delta"]["text"].as_str() {
+            transcript.push_str(text);
+        } else if frame["content_block"]["type"] == "tool_use" {
+            transcript.push_str("<tool>");
+        } else if frame["type"] == "message_stop" {
+            transcript.push_str("<stop>");
+        }
+    }
+    assert_eq!(
+        transcript,
+        "提示回显Now the API files in /Users/alice/project.〔Now the API files in /Users/alice/project.〕文件译文 /Users/alice/project<tool>EOF text〔EOF text〕结尾译文<stop>"
+    );
+    assert!(!limiter.unwrap().is_triggered());
+    assert_eq!(reason.as_deref(), Some("tool_use"));
+    assert_eq!(mask.raw_usage.output_tokens, Some(17));
+    assert_eq!(output.usage.output_tokens, Some(17));
+    let collected = output.collector.unwrap().finish().unwrap();
+    assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
+    assert_eq!(collected.blocks.len(), 3);
+    assert_eq!(
+        collected.blocks[0],
+        FlatBlock::text("Now the API files in /Users/alice/project.")
+    );
+    assert!(matches!(&collected.blocks[1], FlatBlock::ToolCall { name, .. } if name == "Bash"));
+    assert_eq!(collected.blocks[2], FlatBlock::text("EOF text"));
+}
+
+#[tokio::test]
+async fn reply_display_does_not_bypass_a_real_stop_sequence() {
+    let mut output = TailOutput::new();
+    let (client, _connected) = mpsc::channel(1);
+    let mut reply =
+        crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
+    let mut limiter = ClientOutputLimiter::new(&["text".into()], None, None, false);
+    let mut reason = None;
+    let bytes = encode_stream_events(
+        completed_tail(),
+        Some(&mut reply),
+        &mut output.restorer,
+        &mut limiter,
+        &mut output.encoder,
+        &mut output.usage,
+        &mut output.collector,
+        &mut output.saw_error_event,
+        &mut output.saw_refusal,
+        &mut reason,
+        &output.id_map,
+        &mut GenericStreamMaskState::default(),
+        None,
+    )
+    .await;
+    let wire = std::str::from_utf8(&bytes).unwrap();
+    assert!(wire.contains("提示回显"));
+    assert!(!wire.contains("结尾译文"));
+    assert!(limiter.unwrap().is_triggered());
+    assert_eq!(reason.as_deref(), Some("stop_sequence"));
+    assert_eq!(output.usage.output_tokens, Some(1));
+    let collected = output.collector.unwrap().finish().unwrap();
+    assert_eq!(collected.stop_reason, FlatStopReason::StopSequence);
+    assert_eq!(collected.blocks, vec![FlatBlock::text("EOF ")]);
+}
+
+#[tokio::test]
+async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
+    // 分别覆盖整批在 EOF 到达、正文在 EOF 续写、只有译文待发（无 Stop）。
+    for split in [0, 2, 3] {
+        let mut events = completed_tail();
+        events[1] = FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "EOF ".into(),
+            phase: None,
+        };
+        events.insert(
+            2,
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "text".into(),
+                phase: None,
+            },
+        );
+        let mut tail = events.split_off(split);
+        if split == 3 {
+            tail.clear();
+        } else {
+            *tail.last_mut().unwrap() = FlatStreamEvent::Stop {
+                reason: FlatStopReason::Refusal,
+                stop_sequence: None,
+                safeguard_results: None,
+            };
+        }
+        let mut output = TailOutput::new();
+        let (client, _connected) = mpsc::channel(1);
+        let mut reply =
+            crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
+        let mut mask = GenericStreamMaskState::default();
+        let mut reason = None;
+        // 两个 token 刚好容纳八个英文字节，回显和译文都不能占用额度。
+        let mut limiter = ClientOutputLimiter::new(&[], Some(2), Some(100), false);
+        let mut bytes = encode_stream_events(
+            events,
+            Some(&mut reply),
+            &mut output.restorer,
+            &mut limiter,
+            &mut output.encoder,
+            &mut output.usage,
+            &mut output.collector,
+            &mut output.saw_error_event,
+            &mut output.saw_refusal,
+            &mut reason,
+            &output.id_map,
+            &mut mask,
+            None,
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(4);
+        flush_stream_tail(
+            &tx,
+            tail,
+            Some(&mut reply),
+            &mut output.restorer,
+            &mut limiter,
+            &mut output.encoder,
+            &mut output.usage,
+            &mut output.collector,
+            &mut output.saw_error_event,
+            &mut output.saw_refusal,
+            &mut reason,
+            &output.id_map,
+            false,
+            None,
+            &mut mask,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        while let Some(chunk) = rx.recv().await {
+            bytes.extend_from_slice(&chunk);
+        }
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(wire.matches("提示回显").count(), 1, "{wire}");
+        assert_eq!(wire.matches("结尾译文").count(), 1, "{wire}");
+        assert!(wire.find("提示回显").unwrap() < wire.find("EOF ").unwrap());
+        assert!(wire.find("text").unwrap() < wire.find("结尾译文").unwrap());
+        assert!(!limiter.unwrap().is_triggered());
+        assert!(!output.saw_error_event);
+        if split == 3 {
+            assert!(reason.is_none());
+            assert!(!wire.contains("[DONE]"));
+            assert!(output.collector.unwrap().finish().is_err());
+        } else {
+            assert!(wire.ends_with("data: [DONE]\n\n"));
+            assert_eq!(reason.as_deref(), Some("refusal"));
+            assert!(output.saw_refusal);
+            assert_eq!(output.usage.output_tokens, Some(2));
+            let collected = output.collector.unwrap().finish().unwrap();
+            assert_eq!(collected.stop_reason, FlatStopReason::Refusal);
+            assert_eq!(collected.blocks, vec![FlatBlock::text("EOF text")]);
+        }
+    }
+}
+
+pub(super) async fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
     let mut id_map = AttemptIdMap::default();
     id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
 
@@ -307,6 +673,7 @@ pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
 
     let bytes = encode_stream_events(
         sse_tail_before_tool_use_events(),
+        None,
         &mut restorer,
         &mut limiter,
         &mut encoder,
@@ -317,7 +684,9 @@ pub(super) fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
         &mut stop_reason,
         &id_map,
         &mut mask_state,
-    );
+        None,
+    )
+    .await;
     let wire = String::from_utf8(bytes.to_vec()).unwrap();
 
     // The client path must be restored, and the sentence-ending `.` must stay with it.
@@ -523,6 +892,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
     };
 
     // 1. Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock (`official_passthrough=false`,
@@ -590,6 +960,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
     };
     let (p_pt, pt_flag, fixed_pt) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeCrag,
@@ -638,6 +1009,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
         };
         let (p_g, pt_g, fixed_g) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
@@ -741,6 +1113,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
         },
     );
     assert_eq!(pg_zero.as_deref(), Some("zero"));
@@ -1583,6 +1956,7 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::On,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::Pool,
     };
     let routing_true = json!({
@@ -2012,7 +2386,7 @@ pub(super) fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings()
         (json!({}), true),
         (
             json!({"compatibility": {"eager_tool_streaming": false}}),
-            false,
+            true,
         ),
         (json!({"failover": {"eager_tool_streaming": false}}), false),
         (

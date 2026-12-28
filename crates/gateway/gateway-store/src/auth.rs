@@ -37,8 +37,10 @@ mod panel_session;
 mod pg;
 mod quota;
 mod request_quota;
+pub use request_quota::SettlementOutcome;
 mod self_usage;
 mod slot_lease;
+mod stop_refund;
 
 use billing::StagedOverlayOp;
 
@@ -276,6 +278,7 @@ pub struct GatewayAuthStore {
     billing_ops_table_ready: Arc<AtomicBool>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
     post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
+    settlements: Arc<billing::Settlements>,
 }
 
 impl GatewayAuthStore {
@@ -326,6 +329,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
             post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settlements: Arc::default(),
         });
 
         // Wire cache invalidation listener so `apikey:` or `billing:` prefix invalidations
@@ -431,6 +435,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
             post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
+            settlements: Arc::clone(&self.settlements),
         }
     }
 
@@ -463,7 +468,9 @@ impl GatewayAuthStore {
                 return true;
             }
             drop(exp);
-            self.l2_stale_until.remove(key_hash);
+            // A newer mark may have come in since.
+            self.l2_stale_until
+                .remove_if(key_hash, |_, until| *until <= now);
         }
         false
     }
@@ -560,25 +567,46 @@ impl GatewayAuthStore {
                 .and_then(|id| self.reservation_lanes.lane(&id));
             let (mut client, turn, donated) =
                 self.checkout_auth(leader.as_ref(), lane.as_deref()).await?;
-            ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
-            // BEGIN does not establish the repeatable-read snapshot. Keep
-            // collecting readers and let settlement retire during this RTT.
-            let connected = Instant::now();
-            let snapshot_tx = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let begun = Instant::now();
-            let _r = self.quota_consistency_lock.read().await;
-            let locked = Instant::now();
-            let tx = leader.as_ref().map(PendingCheckout::seal);
-            let epoch = self.cache.invalidate_epoch();
-            let snapshot = self
-                .load_key_by_hash_with_applied_ops(snapshot_tx, hash)
-                .await?;
+            let limit = crate::db::LOCKED_QUERY_TIMEOUT;
+            // Only a limit which has passed ends this block with an error.
+            let read = async {
+                let deadline = tokio::time::Instant::now() + limit;
+                let ready = ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready);
+                if let Err(err) = tokio::time::timeout_at(deadline, ready).await? {
+                    return Ok(Err(err));
+                }
+                // BEGIN does not establish the repeatable-read snapshot. Keep
+                // collecting readers and let settlement retire during this RTT.
+                let connected = Instant::now();
+                let begin = client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start();
+                let snapshot_tx = match tokio::time::timeout_at(deadline, begin).await? {
+                    Ok(snapshot_tx) => snapshot_tx,
+                    Err(err) => return Ok(Err(StoreError::Database(err.to_string()))),
+                };
+                let begun = Instant::now();
+                // Somebody else's read may be stuck here. It has its own limit
+                // and does not count against this connection.
+                let guard = self.quota_consistency_lock.read().await;
+                let locked = Instant::now();
+                let tx = leader.as_ref().map(PendingCheckout::seal);
+                let epoch = self.cache.invalidate_epoch();
+                // Retirement waits for this guard, and new readers wait behind it.
+                let read = self.load_key_by_hash_with_applied_ops(snapshot_tx, hash);
+                let read = tokio::time::timeout(limit, read).await?;
+                Ok::<_, tokio::time::error::Elapsed>(
+                    read.map(|snapshot| (snapshot, guard, tx, epoch, [connected, begun, locked])),
+                )
+            }
+            .await;
+            let Ok(read) = read else {
+                drop(deadpool_postgres::Object::take(client));
+                return Err(StoreError::Database("authentication read timed out".into()));
+            };
+            let (snapshot, _r, tx, epoch, [connected, begun, locked]) = read?;
             if !donated
                 && snapshot.is_some()
                 && let Some(lane) = lane
@@ -650,6 +678,9 @@ impl GatewayAuthStore {
             (effective, to_retire)
         };
         if !to_retire.is_empty() {
+            // Redis keeps the record from before the charge until the refresh
+            // after the commit. Without the overlay it would show too little usage.
+            self.mark_l2_stale(hash);
             self.cache.delete_l1(cache_key);
             self.retire_local_overlay_ops(&to_retire).await;
         }
@@ -671,8 +702,14 @@ impl GatewayAuthStore {
                 .unwrap_or_default()
         };
         let predicted = hint.as_deref().map(pending_ids).unwrap_or_default();
-        let (record, applied) = tokio::try_join!(
+        let limit = async {
+            tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL)
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))
+        };
+        let ((), record, applied) = tokio::try_join!(
             biased;
+            limit,
             load_api_key_pg_with_client(&tx, key_hash, false),
             read_applied_ops(&tx, &predicted)
         )?;
@@ -721,7 +758,15 @@ impl GatewayAuthStore {
         let (client, turn, _) = self.checkout_auth(leader.as_ref(), None).await?;
         let tx = leader.as_ref().map(PendingCheckout::seal);
         let checked_out = Instant::now();
-        let record = load_api_key_pg_with_client(&client, key_hash, false).await?;
+        let read = load_api_key_pg_with_client(&client, key_hash, false);
+        let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
+        let Ok(record) = read else {
+            // Those who joined this read elect one of them for the next try,
+            // on another connection.
+            crate::db::abandon(client);
+            return Err(StoreError::Database("authentication read timed out".into()));
+        };
+        let record = record?;
         drop(client);
         drop(turn);
         if let Some(tx) = tx
@@ -799,6 +844,12 @@ impl AuthStore for GatewayAuthStore {
         key.key_mode == crate::KeyMode::Standard && !is_synthetic_auth_key_id(&key.id)
     }
 
+    fn settlement_receipt(&self) -> Option<tokio::sync::watch::Receiver<SettlementOutcome>> {
+        self.request_hold
+            .as_ref()
+            .map(|hold| hold.outcome.subscribe())
+    }
+
     fn has_request_reservation(&self) -> bool {
         self.request_hold.is_some()
     }
@@ -810,6 +861,8 @@ impl AuthStore for GatewayAuthStore {
         scheduler_id: &str,
         hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        // Finished work is never dropped, so new work has to wait instead.
+        self.admit(key_id)?;
         let Some((store, db)) = self
             .prepare_dispatch(key_id, request_id, hint_clear, scheduler_id)
             .await?
@@ -894,6 +947,7 @@ impl AuthStore for GatewayAuthStore {
                 continue;
             }
             let bypass_l2 = self.is_l2_bypassed(&hash);
+            let stale_before = self.l2_stale_until.get(&hash).map(|until| *until);
             let force_db = _attempt >= 2 || bypass_l2;
             let mut baseline_opt: Option<ApiKeyAuthRecord> = None;
             let mut from_db = false;
@@ -1010,7 +1064,9 @@ impl AuthStore for GatewayAuthStore {
                             if self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
                                 && self.auth_read_seq.load(Ordering::Acquire) == auth_before
                             {
-                                self.l2_stale_until.remove(&hash);
+                                // A newer mark is about a charge this read may have missed.
+                                self.l2_stale_until
+                                    .remove_if(&hash, |_, until| Some(*until) == stale_before);
                             } else {
                                 let l2_ok = self
                                     .cache
@@ -1216,6 +1272,34 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                // A VM may retain rows for previous organizations. Only consider the
+                // current subscription and its pre-upgrade account row, in that order.
+                if let (Some(key), Some(vm)) = (aid, vid)
+                    && let Some((uuid, org)) = vm2_schedcfg::claude::scoped_identity(key)
+                {
+                    let row = client
+                        .query_opt(
+                            "SELECT id, vm_id, extra FROM accounts \
+                             WHERE id IN ($1::text, $2::text) AND deleted_at IS NULL \
+                             ORDER BY (id = $1::text) DESC LIMIT 1",
+                            &[&key, &uuid],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                    return Ok(row.and_then(|r| {
+                        let raw = r.get::<_, Option<&str>>("extra")?;
+                        let mut extra = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+                        if r.get::<_, &str>("id") == uuid {
+                            let legacy = extra.as_object_mut()?;
+                            let bound = r.get::<_, Option<&str>>("vm_id");
+                            legacy.insert("vm_id".into(), serde_json::json!(bound));
+                            if !vm2_schedcfg::claude::legacy_matches(legacy, org, vm) {
+                                return None;
+                            }
+                        }
+                        Some(extra)
+                    }));
+                }
                 let row = if let Some(a) = aid {
                     client
                         .query_opt(

@@ -104,6 +104,10 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+pub fn default_session_busy_wait_ms() -> u64 {
+    5_000 // 5s safe wait before spilling across accounts
+}
+
 fn default_unbound_idle_first_window_seconds() -> u64 {
     300 // 5 minutes
 }
@@ -121,6 +125,9 @@ pub struct CodexQuotaPolicy {
     /// Distinct stable sessions per Codex account and day. Zero disables accounting.
     #[serde(default)]
     pub daily_session_limit: u32,
+    /// Maximum generated images per Codex account and day. Zero disables the cap.
+    #[serde(default)]
+    pub daily_image_limit: u32,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -145,6 +152,7 @@ impl Default for CodexQuotaPolicy {
         Self {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
             account_max_concurrency: 0,
@@ -558,6 +566,8 @@ pub struct NodeQuotaOverride {
     pub weekly_split: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_session_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_image_limit: Option<u32>,
 }
 
 /// Per-node active working hours window (`start`/`end` in `"HH:MM"`).
@@ -636,6 +646,9 @@ pub struct ConfigSnapshot {
     pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
+    /// Local-only discriminator for different members of one ChatGPT workspace.
+    #[serde(skip)]
+    pub codex_member_hashes: BTreeMap<NodeKey, [u8; 32]>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,10 +736,10 @@ pub struct PoolConfig {
     pub session_sticky_enabled: bool,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
-    /// Locked D2 default: 0ms (spill immediately, no waiting).
-    #[serde(default)]
+    /// Safe default: 5000ms wait before spilling to another account.
+    #[serde(default = "default_session_busy_wait_ms")]
     pub session_busy_wait_ms: u64,
-    /// Locked D2 default: SpillImmediately.
+    /// Safe default: WaitThenSpill (avoids instant cross-pool session diffusion).
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
     /// Claude VM history admission. An absent override inherits routing.pool.
@@ -759,6 +772,8 @@ pub struct PoolConfig {
     pub image_model_rules_invalid: bool,
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
+    #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
@@ -811,8 +826,8 @@ impl Default for PoolConfig {
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,
             session_ttl_seconds: default_session_ttl_seconds(),
-            session_busy_wait_ms: 0,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            session_busy_wait_ms: default_session_busy_wait_ms(),
+            session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
             reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
@@ -824,6 +839,7 @@ impl Default for PoolConfig {
             allowed_models: Vec::new(),
             image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             members: Vec::new(),
         }
     }
@@ -945,6 +961,9 @@ impl BackendNodeConfig {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
     }
     pub fn effective_base_weight_tier(&self) -> u16 {
+        if self.node_type == NodeType::CodexVm {
+            return 1;
+        }
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,
             WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
@@ -955,27 +974,23 @@ impl BackendNodeConfig {
     /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
     /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
     /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
-    /// Falls back to pre-computed `auto_weight_tier` / `weight_tier` when no live reset is known.
+    /// Codex requires a dated weekly boundary even for legacy manual snapshots.
     pub fn effective_base_weight_tier_at(
         &self,
         live_reset_7d_at_ms: Option<u64>,
         now_ms: u64,
     ) -> u16 {
-        match self.weight_tier_mode {
-            WeightTierMode::Manual => self.weight_tier.clamp(1, 10),
-            WeightTierMode::Auto7dReset => {
-                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&ms| ms > 0) {
-                    if reset_ms > now_ms {
-                        let full_days_remaining = (reset_ms - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
-                        return 7u64.saturating_sub(full_days_remaining).clamp(1, 7) as u16;
-                    }
-                    return 1;
-                }
-                self.auto_weight_tier
-                    .unwrap_or(self.weight_tier)
-                    .clamp(1, 10)
-            }
+        if self.node_type != NodeType::CodexVm && self.weight_tier_mode == WeightTierMode::Manual {
+            return self.effective_base_weight_tier();
         }
+        let Some(reset) = live_reset_7d_at_ms.filter(|&ms| ms > 0) else {
+            return self.effective_base_weight_tier();
+        };
+        if reset <= now_ms {
+            return 1;
+        }
+        let full_days_remaining = (reset - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
+        7u64.saturating_sub(full_days_remaining).max(1) as u16
     }
 
     pub fn is_anthropic_prompt_eligible(&self) -> bool {

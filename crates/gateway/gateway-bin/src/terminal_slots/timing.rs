@@ -56,6 +56,7 @@ impl Ingress {
         self,
         policy_start: Instant,
         egress_start: Instant,
+        media_start: Instant,
         reserve_start: Instant,
         worker_start: Instant,
         waited: Option<Duration>,
@@ -63,6 +64,7 @@ impl Ingress {
         let headers_ms = self.offset(Instant::now());
         let policy = self.offset(policy_start);
         let egress = self.offset(egress_start);
+        let media = self.offset(media_start);
         let reserve = self.offset(reserve_start);
         let worker = self.offset(worker_start);
         let (body_ms, admission_ms, queue_ms) = self.split(policy, waited.unwrap_or_default());
@@ -72,7 +74,8 @@ impl Ingress {
             admission_ms,
             queue_ms,
             policy_ms: egress - policy,
-            egress_ms: reserve - egress,
+            egress_ms: media - egress,
+            media_ms: reserve - media,
             probe: None,
             reserve_ms: worker - reserve,
             worker_ms: headers_ms - worker,
@@ -99,6 +102,7 @@ pub(super) struct Timings {
     pub(super) queue_ms: i64,
     policy_ms: i64,
     egress_ms: i64,
+    media_ms: i64,
     probe: Option<EgressSample>,
     reserve_ms: i64,
     worker_ms: i64,
@@ -127,9 +131,10 @@ impl Timings {
     /// particular, never hold a response open waiting for the first text.
     pub(super) fn server_timing(&self) -> String {
         format!(
-            "orbit-policy;dur={}, orbit-egress;dur={}, orbit-reserve;dur={}, orbit-worker;dur={}, orbit-queue;dur={}, orbit-body;dur={}, orbit-admission;dur={}, orbit-ingress;dur={}",
+            "orbit-policy;dur={}, orbit-egress;dur={}, orbit-media;dur={}, orbit-reserve;dur={}, orbit-worker;dur={}, orbit-queue;dur={}, orbit-body;dur={}, orbit-admission;dur={}, orbit-ingress;dur={}",
             self.policy_ms,
             self.egress_ms,
+            self.media_ms,
             self.reserve_ms,
             self.worker_ms,
             self.queue_ms,
@@ -150,6 +155,7 @@ impl Timings {
             "queue_ms": self.queue_ms,
             "policy_ms": self.policy_ms,
             "egress_ms": self.egress_ms,
+            "media_ms": self.media_ms,
             "reserve_ms": self.reserve_ms,
             "worker_ms": self.worker_ms,
             "headers_ms": self.headers_ms,
@@ -320,7 +326,7 @@ mod tests {
             body_read: start,
             request_bytes: 0,
         }
-        .headers(start, start, start, start, None)
+        .headers(start, start, start, start, start, None)
     }
 
     #[tokio::test(start_paused = true)]

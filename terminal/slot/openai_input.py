@@ -6,10 +6,12 @@ import math
 import re
 from itertools import chain
 
+from contracts import MAX_TOOL_DEFINITIONS
 from media import openai_block
 from openai_web import web_name, web_tool
 
 _TEXT = ("text", "input_text", "output_text")
+_TOOL_TEXT = (*_TEXT, "")
 _MEDIA = ("image_url", "input_image", "file", "input_file")
 _NAME = re.compile(r"[\w-]{1,64}", re.ASCII)
 
@@ -65,20 +67,43 @@ def _content(value, *, media):
     return parts
 
 
-def _tool_result(item, chat):
-    value = item.get("content" if chat else "output")
+def _tool_result_content(value):
+    if isinstance(value, str):
+        return value
+    # Both OpenAI wire parsers join text-only results with newlines. Read
+    # the original array before _content drops empty blocks, including at
+    # either end. The resulting string is used for both delivery and history.
+    if isinstance(value, list):
+        lines = []
+        for block in value:
+            if isinstance(block, str):
+                lines.append(block)
+            elif isinstance(block, dict) and block.get("type", "") in _TOOL_TEXT:
+                if not isinstance(block.get("text"), str):
+                    raise ValueError("Expected text content")
+                if block.get("cache_control") is not None:
+                    raise ValueError("Tool results do not support cache_control")
+                lines.append(block["text"])
+            else:
+                break
+        else:
+            return "\n".join(lines)
+
+    # Mixed results keep the original text/image order and media checks.
     parts = _content(value, media=True)
     if any(p["type"] not in ("text", "image") or "cache_control" in p for p in parts):
         raise ValueError(
             "Tool results support only text and inline images without cache_control"
         )
-    # Keep the string representation of old text-only tool histories.
-    if all(part["type"] == "text" for part in parts):
-        parts = _text(parts)
+    return parts
+
+
+def _tool_result(item, chat):
+    value = item.get("content" if chat else "output")
     result = {
         "type": "tool_result",
         "tool_use_id": item.get("tool_call_id" if chat else "call_id"),
-        "content": parts,
+        "content": _tool_result_content(value),
     }
     if "is_error" in item:
         result["is_error"] = item["is_error"]
@@ -156,6 +181,15 @@ def _messages(body, chat):
     if key == "input" and isinstance(items, str):
         items = [{"role": "user", "content": items}]
     items = _sequence(items, key)
+    if chat and any(m.get("function_call") is not None for m in items):
+        # A modern Chat client can echo older, completed function exchanges.
+        # Its active handoff and declarations must remain modern.
+        names = {
+            _function(tool, True)["name"]
+            for tool in _sequence(body.get("tools"), "tools")
+            if tool.get("type") == "function"
+        }
+        items = list(_legacy_messages(items, names, completed_only=True))
     additions = []
     if key == "input":
         items, additions = _response_items(items)
@@ -282,7 +316,15 @@ def _reasoning_effort(body):
     for field, value in fields.items():
         if value is None:
             continue
-        if value not in ("low", "medium", "high", "xhigh", "max"):
+        if (
+            field in ("reasoning_effort", "reasoning.effort")
+            and isinstance(value, str)
+            and value.strip().lower() in ("none", "off", "disabled", "0")
+        ):
+            # Both vm2api OpenAI parsers treat these as a switch. "none"
+            # is never a valid --effort argument for the installed CLI.
+            value = "none"
+        elif value not in ("low", "medium", "high", "xhigh", "max"):
             raise ValueError(f"{field} must be low, medium, high, xhigh or max")
         if effort is not None and effort != value:
             raise ValueError("Conflicting reasoning effort settings")
@@ -512,9 +554,6 @@ def _output_config(body):
     converted = {}
     if formats and formats[0]:
         converted["format"] = formats[0]
-    effort = _reasoning_effort(body)
-    if effort is not None:
-        converted["effort"] = effort
     if config.get("task_budget") is not None:
         converted["task_budget"] = config["task_budget"]
     return converted
@@ -560,8 +599,8 @@ def _tools(body, chat, additions):
             opts, {"user_location", "search_context_size"}, "web_search_options."
         )
         entries = [*entries, {"type": "web_search", **opts}]
-    if len(entries) > 64:
-        raise ValueError("Invalid tools (limit 64)")
+    if len(entries) > MAX_TOOL_DEFINITIONS:
+        raise ValueError(f"Invalid tools (limit {MAX_TOOL_DEFINITIONS})")
     tools = {}
     extensions = {
         "strict",
@@ -629,8 +668,8 @@ def _tools(body, chat, additions):
             ):
                 raise ValueError("Conflicting additional_tools schema")
             continue
-        if len(tools) >= 64:
-            raise ValueError("Invalid tools (limit 64)")
+        if len(tools) >= MAX_TOOL_DEFINITIONS:
+            raise ValueError(f"Invalid tools (limit {MAX_TOOL_DEFINITIONS})")
         tools[name] = tool
     return tools
 
@@ -724,7 +763,135 @@ def _apply_tools(request, body, chat, additions):
     return declared
 
 
+def legacy_chat(body):
+    return body.get("functions") is not None or body.get("function_call") is not None
+
+
+def _legacy_messages(items, names, *, completed_only=False):
+    """Translate complete, serial Chat history. Never infer a call from a result."""
+    pending = None
+    items = _sequence(items, "messages")
+    reserved = (
+        {
+            f"call_fn_{i}"
+            for i, m in enumerate(items)
+            if m.get("function_call") is not None
+        }
+        if completed_only
+        else set()
+    )
+    for index, item in enumerate(items):
+        role = item.get("role")
+        call = item.get("function_call")
+        if completed_only and pending is None and call is None and role != "function":
+            calls = item.get("tool_calls")
+            modern = _sequence(calls if calls is not None else [], "tool_calls")
+            if (
+                item.get("type", "message") != "message"
+                or item.get("tool_call_id") in reserved
+                or any(c.get("id") in reserved for c in modern)
+            ):
+                raise ValueError("Conflicting legacy and modern call IDs")
+            yield item
+            continue
+        if (
+            item.get("type", "message") != "message"
+            or item.get("tool_calls") is not None
+            or item.get("tool_call_id") is not None
+            or role == "tool"
+        ):
+            raise ValueError("Cannot mix tool and function histories")
+        if role == "function":
+            _check_keys(
+                item,
+                {"role", "type", "name", "content", "is_error"},
+                "function result.",
+            )
+            if not pending or item.get("name") != pending[0]:
+                raise ValueError("Expected the matching assistant function_call")
+            if completed_only and (
+                index + 1 >= len(items) or items[index + 1].get("role") != "assistant"
+            ):
+                raise ValueError("Modern tools require a completed function history")
+            yield {**item, "role": "tool", "tool_call_id": pending[1]}
+            pending = None
+            continue
+        if pending:
+            raise ValueError("Expected a result immediately after function_call")
+        if call is None:
+            yield item
+            continue
+        if role != "assistant" or not isinstance(call, dict):
+            raise ValueError("Only assistant messages accept function_call")
+        if item.get("id") is not None or item.get("call_id") is not None:
+            raise ValueError("Legacy function history cannot specify a call ID")
+        _check_keys(call, {"name", "arguments"}, "function_call.")
+        name = call.get("name")
+        if not isinstance(name, str) or name not in names:
+            raise ValueError("History requires a declared function")
+        # vm2api's public Chat parser uses the original message index. This
+        # ID is for comparing visible history only, never an execution ticket.
+        pending = (name, f"call_fn_{index}")
+        message = item.copy()
+        message.pop("function_call")
+        message["tool_calls"] = [
+            {"type": "function", "id": pending[1], "function": call}
+        ]
+        yield message
+    if pending:
+        raise ValueError("Missing result for function_call")
+
+
+def _legacy_chat(body):
+    if any(
+        body.get(k) is not None for k in ("tools", "tool_choice", "web_search_options")
+    ):
+        raise ValueError("Cannot mix functions and modern tool declarations")
+    if (
+        body.get("parallel_tool_calls") is not None
+        and body["parallel_tool_calls"] is not False
+    ):
+        raise ValueError("Legacy function calls require a single result")
+    translated = body.copy()
+    definitions = translated.pop("functions", None)
+    calls, names = [], set()
+    for fn in _sequence(definitions if definitions is not None else [], "functions"):
+        _check_keys(fn, {"name", "description", "parameters", "strict"}, "functions[].")
+        if fn.get("description") is not None and not isinstance(fn["description"], str):
+            raise ValueError("Function description must be text")
+        if fn.get("parameters") is not None and not isinstance(fn["parameters"], dict):
+            raise ValueError("Function parameters must be an object")
+        function = {"type": "function", "function": fn}
+        name = _function(function, True)["name"]
+        if name in names or len(names) >= MAX_TOOL_DEFINITIONS:
+            raise ValueError(
+                f"Expected at most {MAX_TOOL_DEFINITIONS} distinct functions"
+            )
+        names.add(name)
+        calls.append(function)
+    choice = translated.pop("function_call", None)
+    if isinstance(choice, dict):
+        if "type" not in choice:
+            _check_keys(choice, {"name"}, "function_call.")
+            choice = {"type": "function", "function": choice}
+        elif choice["type"] not in ("function", "auto", "none", "any", "required"):
+            raise ValueError("Invalid function_call selector")
+    elif isinstance(choice, str):
+        choice = choice.strip()
+        if choice.lower() in ("auto", "none", "any", "required"):
+            choice = choice.lower()
+    translated.update(
+        messages=list(_legacy_messages(body.get("messages"), names)),
+        tools=calls,
+        tool_choice=choice,
+        parallel_tool_calls=False,
+    )
+    return translated
+
+
 def normalize_request(body, chat):
+    if chat and legacy_chat(body):
+        body = _legacy_chat(body)
     _check_options(body, chat)
     messages, system, additions = _messages(body, chat)
     limits = [
@@ -763,6 +930,13 @@ def normalize_request(body, chat):
             raise ValueError("Conflicting stop sequences")
         request["stop_sequences"] = value
     output = _output_config(body)
+    effort = _reasoning_effort(body)
+    if effort == "none":
+        if request.get("thinking") not in (None, {"type": "disabled"}):
+            raise ValueError("Conflicting reasoning effort and thinking settings")
+        request["thinking"] = {"type": "disabled"}
+    elif effort is not None:
+        output["effort"] = effort
     if output:
         request["output_config"] = output
     declared = _apply_tools(request, body, chat, additions)
@@ -776,6 +950,8 @@ def expand_namespaces(body):
     aliases = {}
     names = {}
     for t in _sequence(tools if tools is not None else [], "tools"):
+        if len(flat) >= MAX_TOOL_DEFINITIONS:
+            raise ValueError(f"Invalid tools (limit {MAX_TOOL_DEFINITIONS})")
         if t.get("type") != "namespace":
             flat.append(t)
             continue
@@ -786,6 +962,8 @@ def expand_namespaces(body):
         members = _sequence(t.get("tools"), "tools")
         if not members:
             raise ValueError("Empty namespace")
+        if len(flat) + len(members) > MAX_TOOL_DEFINITIONS:
+            raise ValueError(f"Invalid tools (limit {MAX_TOOL_DEFINITIONS})")
         for fn in members:
             name = _function(fn, False)["name"]
             alias = group + "__" + name

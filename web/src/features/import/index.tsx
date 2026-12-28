@@ -21,6 +21,14 @@ const GeminiEnvironments = lazy(() =>
     default: m.GeminiEnvironments,
   }))
 )
+const CodexBatch = lazy(() =>
+  import('./codex-batch').then((m) => ({ default: m.CodexBatch }))
+)
+const SiwcBatch = lazy(() =>
+  import('./siwc-batch').then((m) => ({ default: m.SiwcBatch }))
+)
+
+const ADMIN_TABS = ['gemini', 'codex', 'siwc']
 
 export function ImportPage() {
   if (!linuxTerminals && isTerminalPanel())
@@ -61,7 +69,8 @@ function ImportTabs() {
     selected && selected.requested === requested
       ? selected.tab
       : requested || 'onboard'
-  const activeTab = tab === 'gemini' && meResolved && !isAdmin ? 'onboard' : tab
+  const activeTab =
+    ADMIN_TABS.includes(tab) && meResolved && !isAdmin ? 'onboard' : tab
   const onboardActive = activeTab === 'onboard'
   const [onboardVisited, setOnboardVisited] = useState(onboardActive)
   useEffect(() => {
@@ -70,6 +79,8 @@ function ImportTabs() {
     }
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
+  // 打开过就不卸载：切走再回来，已生成的授权链接还在。
+  const [siwcVisited, setSiwcVisited] = useState(false)
   const dash = useQuery({
     ...dashboardQueryOptions(),
     enabled: onboardMounted,
@@ -87,6 +98,7 @@ function ImportTabs() {
         value={activeTab}
         onValueChange={(nextTab) => {
           if (nextTab === 'onboard') setOnboardVisited(true)
+          if (nextTab === 'siwc') setSiwcVisited(true)
           setSelected({ requested, tab: nextTab })
         }}
         className='max-w-6xl gap-6'
@@ -94,6 +106,8 @@ function ImportTabs() {
         <TabsList>
           <TabsTrigger value='onboard'>上线一台</TabsTrigger>
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
+          {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
+          {isAdmin ? <TabsTrigger value='siwc'>SIWC 批量</TabsTrigger> : null}
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
         {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
@@ -107,6 +121,7 @@ function ImportTabs() {
             <QueryGate
               loading={dash.isLoading}
               error={dash.error}
+              onRetry={() => void dash.refetch()}
               skeleton={
                 <SectionSkeleton
                   titleWidth='w-28'
@@ -132,6 +147,44 @@ function ImportTabs() {
         <TabsContent value='package' className='max-w-2xl'>
           {activeTab === 'package' ? <VmPackageImportCard /> : null}
         </TabsContent>
+        {isAdmin ? (
+          <TabsContent value='codex'>
+            {activeTab === 'codex' ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <CodexBatch />
+              </Suspense>
+            ) : null}
+          </TabsContent>
+        ) : null}
+        {isAdmin ? (
+          <TabsContent
+            value='siwc'
+            forceMount={siwcVisited || undefined}
+            className='data-[state=inactive]:hidden'
+          >
+            {siwcVisited ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <SiwcBatch />
+              </Suspense>
+            ) : null}
+          </TabsContent>
+        ) : null}
         {isAdmin ? (
           <TabsContent value='gemini'>
             {activeTab === 'gemini' ? (

@@ -120,6 +120,13 @@ export function sortVms(
     if (key === 'slot') {
       return sign * compareSlotOrder(a, b)
     }
+    if (key === 'today' || key === 'total') {
+      // 终端槽没有实际扣费读数。按金额排序时，未知值在同状态内始终靠后。
+      const missingA = !!terminalRow(a)
+      const missingB = !!terminalRow(b)
+      if (missingA !== missingB) return missingA ? 1 : -1
+      if (missingA) return compareSlotOrder(a, b)
+    }
     if (key === 'remain') {
       const ua = !remain.has(a)
       const ub = !remain.has(b)

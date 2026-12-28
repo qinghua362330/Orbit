@@ -12,14 +12,21 @@ import {
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
+import { VmSummary as MobileVmSummary } from '@/features/mobile/vm-summary'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { geminiSlot } from './gemini-slot'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { DEGRADATION_LABEL } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
+import { TerminalCommands } from './terminal-commands'
+import { signedOutQuota } from './terminal-quota'
+import type { TerminalSlot } from './terminal-slots'
+import { terminalVm } from './terminal-vm'
+import { VmBatchBar } from './vm-batch-bar'
+import { partitionBatchTargets, quickSelectIds } from './vm-batch-model'
 import { VmBriefList } from './vm-brief-list'
-import { groupSlots } from './vm-brief-model'
+import { fleetSummary, groupSlots } from './vm-brief-model'
 import { VmDrawerBody, VmDrawerHead } from './vm-drawer'
 import {
   formatGeminiGeoChip,
@@ -65,6 +72,8 @@ import {
   writeFirstColWidth,
   writeHiddenCols,
 } from './vm-table-columns'
+import { VmTree } from './vm-tree'
+import { buildTree } from './vm-tree-model'
 
 let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
@@ -199,6 +208,281 @@ const headersOf = (markup: string) =>
     (m) => m[1]
   )
 
+describe('原生槽巡检', () => {
+  const slot: TerminalSlot = {
+    id: 'slot42',
+    name: '测试槽',
+    platform: 'kvm',
+    mode: 'native',
+    model: 'sonnet',
+    cli: null,
+    state: 'ready',
+    detail: '',
+    active: 0,
+    egress_check: 'ok',
+  }
+  const pro = { status: 'ok', subscription_type: 'pro' } as const
+  const ready = terminalVm(slot, undefined, undefined, pro)
+  const managed: Vm = {
+    id: slot.id,
+    has_token: true,
+    schedule_state: 'on',
+    schedule_level: 8,
+    schedule_level_mode: 'manual',
+  }
+
+  it('纯原生和混合表头区分电源与调度，原槽优先级不变', () => {
+    const table = (vms: Vm[]) =>
+      html(
+        <TerminalCommands.Provider value={noop}>
+          <Table vms={vms} />
+        </TerminalCommands.Provider>
+      )
+    const native = table([ready])
+    expect(native).toContain('>运行状态 · 电源<div role="separator"')
+    expect(native).not.toContain('调度 · 优先级')
+    expect(html(<SlotExtra vm={ready} now={0} />)).toContain(
+      '<dt>运行状态 · 电源</dt>'
+    )
+    const mixed = table([managed, ready])
+    expect(mixed).toContain('>调度 · 优先级 / 原生槽电源<div role="separator"')
+    const power = cellOf(mixed, 'sched', ready.id)
+    expect(textOf(power)).toContain('电源')
+    expect(power).toContain('aria-label="停止槽位 测试槽"')
+    expect(power).toContain('停止整个槽位会中断等待工具结果的会话')
+    expect(power).not.toContain('disabled=""')
+    expect(cellOf(mixed, 'sched', managed.id)).toContain('<b>P8</b>')
+    expect(cellOf(mixed, 'sched', managed.id)).toBe(
+      cellOf(table([managed]), 'sched', managed.id)
+    )
+    const busy = terminalVm({ ...slot, active: 1 })
+    const busyPower = cellOf(table([busy]), 'sched', busy.id)
+    expect(busyPower).toContain('仍有活动连接')
+    expect(busyPower).toContain('disabled=""')
+    const off = terminalVm({ ...slot, state: 'stopped' })
+    expect(cellOf(table([off]), 'sched', off.id)).toContain(
+      'aria-label="启动槽位 测试槽"'
+    )
+  })
+
+  const summary = {
+    today: {
+      requests: 0,
+      total_tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      unknown_usage: 0,
+    },
+    dispatch: { enabled: true, revision: 24 },
+  }
+  const tree = (vms: Vm[]) => (
+    <VmTree
+      tree={buildTree(
+        vms,
+        { groupBy: 'platform', manual: false, order: [], branches: [] },
+        false
+      )}
+      groupBy='platform'
+      detail
+      showSlotCode
+      collapsed={[]}
+      openId={null}
+      onOpen={noop}
+      onCollapse={noop}
+      onMove={noop}
+    />
+  )
+
+  it('原生槽的实时占位与表格一致，停机快照不计入，未知上限不当作不限', () => {
+    const report = { ...summary, seats: { occupied: 2, limit: 4 } }
+    const native = terminalVm(slot, report)
+    const stopped = terminalVm(
+      { ...slot, id: 'slot43', state: 'stopped' },
+      { ...report, snapshot_ms: 1000 }
+    )
+    const band = (vms: Vm[]) =>
+      textOf(
+        html(<VmKpiBand vms={vms} kind='all' filter='all' onFilter={noop} />)
+      ).replace(/\s+/g, ' ')
+    expect(
+      cellOf(html(<Table vms={[native]} />), 'seats', native.id)
+    ).toContain('2/4')
+    expect(band([native, stopped])).toContain('占位 2 / 4')
+    const managedSeats = { ...managed, seats_used: 1, seats_max: 3 }
+    expect(band([managedSeats, native])).toContain('占位 3 / 7')
+    const unknown = terminalVm(slot, {
+      ...summary,
+      seats: { occupied: 1, limit: null },
+    })
+    expect(band([managedSeats, unknown])).toContain('占位 2 / —')
+    expect(band([unknown, managedSeats])).toContain('占位 2 / —')
+    expect(band([ready])).toContain('占位 — / —')
+    expect(
+      band([terminalVm(slot, { ...report, snapshot_ms: 1000 })])
+    ).toContain('占位 — / —')
+    const vms = [managedSeats, native]
+    const mobile = html(
+      <MobileVmSummary
+        vms={vms}
+        summary={fleetSummary(vms)}
+        showLoad
+        focused={false}
+        onFocus={noop}
+      />
+    )
+    expect(mobile).toContain('<dt>占位</dt><dd>3/7</dd>')
+    expect(mobile).toContain('托管槽今日费用')
+    const branch = html(tree(vms))
+    expect(branch).toContain('<dt>占位</dt><dd>3/7</dd>')
+    expect(branch).toContain('托管槽今日')
+  })
+
+  it('混合列表保留托管费用和全周期去重，纯原生不显示零费用', () => {
+    const posture = (vms: Vm[]) =>
+      textOf(
+        html(
+          <VmPosture
+            vms={vms}
+            kind='all'
+            filter='all'
+            showGoogle
+            onFilter={noop}
+            onPlatform={noop}
+          />
+        )
+      ).replace(/\s+/g, ' ')
+    const account = {
+      ...managed,
+      account_uuid: 'shared',
+      lifetime_usage: { cost: 18.75, tokens: 200 },
+    }
+    const mixed = posture([
+      ready,
+      { ...account, today_cost: 1.25 },
+      { ...account, id: 'duplicate' },
+    ])
+    expect(mixed).toContain('托管槽今日费用')
+    expect(mixed).toContain('托管槽全周期 $18.75')
+    expect(mixed).toContain('$1.25')
+    expect(mixed).not.toContain('$37.50')
+    expect(posture([ready])).toContain('全周期 —')
+    expect(posture([ready])).not.toContain('$0.00')
+  })
+
+  it.each(['today', 'total'] as const)(
+    '按 %s 排序时原生未知费用始终在同状态真实零值之后',
+    (key) => {
+      const zero = { ...managed, id: 'zero', today_cost: 0, total_cost: 0 }
+      const paid = { ...managed, id: 'paid', today_cost: 2, total_cost: 3 }
+      const rows = [ready, paid, zero]
+      expect(sortVms(rows, key, 'asc')).toEqual([zero, paid, ready])
+      expect(sortVms(rows, key, 'desc')).toEqual([paid, zero, ready])
+    }
+  )
+
+  it('详细表、简明巡检和方格树都使用真实接单开关，读取失败不会变成停机', () => {
+    for (const [vm, hint] of [
+      [terminalVm(slot, summary), '暂停接单 测试槽'],
+      [
+        terminalVm(slot, undefined, undefined, undefined, 'loading'),
+        '读取接单状态',
+      ],
+      [
+        terminalVm(slot, undefined, undefined, undefined, 'unavailable'),
+        '接单状态暂不可用',
+      ],
+      [terminalVm(slot, { ...summary, snapshot_ms: 1000 }), '接单状态暂不可用'],
+      [
+        terminalVm(slot, {
+          ...summary,
+          dispatch: { enabled: true, revision: 0 },
+        }),
+        '接单状态暂不可用',
+      ],
+    ] as const) {
+      const render = (view: ReactNode) =>
+        html(
+          <TerminalCommands.Provider value={noop}>
+            {view}
+          </TerminalCommands.Provider>
+        )
+      const mixed = render(<Table vms={[managed, vm]} />)
+      expect(mixed).toContain('调度 · 优先级 / 接单')
+      expect(cellOf(mixed, 'sched', managed.id)).toContain('<b>P8</b>')
+      for (const markup of [
+        cellOf(mixed, 'sched', vm.id),
+        render(<Brief vms={[vm]} />),
+        render(tree([vm])),
+      ]) {
+        expect(markup).toContain(hint)
+        expect(markup).not.toContain('停止槽位 测试槽')
+      }
+    }
+  })
+
+  it('平台、聚焦、分组和批量快捷勾选一致，停机及启停中不报故障', () => {
+    const restricted = [
+      terminalVm({ ...slot, id: 'slot1', egress_check: 'pending' }),
+      terminalVm({ ...slot, id: 'slot2' }),
+    ]
+    const broken = [
+      terminalVm({ ...slot, id: 'slot3', state: 'error' }),
+      terminalVm({ ...slot, id: 'slot4', egress_check: 'failed' }),
+      terminalVm({ ...slot, id: 'slot5' }, undefined, signedOutQuota),
+      terminalVm({ ...slot, id: 'slot6' }, undefined, undefined, {
+        status: 'signed_out',
+      }),
+    ]
+    const offline = (['booting', 'stopping', 'stopped'] as const).map(
+      (state, i) => terminalVm({ ...slot, id: 'slot' + (i + 7), state })
+    )
+    const focus = [...restricted, ...broken]
+    const vms = [ready, ...focus, ...offline]
+    const summary = fleetSummary(vms)
+    expect(summary.counts).toEqual({ normal: 1, restricted: 2, unavailable: 7 })
+    expect(summary.broken).toBe(4)
+    expect(filterVms(vms, '', 'focus')).toEqual(focus)
+    expect(filterVms(vms, '', 'restricted')).toEqual(restricted)
+    expect(groupSlots(vms, true).map((g) => g.attention)).toEqual([2, 4, 0])
+    expect(html(<Brief vms={restricted} />)).toContain('等待恢复')
+    const tabs = html(
+      <VmPlatformTabs vms={vms} kind='claude' showGoogle onChange={noop} />
+    )
+    expect(tabs).toContain('Anthropic，10 台，1 台正常，2 台受限，7 台不可用')
+    expect(tabs).toContain('6 台需关注')
+    expect(quickSelectIds(vms, 'restricted')).toEqual(
+      restricted.map((s) => s.id)
+    )
+    expect(quickSelectIds(vms, 'dead')).toEqual(broken.map((s) => s.id))
+    for (const action of [
+      'enable',
+      'disable',
+      'recover',
+      'reset',
+      'delete',
+    ] as const)
+      expect(partitionBatchTargets(action, focus).eligible).toEqual([])
+    const batch = html(
+      <VmBatchBar
+        visibleVms={[...vms, managed]}
+        selectedVms={[...focus, managed]}
+        hiddenSelectedCount={0}
+        perms={{ recover: true, schedule: true, reset: true, delete: true }}
+        onSelectIds={noop}
+        onClear={noop}
+        onTrigger={noop}
+        onExit={noop}
+      />
+    )
+    expect(batch).toContain('勾选受限 (2)')
+    expect(batch).toContain('勾选异常 (4)')
+    expect(batch).toContain('请分开勾选不同来源的槽位')
+    expect(batch).not.toContain('关闭调度')
+  })
+})
+
 describe('顶部态势', () => {
   it('names the Shanghai-calendar spend as Beijing time and counts a shared account once', () => {
     const vms: Vm[] = [
@@ -242,7 +526,7 @@ describe('顶部态势', () => {
     }))
     expect(
       html(<VmKpiBand vms={slots} kind='all' filter='all' onFilter={noop} />)
-    ).toContain('$1973.80')
+    ).toContain('$1,973.80')
   })
 
   const mixed: Vm[] = [
@@ -585,18 +869,21 @@ describe('VM scheduling priority', () => {
   )
 
   it.each(['anthropic', 'openai'] as const)(
-    'shows and edits the same %s priority throughout the panel',
+    'keeps %s priority consistent across list, detail and editor',
     (platform) => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: 8,
-        schedule_level_mode: 'manual',
+        schedule_level: platform === 'openai' ? 1 : 8,
+        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      expect(cellOf(list, 'sched')).toContain('<b>P8</b> <small>手动</small>')
+      const label = platform === 'openai' ? '降智固定' : '手动'
+      expect(cellOf(list, 'sched')).toContain(
+        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+      )
       expect(list).not.toMatch(/等级|权重/)
 
       const detail = renderToStaticMarkup(
@@ -605,15 +892,44 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain('>8 · 手动</span>')
+      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor vm={vm} />
         </QueryClientProvider>
       )
-      expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const priority = 'role="radiogroup" aria-label="调度优先级"'
+      if (platform === 'openai') {
+        expect(editor).not.toContain(priority)
+        expect(editor).toContain('降智固定为 1')
+        const draft = draftOf(vm)
+        draft.level = 10
+        draft.weight = { own: true, value: 17 }
+        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
+      } else {
+        expect(editor).toContain(priority)
+        expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      }
+      const limits = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingEditor
+            vm={{
+              ...vm,
+              max_primary_sessions: 100,
+              max_primary_sessions_override: true,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      if (platform === 'openai') {
+        const input = limits.match(/<input[^>]*aria-label="主会话上限"[^>]*>/)
+        expect(input?.[0]).toContain('max="256"')
+        expect(input?.[0]).toContain('value="100"')
+      } else {
+        expect(limits).toMatch(/<select[^>]*aria-label="主会话上限"/)
+        expect(limits).not.toContain('<option value="21">')
+      }
     }
   )
 
@@ -1126,7 +1442,7 @@ describe('VM list summary', () => {
     const table = html(<Table vms={vms} />)
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
-      '单凭证全生命周期总消耗（按官方 API 列表价估算）'
+      '单凭证全生命周期累计实扣'
     )
     expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
     expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')
@@ -1225,11 +1541,13 @@ describe('VM list summary', () => {
         'inflight'
       )
     expect(cell({ inflight: 1, max_concurrency: 4 })).toMatch(
-      /title="当前执行中请求 1\/4">1</
+      /title="当前执行中请求 1\/4">1\/4</
     )
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
-    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(
+      /请求 3\/2">3\/2</
+    )
     expect(
       cell({
         inflight: 2,
@@ -1239,6 +1557,18 @@ describe('VM list summary', () => {
         sticky_overflow_limit: 'kernel_capacity',
       })
     ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    expect(
+      cell({
+        inflight: 5,
+        max_concurrency: 8,
+        effective_max_concurrency: 5,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
+      })
+    ).toContain(
+      '请求 5/5；设置为 8，运行中的内核现在最多 5；老会话可超出 0/3，内核重载后生效'
+    )
     const google = geminiSlot({
       id: 'gem-1',
       name: 'gem-1',
@@ -1246,13 +1576,14 @@ describe('VM list summary', () => {
       auth_method: 'oauth',
       models: [],
       inflight: 2,
-      max_concurrency: 2,
+      max_concurrency: 4,
+      effective_max_concurrency: 2,
       sticky_overflow: 1,
       sticky_overflow_usable: 0,
       sticky_overflow_limit: 'kernel_not_reloaded',
     } as unknown as Parameters<typeof geminiSlot>[0])
     expect(html(<Table vms={[google]} />)).toContain(
-      '老会话可超出 0/1，宿主未更新或上限未应用'
+      '请求 2/2；设置为 4，运行中的内核现在最多 2；老会话可超出 0/1，宿主未更新或上限未应用'
     )
   })
 })
@@ -3724,6 +4055,14 @@ describe('状态、额度与占位', () => {
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
     )
+
+    expect(
+      html(
+        <VmSchedulingBlock
+          vm={{ ...cappedCodex, effective_max_concurrency: 3 }}
+        />
+      )
+    ).toContain('>1/3<')
 
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')

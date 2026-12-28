@@ -133,7 +133,8 @@ pub fn kernel_admission_busy(h: Js<'_>) -> bool {
                 .is_none_or(|pid| pid <= 0.0))
 }
 
-/// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131).
+/// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131). CRAG before 6.0.3 and
+/// kin-kernel report no limit, only how many requests they can run (DIFFERENCES TELEM-03).
 pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     let Some(Value::Object(_)) = h else {
         return None;
@@ -143,6 +144,8 @@ pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
         prop(h, "effective_max_builders"),
         prop(h, "max_builders"),
         prop(h, "max_concurrency"),
+        prop(h, "runnable_capacity"),
+        path(h, &["memory", "native_host", "slots"]),
     ]);
     match raw {
         None | Some(Value::Null) => return None,
@@ -775,6 +778,21 @@ pub fn resolve_gate_entry<'a>(
     slot_account_uuid: Option<&str>,
     by_account: &'a [(String, SnapEntry)],
 ) -> (Option<&'a Value>, Option<&'a Value>) {
+    let key = crate::claude::resolve_account_session_key(raw);
+    if let Some((uuid, org)) = vm2_sched_helpers::claude::scoped_identity(&key) {
+        let find = |id: &str| by_account.iter().rev().find(|(k, _)| k == id);
+        let entry = find(&key).or_else(|| {
+            find(uuid).filter(|(_, e)| {
+                e.account
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|row| vm2_sched_helpers::claude::legacy_matches(row, org, vm_id))
+            })
+        });
+        return entry.map_or((None, None), |(_, e)| {
+            (e.account.as_ref(), e.state.as_ref())
+        });
+    }
     let account_id = slot_account_uuid
         .filter(|s| !s.is_empty())
         .map(str::to_owned)

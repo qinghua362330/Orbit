@@ -123,8 +123,11 @@ pub struct AtomicNodeFast {
     pub quota_fable_7d_bps: AtomicU32,
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
+    /// Publish the verdict and ranking clock together. Zero always ranks at tier one.
+    pub codex_weight_reset_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub last_success_at_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
     /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
     pub kernel_full_until_ms: AtomicU64,
@@ -151,8 +154,10 @@ impl Default for AtomicNodeFast {
             quota_fable_7d_bps: AtomicU32::new(0),
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
+            codex_weight_reset_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            last_success_at_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
             kernel_full_until_ms: AtomicU64::new(0),
         }
@@ -240,6 +245,16 @@ impl AtomicNodeFast {
         (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
             && eff_max > 0
             && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
+    }
+
+    /// Lock-free O(1) check: `true` when authoritative fast-path state (`FLAG_COLD_INSPECT` clear)
+    /// indicates this node is hard-unavailable or currently in a node-level cooldown.
+    #[inline]
+    pub fn is_fast_blocked_at(&self, now_ms: u64) -> bool {
+        let (_, _, _, flags) = self.load_packed();
+        (flags & FLAG_COLD_INSPECT) == 0
+            && ((flags & HARD_UNAVAIL_FLAGS) != 0
+                || self.node_cooldown_until_ms.load(Ordering::Acquire) > now_ms)
     }
 
     #[inline]
@@ -384,13 +399,18 @@ pub struct NodeMutable {
     pub codex_grant: Option<scheduler_proto::CodexGrant>,
     pub quota_passive_gen: u64,
     pub codex_seed_pending: bool,
+    /// Sample time of a spent week held across reauthorization, never a new grant's sample.
+    pub codex_held_week_sample_ms: Option<u64>,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
     pub credential_rotated_at_ms: Option<u64>,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
+    pub openai_degraded: bool,
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     pub daily_sessions_used: u32,
+    pub daily_images_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
     /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
@@ -471,7 +491,13 @@ pub struct NodeMutable {
     pub node_cooldown_until_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
+    pub c_class_backoff_step: u32,
+    pub first_byte_timeout_streak: u32,
     pub consecutive_failures: u32,
+    /// Consecutive `ErrorClass::AuthError` failures with no intervening confirmed HTTP 200.
+    /// At `>= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD` (3), the node is locked out of scheduling
+    /// (`dataplane_locked_unschedulable = true`, `schedulable = false`) instead of cycling cooldowns.
+    pub consecutive_auth_failures: u32,
     /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
@@ -481,6 +507,11 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+    /// Last confirmed HTTP 200 success timestamp (epoch ms), used to separate realtime `auth_dead`
+    /// bans (<600s) from delayed discovery waves (>=3600s) and to arm cold-node canaries (>2h).
+    pub last_success_at_ms: u64,
+    /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
+    pub canary_until_ms: u64,
 
     // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
     /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
@@ -560,11 +591,15 @@ impl Default for NodeMutable {
             codex_grant: None,
             quota_passive_gen: 0,
             codex_seed_pending: false,
+            codex_held_week_sample_ms: None,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
+            openai_degraded: false,
+            codex_weight_reset_7d_at_ms: None,
             daily_sessions_used: 0,
+            daily_images_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
             bypass_crag_license_gate: false,
@@ -624,13 +659,18 @@ impl Default for NodeMutable {
             node_cooldown_until_ms: 0,
             node_cooldown_reason: None,
             node_cooldown_step: 0,
+            c_class_backoff_step: 0,
+            first_byte_timeout_streak: 0,
             consecutive_failures: 0,
+            consecutive_auth_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             codex_audio_unsupported_until: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            last_success_at_ms: 0,
+            canary_until_ms: 0,
             transient_ban_until_ms: 0,
             transient_ban_cause: None,
             transient_ban_hold: None,
@@ -650,6 +690,7 @@ impl NodeMutable {
 
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
+        self.consecutive_auth_failures = 0;
         if self.gemini_health.is_none() {
             self.schedulable = self.gemini_operator_stop.is_none();
             self.unschedulable_reason = self.gemini_operator_stop.clone();
@@ -832,10 +873,24 @@ impl NodeMutable {
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
             || self.openai_degraded_restricted
+            // The canary limit depends on the clock, which the packed word cannot hold.
+            || self.canary_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
         f
+    }
+
+    pub fn codex_degraded(&self) -> bool {
+        self.openai_degraded || self.openai_degraded_restricted
+    }
+
+    pub fn codex_weight_reset_ms(&self) -> Option<u64> {
+        if self.codex_degraded() {
+            return None;
+        }
+        self.quota_reset_7d_at_ms
+            .or(self.codex_weight_reset_7d_at_ms)
     }
 
     pub fn cached_effective_max_u16(&self) -> u16 {
@@ -896,10 +951,14 @@ impl NodeMutable {
             .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
+        fast.codex_weight_reset_ms
+            .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
             .store(self.kernel_full_until_ms(), Ordering::Release);
+        fast.last_success_at_ms
+            .store(self.last_success_at_ms, Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -1124,6 +1183,7 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = true;
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
+                    self.consecutive_auth_failures = 0;
                 }
             }
             if self.dataplane_locked_unschedulable
@@ -1254,6 +1314,12 @@ impl NodeMutable {
                 self.daily_sessions_used = v;
             }
         }
+        if let Some(v) = upd.daily_images_used {
+            if v < self.daily_images_used {
+                became_freer = true;
+            }
+            self.daily_images_used = v;
+        }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
                 became_freer = true;
@@ -1271,7 +1337,18 @@ impl NodeMutable {
                 .temp_unschedulable_reason
                 .as_ref()
                 .and_then(|o| o.as_deref());
+            // A kernel-local park protects itself only while it runs, and yields to a real park.
+            let kernel_park_yields = self.temp_unschedulable_reason.as_deref()
+                == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                && (self
+                    .temp_unschedulable_until_ms
+                    .is_some_and(|until| until <= now_ms)
+                    || matches!(
+                        upd.temp_unschedulable_until_ms,
+                        Some(Some(until)) if until > now_ms
+                    ));
             let existing_is_quota_park = self.temp_unschedulable_until_ms.is_some()
+                && !kernel_park_yields
                 && is_quota_park_reason(self.temp_unschedulable_reason.as_deref());
             !is_quota_park_reason(incoming_reason) && !existing_is_quota_park
         } else {
@@ -1323,6 +1400,12 @@ impl NodeMutable {
             self.model_allowlist_live_authoritative = true;
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
+        }
+        if let Some(v) = upd.openai_degraded {
+            self.openai_degraded = v;
+        }
+        if let Some(ms) = upd.codex_weight_reset_7d_at_ms {
+            self.codex_weight_reset_7d_at_ms = (ms > 0).then_some(ms);
         }
         if let Some(v) = upd.openai_degraded_restricted {
             if self.openai_degraded_restricted && !v {
@@ -1709,6 +1792,19 @@ impl NodeMutable {
             })
     }
 
+    /// A waking node runs one request at a time, returning sessions included.
+    pub fn usable_overflow_at(
+        &self,
+        node: &scheduler_proto::BackendNodeConfig,
+        now_ms: u64,
+    ) -> u32 {
+        if self.canary_until_ms > now_ms {
+            0
+        } else {
+            self.usable_overflow(node)
+        }
+    }
+
     /// Why `usable_overflow` is below the configured number.
     pub fn overflow_limit(
         &self,
@@ -1753,6 +1849,17 @@ impl NodeMutable {
                 node = %node.node_key, configured,
                 "returning sessions can use every configured extra request"
             ),
+        }
+    }
+
+    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
+    /// canary wakeup window is active (`now_ms < canary_until_ms`).
+    pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
+        let base = self.effective_max_concurrency(cap);
+        if base > 1 && self.canary_until_ms > now_ms {
+            1
+        } else {
+            base
         }
     }
 
@@ -1889,7 +1996,7 @@ impl NodeMutable {
     ) -> NodeMetricsSnapshot {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
-            max_concurrency: self.effective_max_concurrency(cap),
+            max_concurrency: self.effective_max_concurrency_at(cap, now_ms),
             account_in_flight: 0,
             account_max_concurrency: 0,
             active_sessions: self.online_root_count(),
@@ -1992,13 +2099,33 @@ impl NodeRuntimeState {
             .unwrap_or(false)
     }
 
-    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
+    /// Return true only when the newly bound credential needs a weekly quota probe.
+    pub(crate) fn bind_codex_grant(
+        &self,
+        grant: &scheduler_proto::CodexGrant,
+        now: u64,
+        member_changed: bool,
+    ) -> bool {
         let mut st = self.inner.lock();
+        let mut refresh = false;
         if let Some(previous) = &st.codex_grant
             && (previous.version != grant.version
                 || (previous.account_key != grant.account_key
                     && quota_account(&previous.account_key).is_some()))
         {
+            // The slot fallback cannot prove identity. Carry only a bounded admission
+            // decision, not the old credential's samples, credits or cooldowns.
+            refresh = grant.version > previous.version
+                && !member_changed
+                && grant.account_key == previous.account_key
+                && grant.account_key.starts_with("openai:")
+                && st.quota_util_7d_pct >= 100.0
+                && st.effective_quota_7d_reset_at_ms().is_some_and(|r| r > now);
+            st.codex_held_week_sample_ms = refresh.then(|| {
+                st.codex_held_week_sample_ms
+                    .or(st.quota_reading_sampled_ms[1])
+                    .unwrap_or(0)
+            });
             // An empty seed is still a generation change. Keep the frame counter monotonic
             // so an acknowledgement in flight can never match the new occupant's first frame.
             st.quota_samples = [None; 2];
@@ -2019,18 +2146,22 @@ impl NodeRuntimeState {
                 st.clear_credential_lock();
             }
             st.quota_util_5h_pct = 0.0;
-            st.quota_util_7d_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
-            st.quota_reset_7d_at_ms = None;
             st.quota_5h_fallback_expires_at_ms = None;
-            st.quota_7d_fallback_expires_at_ms = None;
+            if !refresh {
+                st.quota_util_7d_pct = 0.0;
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+            }
             st.has_spendable_credits_live = None;
             st.codex_credits_balance = None;
             st.codex_credits_expires_at_ms = None;
             st.dataplane_reported_codex_credits = false;
             st.sync_fast(&self.fast);
         }
-        st.codex_grant = Some(grant);
+        st.codex_grant = Some(grant.clone());
+        refresh
     }
 
     pub(crate) fn apply_telemetry_checked(
@@ -2072,10 +2203,12 @@ impl NodeRuntimeState {
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
+                st.codex_held_week_sample_ms = None;
                 st.quota_util_5h_pct = 0.0;
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_5h_fallback_expires_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
                 st.has_spendable_credits_live = None;
@@ -2123,9 +2256,34 @@ impl NodeRuntimeState {
             }
         }
         let mut skip = [false; 5];
+        if let Some(held) = st.codex_held_week_sample_ms {
+            // A reset-only response must neither retire nor extend the old week.
+            // A fresh reading for this grant can replace it before the deadline.
+            let fresh = stamps[1]
+                .map(|at| at.min(now_ms))
+                .filter(|&at| !control_plane_only && at > held)
+                .zip(upd.quota_util_7d_pct.filter(|p| (0.0..=100.0).contains(p)));
+            let expired = st.effective_quota_7d_pct(now_ms) < 100.0;
+            if expired || fresh.is_some_and(|(_, p)| p < 100.0) {
+                if expired {
+                    st.quota_util_7d_pct = 0.0;
+                }
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+                st.codex_held_week_sample_ms = None;
+            } else {
+                // A late response must not outrank a newer confirmation of exhaustion.
+                if let Some((at, _)) = fresh {
+                    st.codex_held_week_sample_ms = Some(at);
+                }
+                skip[1] = present[1] || upd.quota_7d_fallback_expires_at_ms.is_some();
+                skip[4] = present[4];
+            }
+        }
         let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
-            if !present[i] {
+            if !present[i] || skip[i] {
                 continue;
             }
             // Legacy probes describe a single window sample. A rejected utilization

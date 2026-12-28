@@ -99,7 +99,8 @@ class ToolStopTests(unittest.TestCase):
         frames = [{"type": "message_start", "message": {"usage": {"input_tokens": 4}}}]
         for i, (block, delta) in enumerate(blocks):
             frames.append({"type": "content_block_start", "content_block": block})
-            frames.append({"type": "content_block_delta", "delta": delta})
+            for item in delta if isinstance(delta, list) else [delta]:
+                frames.append({"type": "content_block_delta", "delta": item})
             if not open_last or i + 1 < len(blocks):
                 frames.append({"type": "content_block_stop"})
         if prior:
@@ -263,6 +264,35 @@ class ToolStopTests(unittest.TestCase):
             )
         self.assertFalse(self.slot.pending)
         self.assertFalse(self.slot.outstanding)
+
+    def test_argument_fragments_follow_confirmation_and_cannot_reveal_discarded_fields(
+        self,
+    ):
+        canonical = '{"id":"42"}'
+        for parts, expected in (
+            (['{"id"', ':"42"}'], ['{"id"', ':"42"}']),
+            (['{"id":"not-visible",', '"id":"42"}'], [canonical]),
+        ):
+            path = self.receipt("private", "42")
+            self.slot.folder.glob.return_value = [path]
+            path.rename.side_effect = lambda _: self.assertEqual(len(self.stream), 1)
+            block, _ = self.draft("")
+            deltas = [
+                {"type": "input_json_delta", "partial_json": part} for part in parts
+            ]
+            msg = self.turn("tool_use", (block, deltas))
+            self.assertEqual(msg["content"][0]["input"], {"id": "42"})
+            self.assertEqual(
+                [
+                    e["delta"]["partial_json"]
+                    for e in self.stream
+                    if e["type"] == "content_block_delta"
+                ],
+                expected,
+            )
+            self.assertNotIn("not-visible", json.dumps(self.stream))
+            path.rename.assert_called_once()
+            self.slot.pending.clear()
 
     def test_real_tool_requires_matching_receipt_before_public_events(self):
         path = self.receipt("private", "42")

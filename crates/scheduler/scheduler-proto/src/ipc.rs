@@ -207,6 +207,8 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_sessions_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_images_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crag_license_ok: Option<bool>,
@@ -313,6 +315,12 @@ pub struct NodeTelemetryUpdate {
     /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
+    /// Persisted plugin verdict, independent of whether the admission gate is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
+    /// Ranking-only weekly boundary from the control plane (zero clears the fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
     /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
     /// start time to tell a stale-token 401 from a genuinely rejected credential.
@@ -349,20 +357,6 @@ pub struct TelemetryBatchResponse {
     pub updated: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CacheInvalidateRequest {
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheInvalidateResponse {
-    pub ok: bool,
-    pub invalidated: usize,
-}
-
 /// Persistent daily session creation row mirroring `vm_daily_session_creations`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailySessionCreationDto {
@@ -372,21 +366,6 @@ pub struct DailySessionCreationDto {
     pub session_id: CompactString,
     pub vm_id: CompactString,
     pub created_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesQuery {
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub platform: Option<CompactString>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesResponse {
-    pub ok: bool,
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -508,6 +487,9 @@ pub struct AcquireRequest {
     /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
+    /// Gateway-verified self-contained Responses history, never a wire hint.
+    #[serde(skip)]
+    pub self_contained_responses: bool,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -555,6 +537,15 @@ pub struct AcquireRequest {
     /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Number of generated images requested by this call (`0` for non-image requests).
+    /// When `> 0`, Codex nodes with an active `daily_image_limit` check and reserve this count
+    /// atomically against their per-account daily image ledger without affecting text requests.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_image_count: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for AcquireRequest {
@@ -586,6 +577,7 @@ impl Default for AcquireRequest {
             is_tool_continuation: false,
             has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,
@@ -599,6 +591,7 @@ impl Default for AcquireRequest {
             model_group: None,
             bypass_model_group_quota: false,
             max_wait_ms: None,
+            requested_image_count: 0,
         }
     }
 }
@@ -1100,15 +1093,16 @@ pub struct LiveNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
-    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
-    /// this node is in-flight and later turns of the same session queue behind it).
-    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
-    /// used to project onto every member.
+    /// Requests waiting for THIS node: later turns behind its sticky session gate, and
+    /// pool-queue requests no other node may take. A request another node may still take
+    /// counts only in the pool-level `queue_depth`.
     #[serde(default)]
     pub session_queue_depth: u32,
     #[serde(default)]
     pub recent_rpm: u32,
     pub weight_tier: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,

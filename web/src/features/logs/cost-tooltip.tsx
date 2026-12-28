@@ -6,6 +6,7 @@ import {
   cacheCostSplit,
   cacheWriteSplit,
   effectiveMultiplier,
+  hasTerminalQuote,
   unitPricePerMillion,
 } from './log-display'
 
@@ -72,10 +73,11 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
         </p>
       </div>
     )
-  const multiplier = effectiveMultiplier(
-    breakdown?.groupMultiplier ?? row.groupCostMultiplier
-  )
-  const total = row.actualCostUsd ?? row.costUsd
+  const estimate = hasTerminalQuote(row)
+  const multiplier = estimate
+    ? null
+    : effectiveMultiplier(breakdown?.groupMultiplier ?? row.groupCostMultiplier)
+  const total = estimate ? row.costUsd : row.actualCostUsd
   const baseTotal = breakdown?.baseTotal ?? row.costUsd
 
   const tokenSplit = cacheWriteSplit({
@@ -93,7 +95,9 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
   return (
     <div className='space-y-3'>
       <div className='flex items-center justify-between gap-2'>
-        <span className='text-xs font-semibold'>计费详情</span>
+        <span className='text-xs font-semibold'>
+          {estimate ? '按模型价格表估算，Orbit 未扣费' : '计费详情'}
+        </span>
         {row.context1mApplied ? (
           <Badge
             variant='outline'
@@ -179,7 +183,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
         </div>
       ) : null}
       <div className='flex items-end justify-between gap-3 border-t border-primary-foreground/20 pt-2'>
-        <span className={LABEL}>总费用</span>
+        <span className={LABEL}>{estimate ? '参考价' : '总费用'}</span>
         <div className='text-right font-mono tabular-nums'>
           {multiplier != null && baseTotal != null ? (
             <div className='text-[11px] text-primary-foreground/60 line-through'>
@@ -187,7 +191,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
             </div>
           ) : null}
           <div className='text-sm font-semibold text-emerald-300 dark:text-emerald-700'>
-            {formatCurrency(total, 6)}
+            {formatCurrency(total, 8)}
           </div>
         </div>
       </div>

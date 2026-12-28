@@ -26,7 +26,12 @@ import {
   warmupPhaseLabel,
 } from '@/lib/vm-status'
 import { restrictionTitle } from './clear-restriction'
-import { terminalRow, terminalReason } from './terminal-vm'
+import { liveSeats } from './terminal-live'
+import {
+  terminalDispatchNotice,
+  terminalRow,
+  terminalReason,
+} from './terminal-vm'
 import type { VmPerms } from './vm-perms'
 import {
   codexWindowMode,
@@ -110,6 +115,14 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
       items: vmWindows(vm, now).map(quotaReading),
     }
   const env = vm.gemini
+  if (vm.siwc) {
+    return {
+      kind: 'text',
+      reason: 'vacant',
+      title: '不读取额度',
+      detail: 'SIWC 账号不参与调度',
+    }
+  }
   if (vmCredDead(vm) && !needsServiceFix(vm)) {
     return {
       kind: 'text',
@@ -279,7 +292,10 @@ export function slotReason(vm: Vm, now: number): string {
   const row = terminalRow(vm)
   if (row?.subscription?.status === 'signed_out')
     return '运行中 · Claude Code 未登录，请打开终端授权'
-  if (row) return terminalReason(row.slot)
+  if (row)
+    return [terminalReason(row.slot), terminalDispatchNotice(row)]
+      .filter(Boolean)
+      .join(' · ')
   const reason = stateReason(vm, now)
   const warmup = vm.warmup ? warmupPhaseLabel[vm.warmup.phase] : null
   if (!warmup) return reason
@@ -333,6 +349,7 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
+    if (vm.siwc) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
@@ -398,6 +415,11 @@ export function slotAction(vm: Vm): SlotAction {
           ? '去拉取模型'
           : '管理环境',
     }
+  }
+  if (vm.siwc) {
+    return vm.siwc.refresh_error === 'reauth_required'
+      ? { kind: 'reauth', label: '重新授权' }
+      : { kind: 'detail', label: '查看账号' }
   }
   if (!vm.has_token) return { kind: 'reauth', label: '绑定凭证' }
   if (needsServiceFix(vm)) return { kind: 'service', label: '恢复服务' }
@@ -480,6 +502,8 @@ export function average(values: ReadonlyArray<number | null>): number | null {
 
 export type FleetSummary = {
   total: number
+  /** 同时包含托管和终端槽时，费用只覆盖托管槽。 */
+  mixedSources: boolean
   counts: Record<VmListState, number>
   /** 不可用里要人处理的台数，不含手动关闭。 */
   broken: number
@@ -489,12 +513,23 @@ export type FleetSummary = {
   cost: number | null
   requesting: number
   queued: number
-  seats: { used: number; max: number; unlimited: boolean; unknown: boolean }
+  seats: {
+    used: number
+    /** 原生槽未上报上限时为 null，与明确不限分开。 */
+    max: number | null
+    unlimited: boolean
+    unknown: boolean
+  }
+}
+
+export function fleetSeatLimit(seats: FleetSummary['seats']) {
+  return seats.unlimited ? '不限' : (seats.max ?? '—')
 }
 
 export function fleetSummary(vms: Vm[]): FleetSummary {
   const out: FleetSummary = {
     total: vms.length,
+    mixedSources: false,
     counts: { normal: 0, restricted: 0, unavailable: 0 },
     broken: 0,
     health: null,
@@ -503,11 +538,15 @@ export function fleetSummary(vms: Vm[]): FleetSummary {
     queued: 0,
     seats: { used: 0, max: 0, unlimited: false, unknown: false },
   }
+  let terminals = 0
   for (const vm of vms) {
+    const native = terminalRow(vm)
+    if (native) terminals++
     const state = vmListState(vm)
     out.counts[state] += 1
     if (state === 'unavailable' && needsAttention(vm)) out.broken += 1
-    if (vm.today_cost != null) out.cost = (out.cost ?? 0) + vm.today_cost
+    if (!native && vm.today_cost != null)
+      out.cost = (out.cost ?? 0) + vm.today_cost
     if (vm.health_24h?.length) {
       const sum = (out.health ??= healthBuckets(null))
       healthBuckets(vm.health_24h).forEach(([ok, err], i) => {
@@ -517,12 +556,23 @@ export function fleetSummary(vms: Vm[]): FleetSummary {
     }
     out.requesting += vmRequestingCount(vm)
     out.queued += Number(vm.queue_depth) || 0
+    if (native) {
+      if (native.slot.mode !== 'native' || native.slot.state !== 'ready')
+        continue
+      const seats = liveSeats(native.slot, native.usage)
+      if (!seats) out.seats.unknown = true
+      out.seats.used += seats?.occupied ?? 0
+      if (seats?.limit == null) out.seats.max = null
+      else if (out.seats.max != null) out.seats.max += seats.limit
+      continue
+    }
     const occ = vmSessionOccupancy(vm)
     if (!occ) continue
     if (occ.used == null) out.seats.unknown = true
     out.seats.used += occ.used ?? 0
     if (occ.max == null) out.seats.unlimited = true
-    out.seats.max += occ.max ?? 0
+    if (out.seats.max != null) out.seats.max += occ.max ?? 0
   }
+  out.mixedSources = terminals > 0 && terminals < out.total
   return out
 }

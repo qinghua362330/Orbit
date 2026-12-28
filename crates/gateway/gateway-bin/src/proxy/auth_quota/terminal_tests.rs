@@ -169,6 +169,7 @@ async fn terminal_wait_rechecks_original_token_and_charges_rpm_only_on_success()
             Some(key.clone()),
             KeyOperation::Other,
             Some(("test-ingress", &parts)),
+            None,
         )
     };
 
@@ -288,3 +289,91 @@ async fn terminal_count_endpoints_use_the_scoped_read_only_gate_and_no_backend()
     }
     assert_eq!(auth.rpm.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn terminal_self_service_preserves_scope_rate_and_exhausted_read_access() {
+    use crate::proxy::{GatewayHttpState, build_gateway_router};
+    use tower::ServiceExt;
+    let auth = Arc::new(TestAuth::default());
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let router = build_gateway_router(GatewayHttpState::new(handover, Some(gateway(auth.clone()))));
+    let mut key = ApiKeyAuthRecord {
+        id: "key_terminal_slot9928".into(),
+        status: "quota_exhausted".into(),
+        tier_policy: Some(serde_json::json!({"access_mode":"scoped","platforms":[]})),
+        max_concurrency: Some(3),
+        quota_requests: 2,
+        quota_requests_used: 2,
+        ..Default::default()
+    };
+    *auth.credential.lock().unwrap() = Some(key.clone());
+    let call = |uri: &str, header: &str| {
+        let request = http::Request::get(uri)
+            .extension(ConnectInfo("127.0.0.1:4142".parse::<SocketAddr>().unwrap()))
+            .header("host", "127.0.0.1:8787")
+            .header("x-api-key", "local-test-token")
+            .header(header, "other")
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    for (path, expected) in [
+        ("/v1/me/quota", "api_key_quota"),
+        ("/v1/me/usage?limit=2&tz=Asia%2FShanghai", "api_key_usage"),
+    ] {
+        let resp = call(path, "x-client-tag").await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 32768).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["object"], expected);
+        assert!(!String::from_utf8_lossy(&body).contains("local-test-token"));
+        if expected == "api_key_quota" {
+            assert_eq!(value["accepting"], false);
+        } else {
+            for period in ["today", "7d", "30d"] {
+                assert!(value["periods"][period].is_object());
+            }
+        }
+        for deny in ["x-forwarded-for", "x-vm2api-pool"] {
+            assert_eq!(call(path, deny).await.unwrap().status(), 403);
+        }
+    }
+    assert_eq!(
+        call("/v1/me/usage?before=bogus", "x-client-tag")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        call("/v1/usage?platform=nonexistent", "x-client-tag")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        call("/v1/usage?platform=codex", "x-client-tag")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    key.status = "disabled".into();
+    *auth.credential.lock().unwrap() = Some(key.clone());
+    assert_eq!(
+        call("/v1/me/usage", "x-client-tag").await.unwrap().status(),
+        401
+    );
+    key.tier_policy = None;
+    key.status = "active".into();
+    *auth.credential.lock().unwrap() = Some(key);
+    assert_eq!(
+        call("/v1/me/quota", "x-client-tag").await.unwrap().status(),
+        403
+    );
+    assert_eq!(auth.rpm.load(Ordering::SeqCst), 0);
+}
+
+#[path = "../terminal_ws/loopback.rs"]
+mod websocket;

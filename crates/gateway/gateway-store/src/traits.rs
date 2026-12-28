@@ -27,6 +27,13 @@ pub trait AuthStore: Send + Sync {
         key.needs_request_hold()
     }
 
+    /// The outcome of this handle's own reserved request, for as long as it is billed.
+    fn settlement_receipt(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<crate::auth::SettlementOutcome>> {
+        None
+    }
+
     fn has_request_reservation(&self) -> bool {
         false
     }
@@ -289,6 +296,11 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
         None
     }
+    /// Raw model ids the last probe of a Google account returned (`gemini_env:*`). `None` when it
+    /// has not been probed or the operator switched the account off.
+    fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -334,6 +346,16 @@ pub trait RiskDataStore: Send + Sync {
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
 
+    /// Take back what the refusal of `request_id` cost its sender, once it is judged a false
+    /// positive: the identity bans and the device cooldown `cooldown` stands for.
+    async fn lift_refusal_penalties(
+        &self,
+        _request_id: &str,
+        _cooldown: Option<&crate::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     async fn record_session_ban(
         &self,
         _principal: &RiskPrincipal,
@@ -374,6 +396,37 @@ pub trait RiskDataStore: Send + Sync {
 
     async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    /// Delete a provisional `refusal_guards` record (e.g., after an LLM judge adjudicates an
+    /// upstream `stop_reason="refusal"` as a benign false positive).
+    async fn remove_refusal_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Delete a `refusal_session_blocks` row associated with a false-positive refusal.
+    async fn remove_refusal_session_block(&self, _session_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Delete a `policy_device_cooldowns` row associated with a false-positive refusal.
+    async fn remove_policy_device_cooldown(&self, _device_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Whether an unexpired `refusal_guards` row exists under `fingerprint`. A store that cannot
+    /// tell answers yes, so that nothing of someone else's gets deleted.
+    async fn has_live_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    /// Delete the chunk row `request_id` wrote, unless a later refusal has written it again.
+    async fn remove_chunk_guard(
+        &self,
+        _fingerprint: &str,
+        _request_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]

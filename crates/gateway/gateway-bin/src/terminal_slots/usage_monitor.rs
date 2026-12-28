@@ -23,6 +23,7 @@ const MAX_BATCH: usize = 64;
 enum Call {
     Runtime,
     Cached,
+    Legacy,
     Refresh,
 }
 
@@ -34,7 +35,8 @@ impl Call {
         let path = |action: &str| format!("/{}/v1/{action}", slot.id);
         Some(match self {
             Self::Runtime => (Method::GET, path("runtime"), Bytes::new()),
-            Self::Cached => (Method::GET, path("quota"), Bytes::new()),
+            Self::Cached => (Method::GET, path("capacity"), Bytes::new()),
+            Self::Legacy => (Method::GET, path("quota"), Bytes::new()),
             Self::Refresh => {
                 let since = slot.since.filter(|n| (1..1 << 53).contains(n))?;
                 let body = json!({
@@ -164,10 +166,27 @@ impl Pass<'_> {
         if !row.eligible(slot) || !eligible() {
             return Some(Outcome::Skip);
         }
-        let (StatusCode::OK, raw) = self.controller.read(slot, Call::Cached).await? else {
-            return None;
+        let started = Instant::now();
+        let cached = match self.controller.read(slot, Call::Cached).await? {
+            (StatusCode::OK, raw) => {
+                let (turns, quota) = controls::capacity(&raw)?;
+                if !eligible() {
+                    return Some(Outcome::Skip);
+                }
+                queue::observe(slot, turns, started);
+                quota
+            }
+            // Old workers and guests only offer the read-only quota view.
+            // Never turn an authentication, parsing or transport error into
+            // a second request, or infer an approval from an absent reading.
+            (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) if eligible() => {
+                let (StatusCode::OK, raw) = self.controller.read(slot, Call::Legacy).await? else {
+                    return None;
+                };
+                controls::sanitized("quota", &raw)?
+            }
+            _ => return None,
         };
-        let cached = controls::sanitized("quota", &raw)?;
         if !due(&cached, &slot.id, self.cfg, current_time_ms()) {
             return Some(if cached["status"] == "ok" {
                 Outcome::Healthy
@@ -395,13 +414,19 @@ mod tests {
                         "since":slot.since, "proxy_id":slot.proxy_id,
                     })
                 }),
-                Call::Cached => {
+                Call::Cached | Call::Legacy => {
                     if self.revoke_after_read {
                         self.revoked.store(true, Ordering::SeqCst);
                     }
-                    self.cached
+                    let quota = self
+                        .cached
                         .clone()
-                        .unwrap_or_else(|| json!({"status":"empty","stale":false}))
+                        .unwrap_or_else(|| json!({"status":"empty","stale":false}));
+                    if call == Call::Legacy {
+                        quota
+                    } else {
+                        json!({"plan":{"status":"unknown"}, "max_turns":4, "quota":quota})
+                    }
                 }
                 Call::Refresh => {
                     sleep(self.latency).await;
@@ -436,7 +461,8 @@ mod tests {
         let mut target = slot(0);
         for (action, path) in [
             (Call::Runtime, "/slot3600/v1/runtime"),
-            (Call::Cached, "/slot3600/v1/quota"),
+            (Call::Cached, "/slot3600/v1/capacity"),
+            (Call::Legacy, "/slot3600/v1/quota"),
         ] {
             assert_eq!(
                 action.request(&target),
@@ -526,6 +552,33 @@ mod tests {
         };
         fake.run(&monitor, &guard, &cfg).await;
         assert_eq!(*fake.calls.lock(), [Call::Runtime, Call::Cached]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_old_controllers_retry_the_safe_cached_read() {
+        let guard = proxy_guard::ProxyGuard::default();
+        let _leader = inventory(&guard, 1).await;
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            let fake = Fake {
+                cached: Some(sample(current_time_ms())),
+                rejection: Some((Call::Cached, status)),
+                ..Default::default()
+            };
+            fake.run(&Monitor::default(), &guard, &config()).await;
+            let mut expected = vec![Call::Runtime, Call::Cached];
+            if matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                expected.push(Call::Legacy);
+            }
+            assert_eq!(*fake.calls.lock(), expected);
+        }
     }
 
     #[tokio::test(start_paused = true)]

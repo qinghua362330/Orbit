@@ -8,7 +8,8 @@ import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
 import { linuxTerminals } from '@/lib/deployment'
 import { importErrorMessage } from '@/lib/import-errors'
-import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
+import { isCodexVm, isHostRuntimeVm, vmHasAccount } from '@/lib/vm-kind'
+import { siwcTone } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -136,7 +137,7 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
       label: '账号',
       value: vm.email || (
         <span className='text-muted-foreground'>
-          {vm.has_token ? '已导入' : '未导入'}
+          {vmHasAccount(vm) ? '已导入' : '未导入'}
         </span>
       ),
     },
@@ -224,7 +225,7 @@ function LinuxOnboard() {
   const [source, setSource] = useState<'new' | 'existing'>('new')
   const [platform, setPlatform] = useState<'claude' | 'gpt'>('claude')
   const [selected, select] = useState<TerminalSlot>()
-  const empty = (dash.data?.vms ?? []).filter((v) => !v.has_token)
+  const empty = (dash.data?.vms ?? []).filter((v) => !vmHasAccount(v))
   const controls = (
     <>
       <Segmented
@@ -326,7 +327,7 @@ function ExistingOnboardFlow({
   })
 
   const vms: Vm[] = dash.data?.vms || []
-  const empty = vms.filter((v) => !v.has_token)
+  const empty = vms.filter((v) => !vmHasAccount(v))
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
   const current = pinned || vms.find((v) => v.id === vmId) || null
   const activeId = pinned ? pinnedId : current ? vmId : ''
@@ -338,7 +339,7 @@ function ExistingOnboardFlow({
       ? 1
       : !hasProxy
         ? 2
-        : current.has_token
+        : vmHasAccount(current)
           ? 4
           : 3
   const step = backTo != null && backTo < natural ? backTo : natural
@@ -349,7 +350,8 @@ function ExistingOnboardFlow({
 
   // 选中的槽被别处导入了凭证 / 被删了，就从选中态退出来。
   // pinned 分支放行：换票成功的那一刻本槽正好会从 empty 里消失。
-  const stillEmpty = !!vmId && vms.some((v) => v.id === vmId && !v.has_token)
+  const stillEmpty =
+    !!vmId && vms.some((v) => v.id === vmId && !vmHasAccount(v))
   useEffect(() => {
     if (pinnedId) return
     if (vmId && !stillEmpty) setVmId('')
@@ -358,7 +360,7 @@ function ExistingOnboardFlow({
   const boot = useQuery(
     officialCcBootstrapQueryOptions(
       activeId,
-      !!activeId && !!current?.has_token && !isCodexVm(current)
+      !!activeId && !!current && vmHasAccount(current) && !isCodexVm(current)
     )
   )
   const bootStatus = boot.data?.status || null
@@ -489,7 +491,7 @@ function ExistingOnboardFlow({
         ? '新建一台'
         : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
-    3: pinned || current?.has_token ? current?.email || '已导入' : null,
+    3: pinned || vmHasAccount(current) ? current?.email || '已导入' : null,
     4: pinned
       ? isCodexVm(pinned) || credType !== 'oauth'
         ? running
@@ -634,7 +636,7 @@ function ExistingOnboardFlow({
       <Step
         n={3}
         step={step}
-        done={!!pinned || !!current?.has_token}
+        done={!!pinned || vmHasAccount(current)}
         title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
         lead={
           !current || !hasProxy
@@ -704,7 +706,11 @@ function ExistingOnboardFlow({
               </div>
             </div>
 
-            {isCodexVm(pinned) ? (
+            {pinned.siwc ? (
+              <p className='text-xs text-muted-foreground'>
+                {siwcTone(pinned)?.text}
+              </p>
+            ) : isCodexVm(pinned) ? (
               <p className='text-xs text-muted-foreground'>
                 {isHostRuntimeVm(pinned)
                   ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'

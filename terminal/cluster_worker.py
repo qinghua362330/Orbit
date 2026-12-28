@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -288,6 +289,12 @@ class ClusterFleet(linux_worker.DockerFleet):
         mutex = self.installers.setdefault(node, threading.Lock())
         return ClusterMachine(spec, mutex, self.directory, self.config)
 
+    def _placement(self, spec):
+        # The Guest constructor validates the complete saved placement, UUID
+        # and engine identity. No SSH connection or Docker request is made.
+        guest = ce.Guest(self.directory.parent, self.config, spec)
+        return guest.runtime, guest.node
+
     def _available(self, identity, mode):
         return ce.slot_id(identity) and super()._available(identity, mode)
 
@@ -335,10 +342,29 @@ class ClusterFleet(linux_worker.DockerFleet):
             proxy_expect=data.get("proxy_expect"),
         )
 
-    def retire(self, machine):
+    def placements(self):
+        """One local snapshot across creation, retirement and recovery.
+
+        No remote calls. Do not use two successive inventory reads here:
+        a slot being restored could move between them.
+        """
+        with self.lock:
+            if self.closed:
+                raise Invalid(503, "集群控制器正在关闭。")
+            if self.machines or os.path.lexists(self.file):
+                self._registry_matches()
+            now = time.monotonic()
+            live = list(self.machines.values())
+            live.extend(m for m, until in self.pending.values() if until > now)
+            nodes = {self._checked_spec(m.spec, m.spec["id"])[1] for m in live}
+            archived = {entry["node_id"] for entry in self.trash()}
+            return {"active": sorted(nodes), "retired": sorted(archived)}
+
+    def retire(self, machine, *, binding=None, deadline=None):
         try:
-            machine.container.check_host()
-            return super().retire(machine)
+            if binding is None:
+                machine.container.check_host()
+            return super().retire(machine, binding=binding, deadline=deadline)
         except (OSError, ValueError, subprocess.SubprocessError):
             raise Invalid(
                 503, "无法确认所选节点的停机状态，已保留槽位和磁盘。"

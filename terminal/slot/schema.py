@@ -5,6 +5,7 @@ import json
 import re
 from itertools import chain
 
+from contracts import MAX_TOOL_DEFINITIONS
 import media
 from turn_options import (
     OPTIONS,
@@ -16,6 +17,7 @@ from turn_options import (
     configure,
     native_cache_layout,
     output,
+    tool_caller,
 )
 
 MODELS = ("sonnet", "opus", "haiku")
@@ -29,7 +31,7 @@ INFERENCE_PATHS = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
 MAX_SYSTEM_BYTES = 4 * 1024 * 1024
 
 
-def text(blocks):
+def text(blocks, *, separator=""):
     if isinstance(blocks, str):
         return blocks
     check(
@@ -42,7 +44,7 @@ def text(blocks):
         ),
         "Expected text blocks",
     )
-    return "".join(b["text"] for b in blocks)
+    return separator.join(b["text"] for b in blocks)
 
 
 ASSISTANT_DATA = frozenset(
@@ -61,6 +63,7 @@ ASSISTANT_DATA = frozenset(
     }
 )
 THOUGHT_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+_TOOL_NAME = re.compile(r"(?:[A-Za-z0-9_-]{1,64}|mcp__[A-Za-z0-9_-]{1,123})")
 
 
 def append_message(messages, message):
@@ -99,6 +102,10 @@ def validate_import(messages, *, include_last=False):
             if kind in THOUGHT_BLOCKS:
                 continue
             if kind == "tool_use":
+                check(
+                    "caller" not in block,
+                    "Hosted history requires its original session",
+                )
                 key = block["id"]
                 check(
                     re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
@@ -129,7 +136,91 @@ def validate_import(messages, *, include_last=False):
     check(not pending, "A pending tool requires its original session")
 
 
-def _tool_content(value, native_ttls):
+def import_seed(messages, tools):
+    """Prepare a data-only CLI transcript after live history lookup missed.
+
+    Keep the original messages for replay checks and future history matching.
+    Never repair a live delivery, a ToolSearch capability or an unknown call.
+    """
+    check(
+        3 <= len(messages) <= 4097 and len(messages) % 2 == 1,
+        "Send complete user/assistant pairs followed by a new user turn",
+    )
+    check(
+        not any(b["type"] == "tool_result" for b in messages[-1]["content"]),
+        "A pending tool requires its original session",
+    )
+    seed = messages[:-1]
+    for i in range(0, len(messages), 2):
+        row = messages[i]
+        pending = {
+            b["id"]: b["name"]
+            for b in (messages[i - 1]["content"] if i else ())
+            if b["type"] == "tool_use"
+        }
+        blocks = row["content"]
+        if not pending and not any(b["type"] == "tool_result" for b in blocks):
+            continue
+        paired, rest = [], []
+        downgraded = False
+        for block in blocks:
+            if block["type"] != "tool_result":
+                rest.append(block)
+                continue
+            key = block["tool_use_id"]
+            if key in pending:
+                del pending[key]
+                paired.append(block)
+                continue
+            value = block["content"]
+            if isinstance(value, list):
+                # An orphan cannot grant visibility to a deferred tool. Never
+                # reclassify arbitrary bytes or a reference as a user command.
+                check(
+                    not any(p["type"] == "tool_reference" for p in value),
+                    "Unmatched ToolSearch result in history",
+                )
+                check(
+                    all(p["type"] == "text" for p in value),
+                    "Tool attachment in history requires a matching tool_use",
+                )
+                value = "\n".join(p["text"] for p in value)
+            label = "[Prior tool result]"
+            if value.strip():
+                quoted = json.dumps(value, ensure_ascii=False)
+                label += " " + quoted.replace("<", r"\u003c").replace(">", r"\u003e")
+            rest.append({"type": "text", "text": label})
+            downgraded = True
+        if not pending and not downgraded:
+            continue
+        check(
+            all(name in tools for name in pending.values()),
+            "Missing results for an undeclared tool in history",
+        )
+        paired.extend(
+            {
+                "type": "tool_result",
+                "tool_use_id": key,
+                "is_error": True,
+                "content": "[Tool result missing in conversation history]",
+            }
+            for key in pending
+        )
+        if i == len(seed):
+            # A final assistant call followed by a new question. Close it
+            # in the seed only. The CLI receives the question exactly once.
+            seed.append({"role": "user", "content": paired})
+        else:
+            seed[i] = {**row, "content": paired + rest}
+    if len(seed) == len(messages):
+        check(messages[-1]["role"] == "user", "Expected a new user turn")
+        validate_import(seed, include_last=True)
+    else:
+        validate_import([*seed, messages[-1]])
+    return seed
+
+
+def _tool_content(value, native_ttls, *, native_messages):
     if isinstance(value, str):
         return value
     check(
@@ -149,17 +240,19 @@ def _tool_content(value, native_ttls):
             cleaned.append(block)
         value = cleaned
     if not value or all(v.get("type") == "text" for v in value):
-        return text(value)
+        # Messages joins separate text results with a newline. Apply this
+        # before hashing and delivery so a retry sees exactly the same data.
+        # Keep interleaved images and references in their original positions.
+        return text(value, separator="\n" if native_messages else "")
     result = []
     for v in value:
         if v.get("type") == "tool_reference":
-            name = v.get("tool_name")
+            field = "name" if native_ttls is not None and "name" in v else "tool_name"
+            name = v.get(field)
             check(
-                set(v) == {"type", "tool_name"}
+                set(v) == {"type", field}
                 and isinstance(name, str)
-                and re.fullmatch(
-                    r"(?:[A-Za-z0-9_-]{1,64}|mcp__[A-Za-z0-9_-]{1,123})", name
-                ),
+                and _TOOL_NAME.fullmatch(name),
                 "Invalid tool reference",
             )
             result.append({"type": "tool_reference", "tool_name": name})
@@ -187,13 +280,19 @@ def bridge_content(parts, tools):
             content.append(part)
             continue
         name = part["tool_name"]
-        if name in tools and name not in seen:
+        if name not in seen:
             seen.add(name)
-            content.append({"type": "text", "text": PREFIX + bridge_name(name)})
+            # Unknown names are inert placeholders, never callable aliases.
+            label = (
+                PREFIX + bridge_name(name)
+                if name in tools
+                else f"[tool_reference: {name}]"
+            )
+            content.append({"type": "text", "text": label})
     return content
 
 
-def _resolve_references(messages, tools):
+def _resolve_references(messages, tools, allowed):
     """A ToolSearch result can name a declaration, never define or run a tool.
 
     MCP result content does not have an Anthropic tool_reference variant.
@@ -232,19 +331,23 @@ def _resolve_references(messages, tools):
                 "Tool references require a successful ToolSearch",
             )
             names = {p["tool_name"] for p in references if p["tool_name"] in tools}
+            # A real earlier result remains valid history after revocation,
+            # but cannot load a disabled name into the current generation.
+            available = names & allowed
             check(
-                names or len(references) != len(parts),
+                (available if i == len(messages) - 1 else names)
+                or len(references) != len(parts),
                 "ToolSearch did not reference any declared tool",
             )
-            loaded.update(names)
+            loaded.update(available)
             # Even if every unlisted reference was discarded in favor of
             # accompanying text, this must still be a real ToolSearch result.
             if i == len(messages) - 1:
-                current[key] = names
+                current[key] = available
     return current, loaded
 
 
-def normalize(m, *, native_ttls=None):
+def normalize(m, *, native_ttls=None, native_messages=False):
     check(
         isinstance(m, dict) and m.get("role") in ("assistant", "user"),
         "Invalid message role",
@@ -295,9 +398,11 @@ def normalize(m, *, native_ttls=None):
                 and isinstance(b.get("input"), dict),
                 "Invalid tool_use",
             )
-            blocks.append(
-                {"type": t, "id": b["id"], "name": b["name"], "input": b["input"]}
-            )
+            item = {"type": t, "id": b["id"], "name": b["name"], "input": b["input"]}
+            caller = tool_caller(b.get("caller"))
+            if caller:
+                item["caller"] = caller
+            blocks.append(item)
         elif t == "tool_result" and m["role"] == "user":
             check(
                 isinstance(b.get("tool_use_id"), str)
@@ -308,7 +413,11 @@ def normalize(m, *, native_ttls=None):
                 {
                     "type": t,
                     "tool_use_id": b["tool_use_id"],
-                    "content": _tool_content(b.get("content", ""), native_ttls),
+                    "content": _tool_content(
+                        b.get("content", ""),
+                        native_ttls,
+                        native_messages=native_messages,
+                    ),
                     "is_error": b.get("is_error", False),
                 }
             )
@@ -339,6 +448,82 @@ def digest(data):
     for chunk in json_chunks(data, canonical=True):
         state.update(chunk)
     return state.hexdigest()
+
+
+def _tool_reference_name(ref):
+    check(
+        isinstance(ref, dict)
+        and ref.get("type", "tool_reference") == "tool_reference"
+        and set(ref) - {"type"} in ({"name"}, {"tool_name"}),
+        "Invalid inline tool reference",
+    )
+    name = ref.get("name", ref.get("tool_name"))
+    check(
+        isinstance(name, str) and _TOOL_NAME.fullmatch(name), "Invalid inline tool name"
+    )
+    return name
+
+
+def _tool_delta(ops, tools):
+    """Fold typed system controls into a restriction on *this* request only.
+
+    The MCP catalog is defined exclusively by top-level tools. Inline copies
+    must match it byte-for-byte after canonical JSON encoding (including
+    caller constraints). No operation can install or modify a declaration.
+    """
+    if not ops:
+        return frozenset()
+    check(
+        isinstance(tools, list) and len(tools) <= MAX_TOOL_DEFINITIONS,
+        f"Invalid tools (limit {MAX_TOOL_DEFINITIONS})",
+    )
+    catalog = {}
+    for tool in tools:
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+            catalog[tool["name"]] = tool
+    fingerprints = {}
+    removed = set()
+    for op in ops:
+        fields = {k: v for k, v in op.items() if k not in ("type", "cache_control")}
+        if op["type"] == "tool_removal":
+            ref = fields["tool"] if fields.keys() == {"tool"} else fields
+            removed.add(_tool_reference_name(ref))
+            continue
+        if "tool" in fields or "definition" in fields:
+            check(len(fields) == 1, "Ambiguous inline tool addition")
+            item = fields.get("tool", fields.get("definition"))
+        else:
+            item = fields
+        check(isinstance(item, dict), "Invalid inline tool addition")
+        if item.get("type") == "tool_definition":
+            check(
+                set(item) == {"type", "definition"}
+                and isinstance(item["definition"], dict),
+                "Invalid inline tool definition",
+            )
+            item = item["definition"]
+        if item.get("type") == "tool_reference":
+            name = _tool_reference_name(item)
+            check(name in catalog, "Inline tool must be declared in tools")
+        else:
+            name = item.get("name")
+            check(
+                isinstance(name, str) and name in catalog,
+                "Inline tool must be declared in tools",
+            )
+            if "cache_control" in item:
+                cache_policy(item["cache_control"])
+            if name not in fingerprints:
+                fingerprints[name] = digest(
+                    {k: v for k, v in catalog[name].items() if k != "cache_control"}
+                )
+            check(
+                digest({k: v for k, v in item.items() if k != "cache_control"})
+                == fingerprints[name],
+                "Inline tool definition differs from tools",
+            )
+        removed.discard(name)
+    return frozenset(removed)
 
 
 def session_profile(model, system="", tools=None, effort=None):
@@ -383,6 +568,39 @@ def _attach_turn_notes(messages, notes):
             note = f"<system-reminder>\n{note}\n</system-reminder>"
         parts = messages[index]["content"]
         parts.append({"type": "text", "text": note})
+
+
+_MODEL_LINE = re.compile(
+    r"You are powered by the model named (?:Opus|Sonnet|Haiku|Fable|Mythos) "
+    r"[0-9]{1,2}(?:\.[0-9]{1,2})?(?: \(1M context\))?\. "
+    r"The exact model ID is (claude-[a-z0-9.-]{1,96}(?:\[1m\])?)\. "
+    r"Assistant knowledge cutoff is [A-Za-z]{3,9} [0-9]{4}\."
+)
+
+
+def _native_context(value, model):
+    """Drop only the repeated model line in a native environment directive.
+
+    The slot CLI supplies its own model annotation. Keep the client's actual
+    working environment, any later instructions and standalone model updates.
+    """
+    if not value.startswith(("# Environment\n", "# Environment\r\n")):
+        return value
+    sep = "\r\n\r\n" if value.startswith("# Environment\r") else "\n\n"
+    header, _, rest = value.partition(sep)
+    if (
+        "You have been invoked in the following environment:" not in header
+        or " - Primary working directory: " not in header
+        or " - Platform: " not in header
+        or "```" in header
+        or "~~~" in header
+    ):
+        return value
+    annotation, _, tail = rest.partition(sep)
+    match = _MODEL_LINE.fullmatch(annotation)
+    if not match or match[1] != model:
+        return value
+    return header + sep + tail if tail else header
 
 
 def _results_first(messages):
@@ -573,6 +791,7 @@ class Request:
     ):
         self.affinity = None
         self.import_history = False
+        self.import_seed = None
         self.echo_prefix = None
         self.alma = self.echo_binding = self.client_prefix = None
         self.settled_prefix = None
@@ -585,6 +804,34 @@ class Request:
         self.search_scope = self.search_catalog_keys = None
         check(isinstance(b, dict), "Expected JSON object")
         original = b
+        native_messages = native_cache and not (per_turn_system or deepseek or prepare)
+        if native_messages and ("mcp_servers" in b or "betas" in b):
+            # Some Messages clients emit empty optional collections by
+            # default. No URL, credentials or provider flags enter the CLI.
+            b = b.copy()
+            for name in ("mcp_servers", "betas"):
+                if b.get(name) is None or b.get(name) == []:
+                    b.pop(name, None)
+        if not prepare and "max_tokens_to_sample" in b:
+            # The legacy Messages spelling is an output budget, never an
+            # extra field sent alongside max_tokens to Claude Code.
+            b = b.copy()
+            legacy = b.pop("max_tokens_to_sample")
+            if legacy is not None:
+                if isinstance(legacy, str) and re.fullmatch(
+                    r"[0-9]{1,7}", legacy.strip()
+                ):
+                    legacy = int(legacy)
+                check(
+                    type(legacy) is int and 1 <= legacy <= 1000000,
+                    "Positive max_tokens_to_sample required",
+                )
+                limit = b.get("max_tokens")
+                check(
+                    limit is None or (type(limit) is int and limit == legacy),
+                    "Conflicting max_tokens and max_tokens_to_sample",
+                )
+                b["max_tokens"] = legacy
         unknown = (
             set(b) - OPTIONS - {"model", "messages", "max_tokens", "system", "stream"}
         )
@@ -632,6 +879,7 @@ class Request:
         # model fallback may append a new system message AFTER both results.
         # Record its position until split user/tool messages have been joined.
         turn_notes = []
+        tool_ops = []
         messages = []
         if not prepare:
             check(
@@ -669,7 +917,26 @@ class Request:
                     )
                     if effort:
                         markers.append((index, effort, last_assistant))
-                    extra = text(m.get("content"))
+                    content = m.get("content")
+                    if (
+                        native_cache
+                        and not per_turn_system
+                        and not deepseek
+                        and isinstance(content, list)
+                    ):
+                        remaining = []
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") in (
+                                "tool_addition",
+                                "tool_removal",
+                            ):
+                                tool_ops.append(block)
+                            else:
+                                remaining.append(block)
+                        content = remaining
+                    extra = text(content)
+                    if native_cache and messages and not per_turn_system:
+                        extra = _native_context(extra, self.model)
                     if (
                         extra
                         and messages
@@ -682,7 +949,9 @@ class Request:
                     elif extra:
                         system_parts.append(extra)
                 else:
-                    message = normalize(m, native_ttls=native_ttls)
+                    message = normalize(
+                        m, native_ttls=native_ttls, native_messages=native_messages
+                    )
                     if message["role"] == "assistant":
                         last_assistant = index
                         user_inputs = 0
@@ -722,7 +991,14 @@ class Request:
             or len(messages) > 1
         ):
             _results_first(messages)
-        configure(self, b, fmt, deepseek, declared_tools)
+        configure(
+            self,
+            b,
+            fmt,
+            deepseek,
+            declared_tools,
+            removed_tools=_tool_delta(tool_ops, b.get("tools", [])),
+        )
         self.scope_digest = (
             digest(["slot-scope-v1", self.scope]) if self.scope else None
         )
@@ -751,7 +1027,9 @@ class Request:
             self.results = {}
             self.prompt = None
             return
-        self.references, self.loaded_tools = _resolve_references(messages, self.tools)
+        self.references, self.loaded_tools = _resolve_references(
+            messages, self.tools, self.allowed_tools
+        )
         if self.references:
             self.search_catalog_keys = self.search_catalog()
         media.validate_batch(messages)
@@ -773,6 +1051,11 @@ class Request:
         self.results = {}
         if any(k["type"] == "tool_result" for k in last):
             followup = []
+            reference_tools = (
+                self.allowed_tools & self.tools.keys()
+                if self.references
+                else self.tools
+            )
             for k in last:
                 if k["type"] != "tool_result":
                     # The official CLI can silently omit a document queued
@@ -789,7 +1072,8 @@ class Request:
                 )
                 self.results[k["tool_use_id"]] = {
                     "content": media.mcp_content(
-                        bridge_content(k["content"], self.tools), normalized=True
+                        bridge_content(k["content"], reference_tools),
+                        normalized=True,
                     ),
                     "isError": k["is_error"],
                 }

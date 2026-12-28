@@ -1,7 +1,9 @@
 //! Local terminal slots live behind the real panel and gateway. The PTY worker
 //! owns VM lifetimes. It never receives a panel cookie or vm2api client key.
 mod accounting;
+mod admission;
 mod catalog;
+pub(crate) mod client_admission;
 mod controls;
 mod egress;
 pub(crate) mod linux;
@@ -9,7 +11,9 @@ pub(crate) mod monitor;
 pub(crate) mod payload;
 mod proxy_guard;
 pub(crate) mod queue;
+pub(crate) mod self_service;
 pub(crate) mod timing;
+mod trash;
 pub(crate) mod usage_monitor;
 mod workers;
 
@@ -154,7 +158,7 @@ fn local_host(h: &HeaderMap) -> bool {
         && !h.contains_key("x-forwarded-host")
         && !h.contains_key("x-real-ip")
 }
-fn local_client(parts: &Parts) -> bool {
+pub(crate) fn local_client(parts: &Parts) -> bool {
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -323,6 +327,19 @@ impl Backend {
         selector: Option<SessionHeader>,
         body: Bytes,
     ) -> Reply<reqwest::Response> {
+        self.send_with_policy(method, suffix, query, selector, body, None)
+            .await
+    }
+
+    async fn send_with_policy(
+        &self,
+        method: Method,
+        suffix: &str,
+        query: &str,
+        selector: Option<SessionHeader>,
+        body: Bytes,
+        applied: Option<HeaderValue>,
+    ) -> Reply<reqwest::Response> {
         let mut url = format!("http://127.0.0.1:{}/control/slots{suffix}", self.port);
         let q = query_string(
             query,
@@ -345,6 +362,9 @@ impl Backend {
                 .any(|route| suffix.ends_with(route))
             {
                 req = req.timeout(Duration::from_secs(990));
+                if let Some(policy) = applied {
+                    req = req.header("x-orbit-admission", policy);
+                }
             }
             req = req
                 .header(header::CONTENT_TYPE, "application/json")
@@ -413,7 +433,13 @@ fn inference_headers(res: &reqwest::Response) -> http::response::Builder {
     let mut builder = downstream(res);
     // SDKs normally retry HTTP 409. An unchanged session conflict must not
     // submit a second inference or repeat an external tool result.
-    if matches!(res.status(), StatusCode::CONFLICT | StatusCode::GONE) {
+    if matches!(res.status(), StatusCode::CONFLICT | StatusCode::GONE)
+        || (res.status() == StatusCode::FORBIDDEN
+            && res
+                .headers()
+                .get("x-should-retry")
+                .is_some_and(|v| v == "false"))
+    {
         builder = builder.header("x-should-retry", "false");
     }
     let mut modes = res.headers().get_all("x-orbit-history").iter();
@@ -1112,6 +1138,16 @@ pub(crate) async fn panel(
     } else {
         path.strip_prefix(ROOT).ok_or_else(invalid)?
     };
+    if suffix == "/trash" {
+        if !vm2_panel::terminal_origin::linux_docker()
+            || parts.method != Method::GET
+            || parts.uri.query().is_some()
+            || selector.is_some()
+        {
+            return Err(invalid());
+        }
+        return trash::list(&state, &parts.headers, body).await;
+    }
     let mut stats = None;
     let mut catalog_key = None;
     let mut target = Worker::Local;
@@ -1123,10 +1159,29 @@ pub(crate) async fn panel(
             .ok_or_else(invalid)?;
         let key_id = keys::terminal_key_id(id).ok_or_else(invalid)?;
         target = Worker::for_id(id)?;
+        if matches!(action, "delete" | "restore") {
+            if !vm2_panel::terminal_origin::linux_docker()
+                || parts.method != Method::POST
+                || parts.uri.query().is_some()
+                || selector.is_some()
+            {
+                return Err(invalid());
+            }
+            return trash::update(&state, id, action, &parts.headers, body).await;
+        }
         if action == "start"
             && parts.method == Method::POST
             && !keys::terminal_key_exists(&state, id).await?
         {
+            // A restored Linux registry must not transfer ownership to the
+            // first administrator who opens it after a database loss.
+            if vm2_panel::terminal_origin::linux_docker() {
+                return Err(failure(
+                    StatusCode::CONFLICT,
+                    "terminal_key_missing",
+                    "原终端密钥的绑定已缺失。请先恢复对应数据库记录，再启动该槽。",
+                ));
+            }
             // If the administrator restored the VM registry without its database,
             // recreate a missing binding only for an actual registered guest.
             // Existing disabled/rotated keys are never replaced or reactivated.
@@ -1167,7 +1222,10 @@ pub(crate) async fn panel(
             return Err(invalid());
         }
         if controls::handles(action)
-            || matches!(action, "egress" | "login" | "login/code" | "login/cancel")
+            || matches!(
+                action,
+                "egress" | "recover" | "login" | "login/code" | "login/cancel"
+            )
         {
             // Neither worker nor guest controls may become inference
             // requests. Keep private data out of URLs and selectors.
@@ -1184,6 +1242,10 @@ pub(crate) async fn panel(
                 || parts.headers.contains_key("x-vm2api-pool")
             {
                 return Err(invalid());
+            }
+            if action == "recover" {
+                let input = to_bytes(body, 256).await.map_err(|_| invalid())?;
+                return egress::recover(target, id, &input).await;
             }
             if action == "egress" {
                 empty_control_read(&parts.headers, body).await?;
@@ -1246,11 +1308,6 @@ pub(crate) async fn panel(
     } else {
         body
     };
-    if suffix.ends_with("/delete")
-        && serde_json::from_slice::<Value>(&body).ok() != Some(json!({"confirm":true}))
-    {
-        return Err(invalid());
-    }
     if suffix.is_empty() && parts.method == Method::POST {
         // Finish the key/registry pair even when a browser leaves mid-create.
         return tokio::spawn(provision(state, auth, body))
@@ -1263,10 +1320,11 @@ pub(crate) async fn panel(
     }
     // Keep the old check unusable from the start of a mutation, including
     // while waiting on an acknowledgement that might never arrive.
+    let history_change = payload::history::panel_request(&parts.method, suffix);
     let _change = suffix
         .strip_prefix('/')
         .and_then(|path| path.split_once('/'))
-        .filter(|(_, action)| matches!(*action, "proxy" | "delete" | "start" | "stop"))
+        .filter(|(_, action)| matches!(*action, "proxy" | "start" | "stop"))
         .map(|(slot, _)| proxy_guard::shared().changing(slot));
     let request = target.backend()?.send(
         parts.method,
@@ -1295,11 +1353,15 @@ pub(crate) async fn panel(
         return Err(login_error(status));
     }
     let mut value = checked_json(res).await?;
+    history_change.observe(&value);
     if let Some(key_id) = catalog_key {
         value = catalog::for_panel(&state, &key_id, &value).await?;
     }
     if suffix.is_empty() {
-        value = value.get_mut("data").ok_or_else(unavailable)?.take()
+        value = value.get_mut("data").ok_or_else(unavailable)?.take();
+        if let Some(rows) = value.as_array_mut() {
+            proxy_guard::shared().annotate(rows);
+        }
     }
     if let Some((id, limit)) = limit {
         let configured = queue::Settings::panel(&state).await;
@@ -1318,13 +1380,14 @@ fn panel_action(method: &Method, action: &str) -> bool {
     matches!(
         (method.as_str(), action),
         ("GET", "snapshot" | "subscription" | "egress")
-            | ("GET" | "POST", "quota" | "telemetry")
-            | ("POST", "start" | "stop" | "ticket" | "proxy" | "management")
+            | ("GET" | "POST", "quota" | "telemetry" | "dispatch")
+            | (
+                "POST",
+                "start" | "stop" | "ticket" | "proxy" | "management" | "recover"
+            )
             | ("GET", "login")
             | ("POST", "login" | "login/code" | "login/cancel")
-    ) || (vm2_panel::terminal_origin::linux_docker()
-        && method == Method::POST
-        && action == "delete")
+    )
 }
 
 fn login_error(status: StatusCode) -> Response {
@@ -1490,6 +1553,14 @@ pub(crate) fn accounting_or_cleanup(path: &str) -> bool {
     matches!(path, "/v1/usage" | "/v1/overview" | "/v1/runtime") || aux_path(&Method::DELETE, path)
 }
 
+fn scoped_key(key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {
+    keys::terminal_slot_id(&key.id).is_some()
+        && key.policy_str("access_mode") == Some("scoped")
+        && key.policy_string_list("platforms").is_empty()
+        && key.allowed_pool_ids.is_empty()
+        && !headers.contains_key("x-vm2api-pool")
+}
+
 pub(crate) fn authorized_resource(
     key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
@@ -1497,16 +1568,42 @@ pub(crate) fn authorized_resource(
 ) -> bool {
     let path = uri.path();
     // The private backend chooses the VM by the authenticated key ID only.
-    keys::terminal_slot_id(&key.id).is_some()
-        && key.policy_str("access_mode") == Some("scoped")
-        && key.policy_string_list("platforms").is_empty()
-        && key.allowed_pool_ids.is_empty()
-        && !headers.contains_key("x-vm2api-pool")
+    scoped_key(key, headers)
         && (payload::endpoint(&Method::POST, path).is_some()
             || [Method::GET, Method::POST, Method::DELETE]
                 .iter()
                 .any(|m| aux_path(m, path)))
         && query_string(uri.query().unwrap_or(""), path == "/v1/sessions").is_ok()
+}
+
+// Report gateway features only at its authenticated client boundary. A raw
+// guest and a previous worker must not claim the public listener's options.
+fn runtime_capabilities(data: &mut Value, vendor: &Value, websocket: bool, counts: bool) {
+    let native = data.get("mode").and_then(Value::as_str) == Some("native");
+    let Some(caps) = data.get_mut("capabilities").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let images = caps
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|types| types.iter().any(|t| t == "image"));
+    let materialize = images && payload::remote_images(vendor);
+    caps.insert("remote_images".into(), json!(materialize));
+    if materialize {
+        caps.insert("inline_only".into(), json!(false));
+    }
+    if let Some(protocols) = caps.get_mut("protocols").and_then(Value::as_array_mut)
+        && protocols.iter().any(|p| p == "/v1/chat/completions")
+        && !protocols.iter().any(|p| p == "/v1/completions")
+    {
+        protocols.push(json!("/v1/completions"));
+    }
+    caps.insert("responses_websocket".into(), json!(websocket));
+    caps.insert(
+        "token_counts".into(),
+        json!(if counts { "local_estimate" } else { "disabled" }),
+    );
+    caps.insert("previous_response_estimate".into(), json!(counts && native));
 }
 
 pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
@@ -1516,6 +1613,12 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     if !local_client(&parts) || !aux_path(&parts.method, parts.uri.path()) {
         return private();
+    }
+    let mut parts = parts;
+    if parts.uri.path() == "/v1/usage"
+        && let Err(error) = self_service::consume_usage_platform(&mut parts.uri)
+    {
+        return error;
     }
     let key = match authenticate_and_peek_quota(
         dp,
@@ -1557,12 +1660,12 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
         };
         let model = match options.model.as_deref() {
             Some(model) => model,
-            None => match catalog::default_model(&worker, id).await {
+            None => match catalog::default_model(worker, id).await {
                 Ok(model) => model,
                 Err(error) => return error,
             },
         };
-        if let Err(reason) = catalog::authorize(dp, &worker, &key, id, model).await {
+        if let Err(reason) = catalog::authorize(dp, worker, &key, id, model).await {
             return reason;
         }
     }
@@ -1593,6 +1696,17 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
             let Ok(mut value) = res.json::<Value>().await else {
                 return unavailable();
             };
+            if parts.uri.path() == "/v1/runtime" {
+                let routing = dp.fleet_store.routing();
+                let counts = gateway_proto::is_count_tokens_enabled(&routing.raw);
+                let vendor = dp.fleet_store.routing_for_vendor(routing, "anthropic");
+                runtime_capabilities(
+                    &mut value,
+                    &vendor.raw,
+                    crate::proxy::terminal_ws_enabled(dp),
+                    counts,
+                );
+            }
             let Some(data) = value.as_object_mut() else {
                 return unavailable();
             };
@@ -1690,7 +1804,7 @@ async fn relay_response<E>(
 pub(crate) async fn inference(
     dp: &GatewayDataPlane,
     key: &ApiKeyAuthRecord,
-    parts: Parts,
+    mut parts: Parts,
     body: Bytes,
     (inflight, permit, terminal): (
         impl Send + 'static,
@@ -1698,7 +1812,11 @@ pub(crate) async fn inference(
         Option<queue::Permit>,
     ),
     proto: WireProtocol,
-    (deadline, clock): (tokio::time::Instant, timing::Ingress),
+    (deadline, clock, clients): (
+        tokio::time::Instant,
+        timing::Ingress,
+        client_admission::Policy,
+    ),
 ) -> Response {
     if !local_client(&parts) {
         return private();
@@ -1727,14 +1845,32 @@ pub(crate) async fn inference(
         Ok(worker) => worker,
         Err(error) => return error,
     };
+    let routing = &clients.routing.raw;
+    let observe_history =
+        path == "/v1/responses" && gateway_proto::is_count_tokens_enabled(routing);
     let policy_start = Instant::now();
-    if let Err(reason) = catalog::authorize(dp, &worker, key, id, requested).await {
+    if let Err(reason) = catalog::authorize(dp, worker, key, id, requested).await {
         return reason;
     }
+    if let Some(response) = clients.inference(key, &parts, &body, requested).await {
+        return response;
+    }
+    let body = match payload::legacy::chat_input(&mut parts, body) {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
     let egress_start = Instant::now();
     let decision = match proxy_gate(id, deadline).await {
         Ok(decision) => decision,
         Err(response) => return response,
+    };
+    let media_start = Instant::now();
+    let body = match payload::materialize_images(&mut parts, body, path, routing, deadline).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(policy) = admission::header(dp) else {
+        return unavailable();
     };
     let reserve_start = Instant::now();
     let reservation = uuid::Uuid::new_v4().to_string();
@@ -1756,14 +1892,25 @@ pub(crate) async fn inference(
             let _ = reply.send(proxy_unavailable(UNKNOWN_BINDING));
             return;
         }
+        let history = if observe_history {
+            payload::history::begin(
+                &key,
+                &parts,
+                &body,
+                input.model.as_deref().unwrap_or("sonnet"),
+            )
+        } else {
+            None
+        };
         let worker_start = Instant::now();
         let call = worker
-            .send(
+            .send_with_policy(
                 Method::POST,
                 &format!("/{id}{path}"),
                 parts.uri.query().unwrap_or(""),
                 selector,
                 body,
+                Some(policy),
             )
             .await;
         let res = match call {
@@ -1773,9 +1920,16 @@ pub(crate) async fn inference(
                 return;
             }
         };
+        if res.status() == StatusCode::OK
+            && let Some(limit) = queue::reported_limit(res.headers())
+            && proxy_guard::shared().permits(&id, &decision)
+        {
+            queue::observe(&decision.target, limit, worker_start);
+        }
         let mut timings = clock.headers(
             policy_start,
             egress_start,
+            media_start,
             reserve_start,
             worker_start,
             terminal.waited,
@@ -1803,16 +1957,30 @@ pub(crate) async fn inference(
         // Inspect only bytes the normal relay actually reads. No additional
         // poll, task, send, or wait is introduced ahead of the HTTP body.
         let mut tap = timing::StreamTap::new(path, &res);
+        let mut history = history.and_then(|h| h.response(&res));
         let incoming = res.bytes_stream().inspect(|part| {
             if let Ok(bytes) = part {
                 tap.observe(bytes, &mut timings);
+                if let Some(observer) = &mut history {
+                    observer.observe(bytes);
+                }
             }
         });
         let delivery = relay_response(incoming, tx, (permit, terminal)).await;
-        // Keep the shutdown guard until this request's receipt is settled,
-        // including when its client has already disconnected.
-        if let Some(receipt) = receipt {
-            receipt.settle(worker, delivery, committed, timings).await;
+        // An optional estimate must not hold up accounting. Keep the
+        // shutdown guard until the receipt settles, including on disconnect.
+        let settle = async move {
+            if let Some(receipt) = receipt {
+                receipt.settle(worker, delivery, committed, timings).await;
+            }
+        };
+        if committed
+            && delivery == Delivery::Complete
+            && let Some(observer) = history
+        {
+            tokio::join!(settle, observer.finish());
+        } else {
+            settle.await;
         }
         drop(inflight);
     });
@@ -1877,6 +2045,11 @@ mod tests {
             ("POST", "login/code/extra"),
             ("POST", "login/code/"),
             ("GET", "delete"),
+            // These never use the generic pass-through to the worker.
+            ("POST", "delete"),
+            ("GET", "restore"),
+            ("POST", "restore"),
+            ("POST", "restore/"),
             ("GET", "key"),
             ("POST", "ws"),
         ] {
@@ -2375,6 +2548,7 @@ mod tests {
                 start,
                 start + Duration::from_micros(901),
                 start + Duration::from_millis(2),
+                start + Duration::from_millis(12),
                 start + Duration::from_millis(17),
                 None,
             )
@@ -2386,14 +2560,14 @@ mod tests {
         assert_eq!(out.headers().get_all("server-timing").iter().count(), 1);
         assert_eq!(
             out.headers()["server-timing"],
-            "orbit-policy;dur=0, orbit-egress;dur=2, orbit-reserve;dur=15, orbit-worker;dur=1456, orbit-queue;dur=0, orbit-body;dur=0, orbit-admission;dur=0, orbit-ingress;dur=1473"
+            "orbit-policy;dur=0, orbit-egress;dur=2, orbit-media;dur=10, orbit-reserve;dur=5, orbit-worker;dur=1456, orbit-queue;dur=0, orbit-body;dur=0, orbit-admission;dur=0, orbit-ingress;dur=1473"
         );
         let now = Instant::now();
         assert_eq!(
             clock
-                .headers(now, now, now, now, Some(Duration::from_micros(19499)))
+                .headers(now, now, now, now, now, Some(Duration::from_micros(19499)))
                 .server_timing(),
-            "orbit-policy;dur=0, orbit-egress;dur=0, orbit-reserve;dur=0, orbit-worker;dur=0, orbit-queue;dur=19, orbit-body;dur=0, orbit-admission;dur=1454, orbit-ingress;dur=1473"
+            "orbit-policy;dur=0, orbit-egress;dur=0, orbit-media;dur=0, orbit-reserve;dur=0, orbit-worker;dur=0, orbit-queue;dur=19, orbit-body;dur=0, orbit-admission;dur=1454, orbit-ingress;dur=1473"
         );
     }
 
@@ -2456,6 +2630,58 @@ mod tests {
             fields.append(name, valid);
             assert!(session_header(&fields, true).is_err());
         }
+    }
+
+    #[test]
+    fn runtime_features_follow_gateway_switches_and_preserve_guest_restrictions() {
+        let mut guest = json!({"mode":"native","capabilities":{
+            "input":["text","image"],"inline_only":true
+        }});
+        let mut previous = guest.clone();
+        runtime_capabilities(&mut guest, &json!({}), true, true);
+        assert_eq!(guest["capabilities"]["inline_only"], false);
+        assert_eq!(guest["capabilities"]["remote_images"], true);
+        assert_eq!(guest["capabilities"]["responses_websocket"], true);
+        assert_eq!(guest["capabilities"]["token_counts"], "local_estimate");
+        assert_eq!(guest["capabilities"]["previous_response_estimate"], true);
+        assert!(guest["capabilities"].get("claude_file_id").is_none());
+        runtime_capabilities(
+            &mut previous,
+            &json!({"compatibility":{"materialize_remote_images":false}}),
+            false,
+            false,
+        );
+        assert_eq!(previous["capabilities"]["inline_only"], true);
+        assert_eq!(previous["capabilities"]["remote_images"], false);
+        assert_eq!(previous["capabilities"]["responses_websocket"], false);
+        assert_eq!(previous["capabilities"]["token_counts"], "disabled");
+        let mut text =
+            json!({"mode":"deepseek","capabilities":{"input":["text"],"inline_only":true}});
+        runtime_capabilities(&mut text, &json!({}), true, true);
+        assert_eq!(text["capabilities"]["remote_images"], false);
+        assert_eq!(text["capabilities"]["inline_only"], true);
+        assert_eq!(text["capabilities"]["previous_response_estimate"], false);
+        let mut empty = json!({"state":"empty"});
+        runtime_capabilities(&mut empty, &json!({}), true, true);
+        assert!(empty.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn completion_route_is_advertised_only_if_the_chat_backend_is_present() {
+        let mut row = json!({"capabilities":{"protocols":["/v1/chat/completions"]}});
+        for _ in 0..2 {
+            runtime_capabilities(&mut row, &json!({}), false, true);
+        }
+        assert_eq!(
+            row["capabilities"]["protocols"],
+            json!(["/v1/chat/completions", "/v1/completions"])
+        );
+        let mut limited = json!({"capabilities":{"protocols":["/v1/messages"]}});
+        runtime_capabilities(&mut limited, &json!({}), false, true);
+        assert_eq!(
+            limited["capabilities"]["protocols"],
+            json!(["/v1/messages"])
+        );
     }
 
     #[test]

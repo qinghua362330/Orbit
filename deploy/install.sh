@@ -179,15 +179,15 @@ Orbit 使用独立部署模板，详见 https://github.com/qinghua362330/Orbit/b
 用法: $(basename "$0") [命令] [选项]
 
 命令:
-  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另含 Gemini）
-  upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
+  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另准备 Gemini 宿主环境）
+  upgrade | update     升级控制面、CRAG 和已启用的 Gemini 宿主（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
   crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
   fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   vm-maintain | maintain 统一巡检与修复 VM 状态、配置漂移与磁盘容量（默认 --dry-run 仅预览）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
   prepare-crag-host    仅准备 CRAG 订阅宿主 ID，不重启服务
-  prepare-gemini       启用宿主 Gemini 服务并安装签名载荷（amd64 默认自动获取）
+  prepare-gemini       准备 Gemini 宿主环境并启动服务（amd64；CRAGGemini 内核订阅后在面板下载安装）
   prepare-deps         检查并自动补装宿主基础/Docker/PostgreSQL 客户端依赖
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
@@ -1181,6 +1181,10 @@ prepare_gemini_dependencies() {
   command -v bwrap >/dev/null || packages+=(bubblewrap)
   command -v curl >/dev/null || packages+=(curl)
   if [ "${#packages[@]}" -gt 0 ]; then
+    if [ "$AUTO_INSTALL_DEPS" != 1 ]; then
+      err "Gemini 缺少宿主依赖: ${packages[*]}（已启用 --no-install-deps，请手动安装）"
+      return 1
+    fi
     if ! command -v apt-get >/dev/null; then
       err "Gemini 缺少宿主依赖: ${packages[*]}；请先安装对应软件包"
       return 1
@@ -1494,7 +1498,16 @@ PY
 prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
   local state=/var/lib/vm2api-gemini config=/etc/vm2api/gemini-maintenance.json
-  local unit=/etc/systemd/system/vm2api-gemini-maintenance.service file bundle
+  local unit=/etc/systemd/system/vm2api-gemini-maintenance.service file
+  # Not local: the exit trap of this subshell needs them. Only the sync job tells failures
+  # apart (SYNC_EXIT_CODES in gemini-maintenance.py).
+  bundle="" sync_status=10
+  trap 'status=$?
+    if [ "$status" != 0 ]; then
+      # Keep whatever the configuration already points at.
+      if [ -n "$bundle" ] && ! grep -Fqs -- "$bundle" /etc/vm2api/gemini-maintenance.json; then rm -rf -- "$bundle"; fi
+      if [ "${COMMAND:-}" = sync-gemini-maintenance ]; then exit "$sync_status"; fi
+    fi' EXIT
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "Gemini 维护组件需要固定发行标签"; return 1; }
   command -v systemctl >/dev/null || { err "Gemini 维护组件需要 systemd"; return 1; }
   if ! command -v python3 >/dev/null; then
@@ -1515,15 +1528,6 @@ for path in (Path(sys.argv[1]), *Path(sys.argv[1]).parents):
         raise SystemExit("Gemini maintenance paths must be root-owned real directories")
 PY
   done
-  file="$state/maintenance.lock"
-  if [ ! -e "$file" ] && [ ! -L "$file" ]; then (umask 077; set -C; : > "$file") || return 1; fi
-  [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%a:%h' "$file")" = 0:600:1 ] || return 1
-  exec 9<>"$file" || return 1
-  flock -n 9 || { err "Gemini 正在维护或处理请求，请稍后重试"; return 1; }
-  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
-    err "Gemini 上次维护未完成；请先通过既有维护服务恢复，再更新维护组件"
-    return 1
-  fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
@@ -1646,6 +1650,30 @@ catalog = [{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]
 (bundle / 'catalog.json').write_text(json.dumps(catalog) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
+  printf '%s\n' "${tag#v}" > "$bundle/VERSION" && printf '%s\n' "$GITHUB_REPO" > "$bundle/REPOSITORY" || return 1
+  # Older releases have no --check.
+  if grep -Fq -- '"--check"' "$bundle/scripts/gemini-maintenance.py" &&
+    ! python3 -I "$bundle/scripts/gemini-maintenance.py" --config "$bundle/maintenance-config.json" --check; then
+    err "下载的 Gemini 维护组件无法在本机启动，未改动现有组件"
+    return 1
+  fi
+  sync -f "$bundle" || return 1
+
+  # Everything is downloaded and checked; only the replacement below needs the locks. The shared
+  # maintenance lock keeps other maintenance out without refusing requests, which take it shared
+  # too; the stage lock keeps a second installer out.
+  sync_status=11
+  for file in "$state/maintenance-stage.lock" "$state/maintenance.lock"; do
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then (umask 077; set -C; : > "$file") || return 1; fi
+    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%a:%h' "$file")" = 0:600:1 ] || return 1
+  done
+  exec 8<>"$state/maintenance-stage.lock" 9<>"$state/maintenance.lock" || return 1
+  flock -w 30 8 && flock -s -w 30 9 || { err "Gemini 正在维护，请稍后重试"; return 1; }
+  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
+    err "Gemini 上次维护未完成；请先通过既有维护服务恢复，再更新维护组件"
+    return 1
+  fi
+  sync_status=12
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
     if [ -e "$file" ] || [ -L "$file" ]; then
       [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%h' "$file")" = 0:1 ] || { err "拒绝覆盖不受信的维护文件"; return 1; }
@@ -1686,11 +1714,13 @@ PY
   [ ! -f "$root/scripts/gemini_host_apparmor.py" ] || install -m 644 "$root/scripts/gemini_host_apparmor.py" "$backup/apparmor.py" || return 1
   [ ! -f "$root/scripts/gemini_agy_patch.py" ] || install -m 644 "$root/scripts/gemini_agy_patch.py" "$backup/agy_patch.py" || return 1
   [ ! -f "$unit" ] || install -m 644 "$unit" "$backup/service" || return 1
-  if atomic_maintenance_file "$bundle/maintenance-config.json" "$config" 600 &&
-    atomic_maintenance_file "$bundle/scripts/gemini-maintenance.py" "$root/scripts/gemini-maintenance.py" 644 &&
+  # The configuration comes last: the daemon runs the bundle it names (run_configured_bundle), so
+  # until then a reboot still starts the previous release.
+  if atomic_maintenance_file "$bundle/scripts/gemini-maintenance.py" "$root/scripts/gemini-maintenance.py" 644 &&
     atomic_maintenance_file "$bundle/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_host_apparmor.py" 644 &&
     atomic_maintenance_file "$bundle/scripts/gemini_agy_patch.py" "$root/scripts/gemini_agy_patch.py" 644 &&
     atomic_maintenance_file "$bundle/deploy/gemini-maintenance.service.example" "$unit" 644 &&
+    atomic_maintenance_file "$bundle/maintenance-config.json" "$config" 600 &&
     systemctl daemon-reload && systemctl enable vm2api-gemini-maintenance.service && systemctl restart vm2api-gemini-maintenance.service; then
     ok "Gemini 维护服务已就绪，可在设置 → Gemini 维护 操作"
     return 0
@@ -1706,10 +1736,13 @@ PY
   if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
     systemctl restart vm2api-gemini-maintenance.service || warn "既有维护服务恢复失败，请检查 systemd 日志"
   fi
+  [ "$restored" = 1 ] || sync_status=13
   err "Gemini 维护组件更新失败；恢复状态=${restored}，备份目录=${backup}"
   return 1
 )
 
+# $3: "install" (one-click install) and "required" (prepare-gemini) set the host up even without a
+# package; an upgrade passes nothing and leaves a host that never had Gemini alone.
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -1807,8 +1840,10 @@ prepare_gemini_host() (
         # maintenance so the host stays in step with the upgraded control plane.
         info "${tag} 不再提供 Gemini 默认载荷；保留已安装的载荷，只更新宿主服务"
       else
-        info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
-        if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
+        info "CRAGGemini 内核需订阅后下载，本次只准备宿主环境（已有本地签名载荷可用 --gemini-payload-source DIR 指定）"
+        if [ ! -f "$unit" ] && [ "${3:-}" != required ] &&
+          { [ "${3:-}" != install ] || ! grep -Fq '"geminiPublicKeyPin"' "${staging}/${file}" 2>/dev/null; }; then
+          info "本机未启用 Gemini 宿主服务，已跳过；需要时执行 prepare-gemini，或订阅后在面板「设置 → Google → 宿主」安装"
           return 0
         fi
       fi
@@ -1832,8 +1867,12 @@ prepare_gemini_host() (
     err "旧版 gemini-host.service 正在运行；请先迁移该服务，避免争用控制 socket"
     return 1
   fi
+  local missing_dependencies=0
   if [ "$use_default" = 1 ]; then
     prepare_gemini_dependencies || return 1
+  elif [ -n "${3:-}" ]; then
+    # The service can wait for its package without them, and diagnosis names what is missing.
+    prepare_gemini_dependencies || missing_dependencies=1
   fi
   if ! command -v python3 >/dev/null; then
     err "Gemini 需要 python3（Ubuntu 24.04：apt-get install python3）"
@@ -1873,7 +1912,13 @@ prepare_gemini_host() (
     err "Gemini 宿主目录必须由 root 拥有且不可由其他用户写入: ${host_dir}"
     return 1
   fi
-  local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
+  local host_egress="${host_dir}/bin/kin-egress"
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ] && [ ! -f "${staging}/deploy/payload.json" ] &&
+    ! fetch_gemini_host_file "$tag" "$mode" deploy/payload.json "${staging}/deploy/payload.json"; then
+    err "无法获取 ${tag} 的 deploy/payload.json；请检查网络或本地源码"
+    return 1
+  fi
+  local default_manifest_sha="" default_pubkey_sha=""
   if [ "$use_default" = 1 ]; then
     for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
       if [ ! -f "${staging}/${file}" ] && ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1901,16 +1946,11 @@ d = data.get("geminiDefaultLinuxAmd64") or {}
 assets = d.get("assets") or {}
 m = (assets.get("manifest.json") or {}).get("sha256") or ""
 p = (assets.get("crag-license-public.pem") or {}).get("sha256") or ""
-e = ""
-for f in data.get("files") or []:
-    if isinstance(f, dict) and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress":
-        e = f.get("sha256") or ""
-        break
 hex64 = lambda v: v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) else ""
-print(hex64(m), hex64(p), hex64(e))
+print(hex64(m), hex64(p))
 PY
     )" || pin_meta=""
-    read -r default_manifest_sha default_pubkey_sha pinned_egress_sha <<< "$pin_meta"
+    read -r default_manifest_sha default_pubkey_sha <<< "$pin_meta"
     # Verify that an existing CRAG installation actually trusts the pinned default issuer key
     # before treating it as default-managed; custom-signed payloads must never be overwritten.
     if [ "$installed" = 1 ] && [ -n "$default_pubkey_sha" ] &&
@@ -1995,17 +2035,11 @@ PY
   elif [ -n "$existing_public_key" ] && [ -f "$existing_public_key" ]; then
     public_key_path="$existing_public_key"
   fi
+  # The unit keeps the exit helper it points at; the host copy itself is brought to this
+  # release's pin below.
   local egress_path="${INSTALL_DIR}/bin/kin-egress"
-  if [ "$existing_egress" = "${host_dir}/bin/kin-egress" ] && [ -x "${host_dir}/bin/kin-egress" ] && [ ! -L "${host_dir}/bin/kin-egress" ]; then
-    if [ ! -x "$egress_path" ] || [ -L "$egress_path" ] ||
-      { [ -n "$pinned_egress_sha" ] && python3 - "${host_dir}/bin/kin-egress" "$egress_path" "$pinned_egress_sha" <<'PY'
-import hashlib, sys
-h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-raise SystemExit(0 if h(sys.argv[1]) == sys.argv[3] and h(sys.argv[2]) != sys.argv[3] else 1)
-PY
-      }; then
-      egress_path="${host_dir}/bin/kin-egress"
-    fi
+  if [ "$existing_egress" = "$host_egress" ] && [ -x "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    egress_path="$host_egress"
   fi
   local crag_host_dir="${crag_data_dir}/crag-gemini-subscription/public"
   sed -e "s|@INSTALL_DIR@/data/crag-gemini-subscription/public|${crag_host_dir}|g" \
@@ -2162,12 +2196,76 @@ PY
     fi
   fi
 
+  # Bring the host copy of the exit helper to this release's pin, taking the bytes from the
+  # install copy. Its previous file is kept beside it until the service has restarted.
+  local egress_prev=""
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    if [ -e /var/lib/vm2api-gemini/maintenance.pending ] || [ -L /var/lib/vm2api-gemini/maintenance.pending ]; then
+      warn "Gemini 维护任务未完成；本次不更新宿主出口程序，请在面板恢复后重试 prepare-gemini"
+    else
+      local egress_rc=0
+      python3 - "${staging}/deploy/payload.json" "${INSTALL_DIR}/bin/kin-egress" "$host_egress" <<'PY' || egress_rc=$?
+import hashlib, json, os, sys, tempfile
+payload, source, target = sys.argv[1:]
+with open(payload, "rb") as handle:
+    files = json.load(handle).get("files") or []
+pins = [f for f in files if isinstance(f, dict)
+        and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress"]
+if len(pins) != 1:
+    raise SystemExit(3)
+
+def pinned(path):
+    try:
+        if os.path.islink(path):
+            return None
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    ok = len(data) == pins[0].get("size") and hashlib.sha256(data).hexdigest() == pins[0].get("sha256")
+    return data if ok else None
+
+if pinned(target) is not None:
+    os.chmod(target, 0o755)
+    raise SystemExit(0)
+data = pinned(source)
+if data is None:
+    raise SystemExit(3)
+previous = target + ".prev"
+if os.path.lexists(previous):
+    os.unlink(previous)
+fd, temporary = tempfile.mkstemp(prefix=".kin-egress.", dir=os.path.dirname(target))
+try:
+    with os.fdopen(fd, "wb") as handle:
+        os.fchmod(handle.fileno(), 0o755)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.link(target, previous)
+    os.replace(temporary, target)
+finally:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+raise SystemExit(10)
+PY
+      case "$egress_rc" in
+        0) ;;
+        10) egress_prev="${host_egress}.prev" ;;
+        3) warn "${INSTALL_DIR}/bin/kin-egress 与 ${tag} 的钉住值不符；保留 Gemini 宿主现有的出口程序；控制面换到新版本（蓝绿为 bg-deploy 接管）后请再执行 prepare-gemini" ;;
+        *) err "无法更新 Gemini 宿主出口程序 ${host_egress}"; return 1 ;;
+      esac
+    fi
+  fi
+
   local unit_backup=""
-  if [ -n "$swapped_old" ] && [ -f "$unit" ]; then
+  if { [ -n "$swapped_old" ] || [ -n "$egress_prev" ]; } && [ -f "$unit" ]; then
     unit_backup="${staging}/vm2api-gemini.service.prev"
     cp -p -- "$unit" "$unit_backup" || unit_backup=""
   fi
-  install -m 644 "${staging}/vm2api-gemini.service" "$unit" || return 1
+  if ! install -m 644 "${staging}/vm2api-gemini.service" "$unit"; then
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress"
+    return 1
+  fi
   if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
     if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
       python3 - "$swapped_old" "$current" <<'PY' || true
@@ -2182,17 +2280,22 @@ if libc.renameat2(-100, os.fsencode(old_dir), -100, os.fsencode(cur_dir), 2) != 
     os.rename(bak, old_dir)
 PY
       rm -rf -- "$swapped_old"
-      if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
-        install -m 644 "$unit_backup" "$unit" || true
-        systemctl daemon-reload || true
-        systemctl restart vm2api-gemini.service || true
-      fi
+    fi
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress" || true
+    if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
+      install -m 644 "$unit_backup" "$unit" || true
+      systemctl daemon-reload || true
+      systemctl restart vm2api-gemini.service || true
     fi
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi
   if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
     rm -rf -- "$swapped_old"
+  fi
+  if [ -n "$egress_prev" ]; then
+    rm -f -- "$egress_prev"
+    ok "Gemini 宿主出口程序已按 ${tag} 更新"
   fi
 
   if [ -n "$source" ] || [ "$installed" = 1 ]; then
@@ -2255,7 +2358,10 @@ else:
       fi
     fi
   else
-    ok "Gemini 控制 socket 已就绪；签名载荷与 CLI 出口状态请在面板检查"
+    ok "Gemini 宿主服务已启动，等待安装 CRAGGemini 内核；订阅后在面板「设置 → Google → 宿主」下载安装（会同时装好 agy）"
+  fi
+  if [ "$missing_dependencies" = 1 ]; then
+    warn "Gemini 宿主依赖未装齐，请按上面的提示补装；缺少时无法完成 Google 授权和推理"
   fi
 )
 
@@ -3442,7 +3548,7 @@ cmd_install() {
   prepare_arm64_host
   start_stack
   if [ "$NO_START" = 0 ]; then
-    prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
+    prepare_gemini_host "$tag" "$mode" install || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
   fi
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，安装未完成"; exit 1; }
@@ -3551,6 +3657,46 @@ resolve_sqlite_upgrade_choice() {
   fi
 }
 
+# $@ = a psql command. t once a migration or a control plane has written here, f on a blank or bare schema.
+pg_target_used() {
+  local out
+  out="$("$@" -tAc "select to_regclass('settings') is not null")" || return 1
+  [ "$out" != f ] || { echo f; return 0; }
+  [ "$out" = t ] || { echo "$out"; return 0; }
+  "$@" -tAc "select exists(select 1 from settings) or exists(select 1 from users) or exists(select 1 from api_keys)"
+}
+
+# Step 1 does not empty PostgreSQL. Over a used database the released migrator overwrites groups,
+# then fails with the control plane already stopped. Check before anything changes.
+require_unused_pg_target() {
+  local name user db names used="" started=0
+  if [ -n "$DATABASE_URL_ARG" ]; then
+    used="$(PGCONNECT_TIMEOUT=10 pg_target_used psql -X -w -d "$DATABASE_URL_ARG" 2>/dev/null)" && [[ $used == [tf] ]] ||
+      { warn "查不了外部 PostgreSQL 里有没有旧数据，继续迁移；目标库非空时会在停服后失败"; return 0; }
+  else
+    name="$(env_get VM2API_PG_CONTAINER_NAME)"; name="${name:-vm2api-postgres}"
+    user="$(env_get POSTGRES_USER)"; user="${user:-vm2api}"
+    db="$(env_get POSTGRES_DB)"; db="${db:-vm2api}"
+    names="$(docker ps -a --format '{{.Names}}')" || { err "查不出有没有 PostgreSQL 容器，已中止（未做任何改动）"; exit 1; }
+    grep -qxF "$name" <<<"$names" || return 0
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] && docker start "$name" >/dev/null; then
+      started=1
+    fi
+    for _ in $(seq 1 30); do
+      docker exec "$name" pg_isready -q -h 127.0.0.1 -U "$user" >/dev/null 2>&1 && break
+      sleep 2
+    done
+    used="$(pg_target_used docker exec "$name" psql -X -U "$user" -d "$db")" || used=""
+    [ "$started" = 0 ] || docker stop "$name" >/dev/null || warn "${name} 原本是停着的，请手动停掉"
+  fi
+  [ "$used" != f ] || return 0
+  [ "$used" = t ] || { err "查不出 ${name} 的数据库 ${db} 里有没有旧数据（原因见上），已中止（控制面未停，数据未改）"; exit 1; }
+  err "PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）"
+  info "本机容器里的库：按「回滚到 SQLite 之后，想再次迁移」一节先改名保留旧库，再重跑本命令；外部数据库请换一个空库"
+  info "  https://github.com/${GITHUB_REPO}/blob/main/docs/POSTGRES_MIGRATION.md"
+  exit 1
+}
+
 cmd_upgrade() {
   need_root
   require_cmds
@@ -3568,6 +3714,10 @@ cmd_upgrade() {
 
   resolve_sqlite_upgrade_choice "$tag" "$mode"
   tag="$UPGRADE_RESOLVED_TAG"
+  # Both migration paths below: Migrate-Before-Boot, and migrate after a pre-2.0 upgrade.
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    require_unused_pg_target
+  fi
 
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
@@ -3889,7 +4039,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|sync-gemini-maintenance|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -4144,6 +4294,18 @@ case "$COMMAND" in
       exit 1
     fi
     prepare_gemini_host "$(normalize_tag "$(local_version)")" "$(install_mode)" required
+    ;;
+  # Run by the maintenance daemon as a systemd job; prepare-gemini is the manual way.
+  sync-gemini-maintenance)
+    need_root
+    if [ -e "${INSTALL_DIR}/.git" ]; then
+      err "源码安装请在宿主机更新源码后执行 prepare-gemini"
+      exit 10
+    fi
+    # The daemon only ever installs official releases; no environment variable may change that.
+    GITHUB_REPO=dofastted/vm2api
+    RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}"
+    prepare_gemini_maintenance "$TARGET_VERSION" image
     ;;
   prepare-deps) need_root; require_cmds; ok "全部宿主基础、Docker 与 PostgreSQL 客户端依赖已就绪" ;;
   check) cmd_check ;;

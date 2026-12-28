@@ -2053,6 +2053,11 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
             sh_pg.accounts_root = sh_pg.directory / "accounts"
             sh_pg.members = {}
             sh_pg._stage_account_files = lambda *_a, **_kw: None
+            # Exercise the supported absolute override even on a minimal
+            # test host with no system bwrap. Popen below captures argv.
+            custom_bwrap = pg_root / "custom-bwrap"
+            custom_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_bwrap.chmod(0o755)
             with patch.object(impl, "_run_bounded_probe", return_value=(0, b"")), patch.object(
                 impl.subprocess,
                 "Popen",
@@ -2062,7 +2067,8 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
                 ),
             ):
                 pg_host.spawn = lambda fn: fn()
-                sh_pg._start([(dict(pg_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
+                with patch.dict(os.environ, {"VM2API_GEMINI_BWRAP": str(custom_bwrap)}):
+                    sh_pg._start([(dict(pg_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
 
             try:
                 # Zero credentials in bwrap argv (ps aux / /proc/*/cmdline safe)
@@ -2171,12 +2177,10 @@ with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
                 ):
                     assert anchor in sh_captured_argv, f"shard bwrap missing anchor {anchor}"
                 assert "CRAGGEMINI_BWRAP_BIN" in sh_captured_argv
+                assert str(custom_bwrap) in sh_captured_argv
                 # Managed AppArmor bwrap entry resolves to CRAGGEMINI_BWRAP_BIN=/usr/local/lib/vm2api-gemini/exec/bwrap
                 managed_args = impl._sandbox_nested_bwrap_args("/usr/local/lib/vm2api-gemini/exec/bwrap")
                 assert managed_args[-2:] == ["CRAGGEMINI_BWRAP_BIN", "/usr/local/lib/vm2api-gemini/exec/bwrap"]
-                custom_bwrap = pg_root / "custom-bwrap"
-                custom_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
-                custom_bwrap.chmod(0o755)
                 custom_args = impl._sandbox_nested_bwrap_args(str(custom_bwrap))
                 assert custom_args == [
                     "--ro-bind",

@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CreateVmBody } from './create-vm-dialog'
+import { terminalDayStart } from './terminal-day'
 import { TerminalIntegrity } from './terminal-integrity'
 import { TerminalProxyBinding } from './terminal-proxy-field'
 import { TerminalSessionList } from './terminal-session-list'
@@ -201,7 +202,7 @@ describe('本机终端槽', () => {
 
   it('用量区分未缓存、读缓存、写缓存和输出', () => {
     const client = new QueryClient()
-    const midnight = new Date().setHours(0, 0, 0, 0)
+    const midnight = terminalDayStart()
     client.setQueryData(
       ['panel', 'terminal-usage', terminalPath(vm.id), true, midnight],
       {
@@ -254,7 +255,7 @@ describe('本机终端槽', () => {
     }
     function renderOffline(summary?: TerminalHistory) {
       const client = new QueryClient()
-      const midnight = new Date().setHours(0, 0, 0, 0)
+      const midnight = terminalDayStart()
       client.setQueryData(
         ['panel', 'terminal-usage', terminalPath(vm.id), false, midnight],
         {

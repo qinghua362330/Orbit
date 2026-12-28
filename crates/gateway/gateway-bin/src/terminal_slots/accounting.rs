@@ -5,7 +5,10 @@ use super::{
 };
 use crate::proxy::current_time_ms;
 use gateway_store::{BillingDelta, RequestAttemptRow, UsageLogRow};
-use gateway_upstream::{api_key_kind_for_log, format_utc_rfc3339_ms, group_id_for_log};
+use gateway_upstream::{
+    PriceCatalog, PricingChannelContext, UnifiedPricingInput, api_key_kind_for_log,
+    format_utc_rfc3339_ms, group_id_for_log,
+};
 use std::time::Duration;
 
 pub(super) fn valid_receipt(value: &str) -> bool {
@@ -192,6 +195,12 @@ impl Receipt {
                 .error_code
                 .get_or_insert_with(|| "terminal_counter_write_failed".into());
         }
+        reference_cost(
+            &mut self.row,
+            item.as_ref(),
+            &self.dp.price_catalog,
+            finished_at,
+        );
         let attempt = delivery_attempt(
             &mut self.row,
             &timings,
@@ -251,6 +260,58 @@ fn delivery_attempt(
     }
 }
 
+/// An optional standard-price comparison, never a charge. A subscription
+/// receipt is not an API invoice: do not set actual_cost or bill the key.
+/// No guessed prices for incomplete receipts or unknown models.
+fn reference_cost(row: &mut UsageLogRow, details: Option<&Value>, prices: &PriceCatalog, at: u64) {
+    let Some(details) = details.filter(|v| v["unknown_usage"].as_bool() == Some(false)) else {
+        return;
+    };
+    if [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .any(|key| details[*key].as_u64().is_none_or(|n| n > u32::MAX as u64))
+    {
+        return;
+    }
+    let Some(model) = row
+        .upstream_model
+        .as_deref()
+        .filter(|m| m.starts_with("claude-"))
+    else {
+        return;
+    };
+    let input = UnifiedPricingInput {
+        input_tokens: row.input_tokens as u64,
+        output_tokens: row.output_tokens as u64,
+        cache_read_tokens: row.cache_read_tokens as u64,
+        cache_creation_tokens: row.cache_creation_tokens.unwrap_or_default().max(0) as u64,
+        cache_creation_5m_tokens: row.cache_creation_5m_tokens as u64,
+        cache_creation_1h_tokens: row.cache_creation_1h_tokens as u64,
+        channel: PricingChannelContext {
+            via: Some("terminal".to_owned()),
+            auth_method: Some("oauth".to_owned()),
+        },
+        ..Default::default()
+    };
+    let quote = prices.calculate_cost(model, &input, 1.0, at as i64);
+    if !quote.known || !quote.total_cost.is_finite() || quote.total_cost < 0.0 {
+        return;
+    }
+    row.pricing_model = Some(quote.db_pricing_model().to_owned());
+    row.input_cost = Some(quote.input_cost);
+    row.output_cost = Some(quote.output_cost);
+    row.cache_read_cost = Some(quote.cache_read_cost);
+    row.cache_creation_cost = Some(quote.cache_creation_cost);
+    row.total_cost = Some(quote.total_cost);
+    row.price_version = quote.price_version;
+    row.price_source = quote.price_source;
+}
+
 /// A successful guest turn can still fail in transit. Keep provider usage
 /// independent of delivery and never overwrite an observed HTTP rejection.
 fn apply_receipt(
@@ -292,9 +353,30 @@ fn apply_receipt(
     row.input_tokens = count("input_tokens");
     row.output_tokens = count("output_tokens");
     row.cache_read_tokens = count("cache_read_input_tokens");
-    row.cache_creation_tokens = detail["cache_creation_input_tokens"].as_i64();
+    row.cache_creation_tokens = detail["cache_creation_input_tokens"]
+        .as_i64()
+        .filter(|v| *v >= 0);
+    if let (Some(five), Some(hour), Some(total)) = (
+        detail["cache_creation_5m_tokens"].as_u64(),
+        detail["cache_creation_1h_tokens"].as_u64(),
+        row.cache_creation_tokens,
+    ) && five.checked_add(hour) == Some(total as u64)
+    {
+        row.cache_creation_5m_tokens = five as i64;
+        row.cache_creation_1h_tokens = hour as i64;
+    }
     row.model = detail["model"].as_str().map(str::to_owned);
-    row.upstream_model = row.model.clone();
+    row.upstream_model = detail["reported_model"]
+        .as_str()
+        .filter(|name| {
+            name.starts_with("claude-")
+                && name.len() <= 107
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._[]".contains(&c))
+        })
+        .map(str::to_owned)
+        .or_else(|| row.model.clone());
     row.session_id = detail["session"]
         .as_str()
         .filter(|id| super::session(id))
@@ -351,6 +433,7 @@ mod tests {
         let mut timings = ingress.headers(
             at(90),
             at(96),
+            at(223),
             at(223),
             at(224),
             Some(Duration::from_millis(45)),
@@ -428,7 +511,7 @@ mod tests {
             body_read: start,
             request_bytes: 9,
         };
-        let timings = clock.headers(start, start, start, start, None);
+        let timings = clock.headers(start, start, start, start, start, None);
         for stream in [0, 1] {
             let mut log = UsageLogRow {
                 stream: Some(stream),
@@ -447,6 +530,71 @@ mod tests {
             assert_eq!(attempt.downstream_committed, Some(0));
             assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
         }
+    }
+
+    #[test]
+    fn split_cache_receipt_matches_standard_price_but_preserves_the_subscription() {
+        let prices = PriceCatalog::new();
+        let mut r = row(200);
+        let detail = serde_json::json!({
+            "status":"ok", "unknown_usage":false,
+            "model":"sonnet", "reported_model":"claude-sonnet-5-5",
+            "input_tokens":180, "output_tokens":11, "cache_read_input_tokens":24,
+            "cache_creation_input_tokens":150, "cache_creation_5m_tokens":50, "cache_creation_1h_tokens":100
+        });
+        let delta = apply_receipt(&mut r, Some(&detail), Delivery::Complete, "test").unwrap();
+        reference_cost(&mut r, Some(&detail), &prices, 0);
+        let reference = prices.calculate_cost(
+            "claude-sonnet-5-5",
+            &UnifiedPricingInput {
+                input_tokens: 180,
+                output_tokens: 11,
+                cache_read_tokens: 24,
+                cache_creation_tokens: 150,
+                cache_creation_5m_tokens: 50,
+                cache_creation_1h_tokens: 100,
+                ..Default::default()
+            },
+            1.0,
+            0,
+        );
+        assert!(reference.known && reference.total_cost > 0.0);
+        assert_eq!(r.total_cost, Some(reference.total_cost));
+        assert_eq!(r.cache_creation_cost, Some(reference.cache_creation_cost));
+        assert_eq!(r.model.as_deref(), Some("sonnet"));
+        assert_eq!(r.upstream_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(
+            (r.cache_creation_5m_tokens, r.cache_creation_1h_tokens),
+            (50, 100)
+        );
+        assert_eq!(delta.cache_write, 150);
+        assert_eq!(delta.cost_usd, 0.0);
+        assert!(r.actual_cost.is_none());
+        assert!(r.rate_multiplier.is_none());
+        for patch in [
+            serde_json::json!({"unknown_usage":true}),
+            serde_json::json!({"reported_model":"bad value"}),
+            serde_json::json!({"input_tokens":null}),
+            serde_json::json!({"cache_creation_input_tokens":-1}),
+        ] {
+            let mut missing = detail.clone();
+            missing
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let mut log = row(200);
+            apply_receipt(&mut log, Some(&missing), Delivery::Complete, "test");
+            reference_cost(&mut log, Some(&missing), &prices, 0);
+            assert!(log.total_cost.is_none() && log.actual_cost.is_none());
+        }
+        let mut bad = detail;
+        bad["cache_creation_1h_tokens"] = serde_json::json!(u64::MAX);
+        let mut log = row(200);
+        apply_receipt(&mut log, Some(&bad), Delivery::Complete, "test");
+        assert_eq!(
+            (log.cache_creation_5m_tokens, log.cache_creation_1h_tokens),
+            (0, 0)
+        );
     }
 
     #[test]

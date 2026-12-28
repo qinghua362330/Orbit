@@ -23,7 +23,7 @@ use std::collections::HashSet;
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum UsagePlatformParam {
+pub(crate) enum UsagePlatformParam {
     Any,
     Anthropic,
     OpenAi,
@@ -462,8 +462,13 @@ async fn build_usage_response_for_selected_node(
     match sel.node_type {
         NodeType::ClaudeVm => {
             let vm_id = sel.node_id.as_str();
+            let snapshot = dp.engine.config_snapshot();
             let vm_rec = dp.fleet_store.get_vm(vm_id);
-            let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
+            let acct_id = snapshot
+                .get_node(&sel.node_key)
+                .and_then(|n| n.account_session_key.as_deref())
+                .filter(|key| !key.is_empty())
+                .or_else(|| vm_rec.as_ref().and_then(|v| v.account_id.as_deref()));
             let extra = dp
                 .auth_store
                 .load_account_extra_json(acct_id, Some(vm_id))
@@ -602,6 +607,28 @@ pub(super) fn resolve_usage_explain_pool_id(
     }
 }
 
+pub(crate) fn requested_usage_platform(uri: &Uri) -> Result<UsagePlatformParam, Response> {
+    let wanted = match parse_usage_platform_param(uri.query()) {
+        Ok(w) => w,
+        Err(()) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_platform",
+                        "message": "platform 只能是 claude 或 openai",
+                        "param": "platform",
+                    }
+                })),
+            )
+                .into_response());
+        }
+    };
+
+    Ok(wanted)
+}
+
 pub async fn handle_user_usage(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
@@ -621,22 +648,9 @@ pub async fn handle_user_usage(
         Err(resp) => return resp,
     };
 
-    let wanted = match parse_usage_platform_param(uri.query()) {
-        Ok(w) => w,
-        Err(()) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "invalid_platform",
-                        "message": "platform 只能是 claude 或 openai",
-                        "param": "platform",
-                    }
-                })),
-            )
-                .into_response();
-        }
+    let wanted = match requested_usage_platform(uri) {
+        Ok(platform) => platform,
+        Err(response) => return response,
     };
 
     let group_type = api_key.effective_group_type();

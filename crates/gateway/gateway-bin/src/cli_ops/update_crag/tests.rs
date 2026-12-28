@@ -188,6 +188,19 @@ fn running(cores: &[&str]) -> Fake {
 
 #[async_trait::async_trait]
 impl Slots for Fake {
+    fn package_env(&self, root: &Path) -> PackageEnv {
+        // The signed package and deployment manifest in Fixture describe an
+        // amd64 controller. Keep the developer's CPU and store out of it.
+        PackageEnv {
+            project_root: root.to_path_buf(),
+            host_arch: "amd64".into(),
+            docker_default_platform: String::new(),
+            crag_v2_root: String::new(),
+            os_runtime_mode: String::new(),
+            shared_store_dir: String::new(),
+        }
+    }
+
     async fn core_hashes(&self, _vm: &Value) -> Result<Vec<String>, String> {
         Ok(self.cores.clone())
     }

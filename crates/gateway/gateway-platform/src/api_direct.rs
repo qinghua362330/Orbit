@@ -429,10 +429,20 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         // preserving `tool_choice` and automatically disable conflicting extended thinking.
         let has_unsigned_open_loop =
             crate::cc_native::has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let has_unsigned_thinking_block =
+            crate::cc_native::has_unsigned_thinking_block_in_open_loop(draft);
         let forced_tool_choice = has_tools && crate::is_forced_tool_choice(draft.tool_choice());
         let (mut thinking, mut max_tokens) =
             resolve_anthropic_direct_thinking_and_max_tokens(draft, &model, &direct_beta_lower);
-        if has_unsigned_open_loop || forced_tool_choice {
+        let is_adaptive_thinking = thinking
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("adaptive");
+        if forced_tool_choice
+            || has_unsigned_thinking_block
+            || (has_unsigned_open_loop && !is_adaptive_thinking)
+        {
             thinking = None;
         }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
@@ -868,7 +878,7 @@ fn build_anthropic_direct_tools(
                 &mut out,
                 tool,
                 &empty_rejected,
-            );
+            )?;
             continue;
         }
         let name = tool.name.trim();
@@ -1249,15 +1259,9 @@ fn build_anthropic_direct_messages(
                         }),
                     ..
                 } => {
-                    let mut cloned = payload.clone();
-                    if let Some(obj) = cloned.as_object_mut() {
-                        if let Some(cc_obj) =
-                            obj.get_mut("cache_control").and_then(Value::as_object_mut)
-                        {
-                            cc_obj.remove("scope");
-                        }
+                    if let Some(sanitized) = sanitize_anthropic_direct_opaque_block(payload) {
+                        push_block(&mut out_messages, FlatRole::User, sanitized);
                     }
-                    push_block(&mut out_messages, FlatRole::User, cloned);
                 }
                 FlatBlock::InlineToolOp(op) => {
                     if let Some(op_val) = serialize_direct_inline_tool_op(op, draft) {
@@ -1278,16 +1282,24 @@ fn build_anthropic_direct_messages(
                                 data,
                                 origin_account_id,
                             } => {
+                                let foreign_owner = !target_acct.is_empty()
+                                    && origin_account_id.as_deref().is_some_and(|owner| {
+                                        !owner.is_empty() && owner != target_acct
+                                    });
                                 let require_known_owner = ctx.slot_switched
                                     || ctx.session_purified
                                     || ctx.needs_signature_strip;
-                                let acct_ok = match origin_account_id.as_deref() {
-                                    Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
-                                        owner == target_acct
-                                    }
-                                    _ => !require_known_owner,
-                                };
-                                if (draft.preserve_thinking_signatures || acct_ok)
+                                let acct_ok = !ctx.slot_switched
+                                    && match origin_account_id.as_deref() {
+                                        Some(owner)
+                                            if !owner.is_empty() && !target_acct.is_empty() =>
+                                        {
+                                            owner == target_acct
+                                        }
+                                        _ => !require_known_owner,
+                                    };
+                                if !foreign_owner
+                                    && (draft.preserve_thinking_signatures || acct_ok)
                                     && !data.is_empty()
                                 {
                                     push_block(
@@ -1304,25 +1316,29 @@ fn build_anthropic_direct_messages(
                                 proto: VendorProto::Anthropic,
                                 payload,
                             } => {
-                                let mut cloned = payload.clone();
-                                if let Some(obj) = cloned.as_object_mut() {
-                                    if let Some(cc_obj) =
-                                        obj.get_mut("cache_control").and_then(Value::as_object_mut)
-                                    {
-                                        cc_obj.remove("scope");
-                                    }
+                                if let Some(sanitized) =
+                                    sanitize_anthropic_direct_opaque_block(payload)
+                                {
+                                    push_block(&mut out_messages, FlatRole::Assistant, sanitized);
                                 }
-                                push_block(&mut out_messages, FlatRole::Assistant, cloned);
                             }
                             _ => {}
                         }
-                    } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
+                    } else if let Some(sig) = signature {
+                        let think_text = text.as_deref().unwrap_or("");
+                        let foreign_owner = !target_acct.is_empty()
+                            && sig
+                                .origin_account_id
+                                .as_deref()
+                                .is_some_and(|owner| !owner.is_empty() && owner != target_acct);
                         let require_known_owner =
                             ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
-                        let owner_verified = !require_known_owner
-                            || (!target_acct.is_empty()
-                                && sig.origin_account_id.as_deref() == Some(target_acct));
+                        let owner_verified = !ctx.slot_switched
+                            && (!require_known_owner
+                                || (!target_acct.is_empty()
+                                    && sig.origin_account_id.as_deref() == Some(target_acct)));
                         if sig.proto == VendorProto::Anthropic
+                            && !foreign_owner
                             && (draft.preserve_thinking_signatures
                                 || (sig.matches_account(VendorProto::Anthropic, target_acct)
                                     && owner_verified))
@@ -1450,7 +1466,7 @@ fn build_anthropic_direct_messages(
         ));
     }
 
-    out_messages
+    let mut wire_messages: Vec<Value> = out_messages
         .into_iter()
         .map(|(role, content)| {
             let role_str = match role {
@@ -1462,7 +1478,40 @@ fn build_anthropic_direct_messages(
                 "content": content,
             })
         })
-        .collect()
+        .collect();
+    crate::repair_outbound_anthropic_tool_pairs(&mut wire_messages);
+    wire_messages
+}
+
+fn sanitize_anthropic_direct_opaque_block(payload: &Value) -> Option<Value> {
+    let mut cloned = payload.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(cc_obj) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+            cc_obj.remove("scope");
+        }
+        let blk_ty = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if blk_ty == "server_tool_use" {
+            let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            let norm = gateway_proto::normalize_anthropic_server_tool_use_id(raw_id)?;
+            if norm != raw_id {
+                obj.insert("id".to_owned(), Value::String(norm));
+            }
+        } else if gateway_proto::is_anthropic_server_tool_result_type(&blk_ty) {
+            let norm_tuid = obj
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !gateway_proto::is_valid_anthropic_server_tool_use_id(s))
+                .and_then(gateway_proto::normalize_anthropic_server_tool_use_id);
+            if let Some(norm) = norm_tuid {
+                obj.insert("tool_use_id".to_owned(), Value::String(norm));
+            }
+        }
+    }
+    Some(cloned)
 }
 
 fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> Option<Value> {
@@ -1487,6 +1536,9 @@ fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> O
         }
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
+            if !crate::cc_native::sanitize_inline_anthropic_tool_definition(&mut def) {
+                return None;
+            }
             let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
                 if let Some(obj) = def.as_object_mut() {
                     let raw_name = obj

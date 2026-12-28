@@ -1,4 +1,4 @@
-"""Offline checks for the inline attachment boundary, no image libraries or network."""
+"""Offline attachment checks with an optional loopback-only Claude CLI test."""
 
 import base64
 import copy
@@ -277,6 +277,283 @@ class OpenAIBlocks(unittest.TestCase):
         ):
             with self.subTest(kind=payload["type"]), self.assertRaises(ValueError):
                 convert(payload)
+
+
+class ProviderPdfUrls(unittest.TestCase):
+    url = "https://docs.example.invalid:443/guide/part-1.PDF"
+
+    @staticmethod
+    def native(url):
+        return {"type": "document", "source": {"type": "url", "url": url}}
+
+    def test_reference_is_preserved_counted_and_never_resolved_locally(self):
+        item = {**self.native(self.url), "title": "sample.pdf"}
+        file = {"type": "input_file", "file_url": self.url, "filename": item["title"]}
+        before = copy.deepcopy(file)
+        with patch("socket.getaddrinfo", side_effect=AssertionError):
+            self.assertEqual(normalize_block(item), item)
+            self.assertEqual(convert(file), item)
+            self.assertEqual(file, before)
+            size = len(self.url) + len(item["title"])
+            with patch.object(media, "MAX_TOTAL_BYTES", size):
+                validate_batch(batch(item))
+                with self.assertRaisesRegex(ValueError, "Combined attachment"):
+                    validate_batch(batch(item, item))
+            with patch.object(media, "MAX_ATTACHMENTS", 1):
+                with self.assertRaisesRegex(ValueError, "Too many"):
+                    validate_batch(batch(item, item))
+
+    def test_invalid_urls_never_expose_the_address_or_query(self):
+        for url in (
+            "", 123, None, {}, [], "/var/example.pdf", "file:///var/example.pdf",
+            "http://docs.example.invalid/test.pdf", "https://internal/doc.pdf",
+            "https://127.0.0.1/test.pdf", "https://2130706433/test.pdf",
+            "https://[::1]/test.pdf", "https://localhost.localdomain/test.pdf",
+            "https://node.internal/test.pdf", "https://a..invalid/test.pdf",
+            "https://user:secret@example.invalid/doc.pdf",
+            "https://docs.example.invalid:444/test.pdf",
+            "https://docs.example.invalid\\@127.0.0.1/test.pdf",
+            "https://docs.example.invalid/\r\nsecret.pdf",
+            "https://docs.example.invalid/../secret.pdf",
+            "https://docs.example.invalid/%2e%2e/secret.pdf",
+            "https://docs.example.invalid/doc.pdf?token=secret",
+            "https://docs.example.invalid/doc.pdf#secret",
+            "https://docs.example.invalid/doc.png",
+            "https://docs.example.invalid/" + ("a" * 2048) + ".pdf",
+        ):
+            for fn, item in (
+                (normalize_block, self.native(url)),
+                (convert, {"type": "input_file", "file_url": url}),
+            ):
+                with self.subTest(fn=fn.__name__, url=url):
+                    with self.assertRaises(ValueError) as err:
+                        fn(item)
+                    self.assertNotIn("secret", str(err.exception))
+                    self.assertNotIn("example.invalid", str(err.exception))
+
+    def test_no_ambiguous_source_or_implicit_image_or_tool_downloads(self):
+        file = {"type": "input_file", "file_url": self.url}
+        for item in (
+            {**file, "filename": "other.png"},
+            {**file, "file_id": "file_123"},
+            {**file, "file_data": PDF_URL},
+            {**file, "file_data": ""},
+            {"type": "file", "file": {"file_url": self.url}},
+            {"type": "input_image", "image_url": self.url},
+        ):
+            with self.assertRaises(ValueError):
+                convert(item)
+        document = self.native(self.url)
+        with self.assertRaises(ValueError):
+            normalize_block({**document, "type": "image"})
+        with self.assertRaises(ValueError):
+            normalize_block({**document, "source": {**document["source"], "data": PDF}})
+        with self.assertRaises(ValueError):
+            validate_batch(batch({"type": "tool_result", "content": [document]}))
+        for normalized in (False, True):
+            with self.assertRaises(ValueError):
+                mcp_content([document], normalized=normalized)
+
+
+class ProviderFileTests(unittest.TestCase):
+    """Exercise the real request adapters. The provider owns ID resolution."""
+
+    image_id = "file_011SyntheticImage7"
+    document_id = "file_011SyntheticDocument8"
+
+    @classmethod
+    def cases(cls):
+        from openai_compat import Adapter
+        from runtime import Slot
+        from schema import Request
+
+        image = {"type": "image", "source": {"type": "file", "file_id": cls.image_id}}
+        document = {
+            "type": "document",
+            "source": {"type": "file", "file_id": cls.document_id},
+        }
+        chat = {
+            "messages": batch(
+                TEXT,
+                {"type": "image_url", "image_url": {"file_id": cls.image_id}},
+                {"type": "file", "file": {"file_id": cls.document_id}},
+            )
+        }
+        responses = {
+            "input": [
+                {"type": "input_text", "text": TEXT["text"]},
+                {"type": "input_image", "file_id": cls.image_id},
+                {"type": "input_file", "file_id": cls.document_id},
+            ]
+        }
+        for path, body in (
+            ("/v1/messages", {"messages": batch(TEXT, image, document)}),
+            ("/v1/chat/completions", chat),
+            ("/v1/responses", responses),
+        ):
+            if path != "/v1/messages":
+                body = Adapter(path, body).body
+            request = Request(
+                {"model": "sonnet", "max_tokens": 512, **body},
+                native_cache=True,
+                per_turn_system=True,
+            )
+            yield path, Slot.user_event(request.prompt)
+
+    def test_three_entry_points_emit_unchanged_ids_without_io(self):
+        expected = [
+            TEXT,
+            {"type": "image", "source": {"type": "file", "file_id": self.image_id}},
+            {
+                "type": "document",
+                "source": {"type": "file", "file_id": self.document_id},
+            },
+        ]
+        with patch("socket.socket.connect", side_effect=AssertionError):
+            for path, event in self.cases():
+                with self.subTest(path=path):
+                    self.assertEqual(event["message"], batch(*expected)[0])
+
+    def test_file_metadata_and_limits_include_nested_references(self):
+        cache = {"type": "ephemeral", "ttl": "5m"}
+        part = {
+            "type": "input_file",
+            "file_id": self.document_id,
+            "filename": "notes.pdf",
+            "cache_control": cache,
+        }
+        before = copy.deepcopy(part)
+        doc = convert(part)
+        self.assertEqual(part, before)
+        self.assertEqual(doc["title"], "notes.pdf")
+        self.assertEqual(doc["cache_control"], cache)
+        self.assertEqual(doc["source"], {"type": "file", "file_id": self.document_id})
+        nested = normalize_block(
+            {
+                "type": "document",
+                "source": {
+                    "type": "content",
+                    "content": [
+                        convert({"type": "input_image", "file_id": self.image_id})
+                    ],
+                },
+            }
+        )
+        messages = batch(doc, nested)
+        size = len(self.image_id) + len(self.document_id) + len("notes.pdf")
+        with patch.object(media, "MAX_TOTAL_BYTES", size):
+            validate_batch(messages)
+        with (
+            patch.object(media, "MAX_TOTAL_BYTES", size - 1),
+            self.assertRaisesRegex(ValueError, "Combined"),
+        ):
+            validate_batch(messages)
+        with (
+            patch.object(media, "MAX_ATTACHMENTS", 2),
+            self.assertRaisesRegex(ValueError, "Too many"),
+        ):
+            validate_batch(messages)
+
+    def test_reject_mixed_locators_credentials_paths_and_invalid_ids(self):
+        for value in (
+            None,
+            1,
+            False,
+            [],
+            {},
+            "",
+            "file_",
+            "file-\u00e9",
+            "file_私密",
+            "file_" + "a" * 124,
+            "file_private\n",
+            "file_../../private",
+            "file:///private",
+            "https://example.invalid/private",
+            "file_private:80",
+            "file_private%2fkey",
+            "/private",
+            "Bearer private",
+            "private-token",
+        ):
+            with self.subTest(kind=type(value).__name__):
+                with self.assertRaises(ValueError) as err:
+                    normalize_block(
+                        {"type": "image", "source": {"type": "file", "file_id": value}}
+                    )
+                self.assertNotIn("private", str(err.exception))
+        source = {"type": "file", "file_id": self.image_id}
+        for extra in (
+            {"url": PNG_URL},
+            {"data": PNG},
+            {"path": "/private"},
+            {"headers": {}},
+            {"token": "private"},
+        ):
+            with self.assertRaisesRegex(ValueError, "only type and file_id"):
+                normalize_block({"type": "image", "source": {**source, **extra}})
+        for value in (
+            {"type": "input_image", "image_url": PNG_URL, "file_id": self.image_id},
+            {
+                "type": "image_url",
+                "image_url": {"file_id": self.image_id},
+                "file_id": self.image_id,
+            },
+            {
+                "type": "image_url",
+                "image_url": {"file_id": self.image_id, "url": PNG_URL},
+            },
+            {"type": "input_file", "file_data": PDF_URL, "file_id": self.document_id},
+            {
+                "type": "input_file",
+                "file_id": self.document_id,
+                "filename": "../private.pdf",
+            },
+            {
+                "type": "input_file",
+                "file_id": self.document_id,
+                "file_url": "https://example.invalid/private",
+            },
+            {
+                "type": "file",
+                "file": {
+                    "file_id": self.document_id,
+                    "headers": {"authorization": "private"},
+                },
+            },
+        ):
+            with self.assertRaises(ValueError) as err:
+                convert(value)
+            self.assertNotIn("private", str(err.exception))
+
+    def test_provider_files_never_enter_mcp_results_or_tool_history(self):
+        image = convert({"type": "input_image", "file_id": self.image_id})
+        for normalized in (False, True):
+            with self.assertRaisesRegex(ValueError, "inline images"):
+                mcp_content([image], normalized=normalized)
+        with self.assertRaisesRegex(ValueError, "inline images"):
+            validate_batch(batch({"type": "tool_result", "content": [TEXT, image]}))
+
+    def test_sandboxed_cli_sends_references_to_mock_only(self):
+        """Set ORBIT_TEST_FILE_CLI to opt into the local binary check."""
+        from test_cli_sandbox import SandboxedCli
+
+        cli = SandboxedCli(self)
+        for path, event in self.cases():
+            with self.subTest(path=path):
+                body = cli.send(event)
+                observed = [
+                    (part["type"], part["source"]["file_id"])
+                    for message in body["messages"]
+                    if message["role"] == "user"
+                    and isinstance(message["content"], list)
+                    for part in message["content"]
+                    if part.get("type") in ("image", "document")
+                ]
+                self.assertEqual(
+                    observed,
+                    [("image", self.image_id), ("document", self.document_id)],
+                )
 
 
 class ToolAndBatchTests(unittest.TestCase):

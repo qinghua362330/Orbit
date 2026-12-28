@@ -11,7 +11,7 @@ import {
 import { fableRow } from '@/features/vm/usage-meter'
 import { degradationKey } from './openai-degradation-state'
 import { quotaWindows } from './terminal-quota'
-import { terminalRow } from './terminal-vm'
+import { terminalDispatchStatus, terminalRow } from './terminal-vm'
 
 /**
  * 顶层二态分区（可用 / 不可用）：
@@ -34,7 +34,7 @@ export function zoneOf(vm: Vm): VmZone {
 }
 
 /**
- * Codex 账号被 openai-degraded 插件判为降智（未到阈值仍在接单）或受限（解除前即使探测已正常也算）。
+ * Codex 账号按插件确认的降级或受限状态分档，单次信号不参与分档。
  * 只影响列表分档，不改 `isRestrictedSchedule`：未受限的降智账号实际仍可调度。
  */
 export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {
@@ -46,24 +46,50 @@ export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {
 /** 「正常」只给没降智、完全可用的账号；不可用优先于降智。 */
 export function vmListState(vm: Vm): VmListState {
   const row = terminalRow(vm)
-  if (row) return zoneOf(vm) === 'available' ? 'normal' : 'unavailable'
+  if (row) {
+    if (zoneOf(vm) !== 'available') return 'unavailable'
+    if (
+      row.slot.egress_check === 'pending' ||
+      typeof terminalDispatchStatus(row) === 'string' ||
+      (row.slot.mode === 'native' &&
+        row.slot.egress_check === 'ok' &&
+        row.subscription?.status !== 'ok' &&
+        row.quota?.status !== 'ok')
+    )
+      return 'restricted'
+    return 'normal'
+  }
   if (zoneOf(vm) === 'unavailable') return 'unavailable'
   return isRestrictedSchedule(vm) || openAiDegradedState(vm)
     ? 'restricted'
     : 'normal'
 }
 
-/** 需关注：受限，或者不可用且要人处理。运维自己关掉的不算。 */
-export function needsAttention(vm: Vm): boolean {
-  const row = terminalRow(vm)
-  if (row)
-    return (
-      row.slot.state === 'error' || row.subscription?.status === 'signed_out'
-    )
+/** 汇总、聚焦和原生槽快捷勾选共享同一分类。启停中、手动停机不算故障。 */
+export function attentionState(vm: Vm) {
   const state = vmListState(vm)
-  return (
-    state === 'restricted' || (state === 'unavailable' && !vmManuallyOff(vm))
-  )
+  if (state === 'normal') return null
+  if (state === 'restricted') return state
+  const row = terminalRow(vm)
+  if (row) {
+    const current = terminalDispatchStatus(row)
+    if (
+      typeof current !== 'string' &&
+      current?.enabled === false &&
+      row.slot.egress_check !== 'failed' &&
+      row.subscription?.status !== 'signed_out' &&
+      row.quota?.status !== 'signed_out'
+    )
+      return null
+    return row.slot.state === 'error' || row.slot.state === 'ready'
+      ? state
+      : null
+  }
+  return vmManuallyOff(vm) ? null : state
+}
+
+export function needsAttention(vm: Vm): boolean {
+  return attentionState(vm) !== null
 }
 
 export function matchesZone(vm: Vm, filter: VmZoneFilter): boolean {

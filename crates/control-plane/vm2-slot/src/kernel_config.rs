@@ -68,9 +68,10 @@ use crate::kind::{
     is_custom_os_slot, runtime_kind, slot_claude_dir, slot_home,
 };
 use crate::machine_profile::{
-    build_telemetry_identity_from_profile, to_public_slot_machine_profile,
+    build_telemetry_identity_from_profile, coerce_legacy_profile_to_linux,
+    to_public_slot_machine_profile,
 };
-use crate::machine_spec::normalize_computer_os;
+use crate::machine_spec::coerce_legacy_computer_os;
 use crate::naming::worker_run_dir;
 use crate::owner::FileOwner;
 use crate::runfiles::{
@@ -215,6 +216,20 @@ pub fn max_request_bytes(routing: Option<&JsValue>) -> f64 {
         return DEFAULT_MAX_REQUEST_BYTES;
     }
     128f64.min(8f64.max(js_round(mib))) * 1024.0 * 1024.0
+}
+
+/// `inboundBodyLimit(routing, KIN_MAX_BODY)`: caps `failover.max_request_mib` by `KIN_MAX_BODY`
+/// (defaulting to 128 MiB when unset/invalid), matching `gateway-bin`.
+pub fn max_request_bytes_with_env(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
+    const DEFAULT_CEILING: f64 = 128.0 * 1024.0 * 1024.0;
+    let ceiling = env
+        .get("KIN_MAX_BODY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_CEILING);
+    ceiling.min(max_request_bytes(routing))
 }
 
 /// `normalizeSessionIdleTtlSeconds(value)` (fallback 600).
@@ -566,6 +581,15 @@ fn caps_of<'a>(
 /// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
+/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
+pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
+
+fn caps_support_native_telemetry(caps: Option<&JsValue>) -> bool {
+    caps_include(caps, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+        || caps_include(caps, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+}
+
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
@@ -577,16 +601,14 @@ pub fn supports_mode_b_adaptive_builders_kernel(
     )
 }
 
-/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+/// True when the target CRAG kernel advertises native CC telemetry
+/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`) so `kernel.json` omits the
+/// artificial 600s batching override.
 pub fn supports_crag_native_tui_telemetry_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
 ) -> bool {
-    caps_include(
-        caps_of(manifest, capabilities),
-        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
-    )
+    caps_support_native_telemetry(caps_of(manifest, capabilities))
 }
 
 fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
@@ -596,7 +618,8 @@ fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
     }
 }
 
-/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// Resolves whether a CRAG kernel supports native telemetry (`crag_native_tui_telemetry_v1` or
+/// `crag_shm_inmem_telemetry_v1`) with manifest precedence:
 /// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
 ///   and MUST NOT be overridden by stale persisted capabilities on `target`.
 /// - Only when neither is present does lookup fall back across `target` (`capabilities`,
@@ -608,10 +631,10 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     target: &JsValue,
 ) -> bool {
     if let Some(explicit) = non_empty_caps_array(caps_arg) {
-        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(explicit));
     }
     if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
-        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(manifest_caps));
     }
     let fallback = [
         target.get("capabilities"),
@@ -622,7 +645,7 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     ]
     .into_iter()
     .find_map(non_empty_caps_array);
-    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+    caps_support_native_telemetry(fallback)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
@@ -1241,8 +1264,15 @@ pub fn plan_kernel_config(
         headless_bridge: false,
         shm_profile: shm,
     };
+    let vm_id_fallback = target
+        .get("id")
+        .and_then(JsValue::as_str)
+        .unwrap_or("legacy-slot");
     let active_mp = (!ctx.host.native && !codex)
-        .then(|| plain_object(target.get("machine_profile")).cloned())
+        .then(|| {
+            plain_object(target.get("machine_profile"))
+                .map(|mp| coerce_legacy_profile_to_linux(mp, vm_id_fallback))
+        })
         .flatten();
     let caps_arg: Option<JsValue> = first_truthy([
         opts.capabilities.as_ref(),
@@ -1253,7 +1283,7 @@ pub fn plan_kernel_config(
     // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
     let chose_computer_os = ["target_computer_os", "computer_os"]
         .iter()
-        .any(|k| normalize_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
+        .any(|k| coerce_legacy_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
     let supports_mp = chose_computer_os
         || supports_slot_machine_profile_kernel(
             manifest.as_ref(),
@@ -1311,7 +1341,7 @@ pub fn plan_kernel_config(
     let request_bytes = if routing.is_none() && prev_max > 0.0 {
         prev_max
     } else {
-        max_request_bytes(routing)
+        max_request_bytes_with_env(routing, env)
     };
     let cch = match routing {
         None => !is_false(previous.get("cch_enabled")),
@@ -2071,19 +2101,6 @@ pub fn write_worker_files(
     })
 }
 
-/// The kernel.json `vm2d` would write for this slot, without touching disk
-/// (V3 dry-run: compare with the live file byte for byte).
-pub fn kernel_json_text(
-    ctx: &KernelCtx<'_>,
-    record: &JsValue,
-    vm: &JsValue,
-    previous: &JsObject,
-    secret: &str,
-    opts: &KernelOpts,
-) -> String {
-    config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,19 +2235,19 @@ mod tests {
         JsValue::Object(o)
     }
 
-    /// A cli-node slot created as a macOS computer gets its profile in the first
-    /// kernel.json, before `host_ready` reports `slot_machine_profile_v1`.
+    /// 3-OS retirement: a cli-node slot with a legacy macOS record transparently coerces its
+    /// profile and telemetry identity to Linux in kernel.json.
     #[test]
     fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
         let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
         let mp = c.get("machine_profile").expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
         let id = c
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform"), Some(&JsValue::from("linux")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
 
         // Legacy slot (no computer system, no capability): unchanged, no profile.
         let legacy = plan_for(&slot(&[]), false);
@@ -2262,7 +2279,7 @@ mod tests {
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
         assert!(c.get("machine_profile").is_some());
 
         let switch = |on: bool| {

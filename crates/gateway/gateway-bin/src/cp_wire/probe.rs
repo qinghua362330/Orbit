@@ -24,9 +24,12 @@ pub struct HelperCheck {
     pub runner: Arc<HostEgress>,
 }
 
-#[async_trait]
-impl EgressHelper for HelperCheck {
-    async fn check(&self, proxy: &JsObject) -> EgressCheck {
+impl HelperCheck {
+    pub(super) async fn check_with_host_procs(
+        &self,
+        proxy: &JsObject,
+        procs: Option<&vm2_hostports::egress::SystemHostProcs>,
+    ) -> EgressCheck {
         let pv = JsValue::Object(proxy.clone());
         if let Some(b) = vm2_slot::socks::proxy_blocked_reason(Some(&pv), (self.ipv6)()) {
             return EgressCheck::down(b);
@@ -60,11 +63,17 @@ impl EgressHelper for HelperCheck {
         if host.is_empty() || port == 0 {
             return EgressCheck::down("bad_listen");
         }
+        // Use the host executor's existing test tool directory, if supplied.
+        // Production executors leave it unset and resolve ss via PATH.
+        let ss = procs
+            .and_then(|host| host.tool_dir.as_ref())
+            .map(|dir| dir.join("ss"));
+        let ss = ss.as_deref().unwrap_or(std::path::Path::new("ss"));
         let started = std::time::Instant::now();
         loop {
             let out = tokio::time::timeout(
                 Duration::from_secs(2),
-                tokio::process::Command::new("ss")
+                tokio::process::Command::new(ss)
                     .args(["-H", "-ltnp", &format!("sport = :{port}")])
                     .output(),
             )
@@ -99,6 +108,13 @@ impl EgressHelper for HelperCheck {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+#[async_trait]
+impl EgressHelper for HelperCheck {
+    async fn check(&self, proxy: &JsObject) -> EgressCheck {
+        self.check_with_host_procs(proxy, None).await
     }
 
     async fn repair(&self, proxy: &JsObject, should_start: &(dyn Fn() -> bool + Send + Sync)) {

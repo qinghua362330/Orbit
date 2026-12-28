@@ -5,9 +5,11 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
+  ACCOUNT_KEYS,
   GEMINI_CONFIG_KEY,
   GOOGLE_AI_PLAN_STATUS_KEY,
   backupConfigQueryOptions,
+  clientReleasesQueryOptions,
   geminiDaemonStatusQueryOptions,
   healthProbeQueryOptions,
   notifyQueryOptions,
@@ -125,6 +127,7 @@ export function useSettingsSave({
     const {
       // 回执的 applied 含这一家的宿主同步结果，不代表其他厂牌。
       applied: _applied,
+      ws_warm_reload: _warm,
       gemini_sync: _sync,
       kernel_persona: _persona,
       telemetry_sync: _telemetry,
@@ -142,7 +145,12 @@ export function useSettingsSave({
       routingQueryOptions().queryKey,
       dashboardQueryOptions().queryKey,
     ]
-    if (has('compatibility.')) keys.push(outboundProfileQueryOptions().queryKey)
+    if (has('compatibility.')) {
+      keys.push(
+        outboundProfileQueryOptions().queryKey,
+        clientReleasesQueryOptions().queryKey
+      )
+    }
     if (has('notify.')) keys.push(notifyQueryOptions().queryKey)
     if (has('health_probe.')) keys.push(healthProbeQueryOptions().queryKey)
     if (has('gemini.') || has('vendors.google.')) {
@@ -150,8 +158,11 @@ export function useSettingsSave({
     }
     for (const path of paths) {
       const kind = requestKind(path)
-      if (kind !== 'routing' && kind !== 'capacity')
-        keys.push(...OWN_KEYS[kind])
+      keys.push(
+        ...(kind === 'routing' || kind === 'capacity'
+          ? ACCOUNT_KEYS
+          : OWN_KEYS[kind])
+      )
     }
     return Promise.all(
       keys.map((queryKey) => qc.invalidateQueries({ queryKey }))
@@ -216,7 +227,7 @@ export function useSettingsSave({
   const recheck = async (scope: ScopeId) => {
     const result = results[scope]
     if (!result) return
-    if (result.outcome.kind === 'partial') {
+    if (scope === 'google' && result.outcome.kind === 'partial') {
       const { routing, capacity } = result.requests
       await save(
         scope,
@@ -238,16 +249,34 @@ export function useSettingsSave({
     }
     setSaving(scope)
     try {
-      const receipt = await qc.fetchQuery({
-        ...routingQueryOptions(),
-        staleTime: 0,
-      })
+      const receipt =
+        scope === 'openai' &&
+        (result.outcome.kind === 'partial' ||
+          result.parts.some((part) => part.receipt.ws_warm_reload))
+          ? await put({
+              ws_warm_sync: true,
+              ...(result.requests.capacity ? { accounts: true } : {}),
+            })
+          : await qc.fetchQuery({
+              ...routingQueryOptions(),
+              staleTime: 0,
+            })
       const parts = result.parts.map((part) => ({
         ...part,
         // 读取接口不返回账号统计，沿用保存时的。
         receipt: {
           ...receipt,
-          capacity_stats: part.receipt.capacity_stats,
+          capacity_stats:
+            part.receipt.capacity_stats &&
+            scope === 'openai' &&
+            'ws_warm_reload' in receipt
+              ? {
+                  ...part.receipt.capacity_stats,
+                  ws_warm_status:
+                    (receipt as RoutingReceipt).ws_warm_reload?.status ??
+                    'failed',
+                }
+              : part.receipt.capacity_stats,
         },
       }))
       const outcome = saveOutcome(scope, parts, result.ownNotes)

@@ -17,6 +17,18 @@ export function publicApiBase(hint?: string | null): string {
   return location.origin + panelPrefix
 }
 
+/** API 地址可能来自同域路径、已带挂载前缀的地址或自定义完整 URL。 */
+export function publicEndpoint(value: string): string {
+  if (typeof window === 'undefined' || !value.startsWith('/')) return value
+  if (
+    panelPrefix &&
+    (value === panelPrefix || value.startsWith(panelPrefix + '/'))
+  ) {
+    return window.location.origin + value
+  }
+  return window.location.origin + panelPrefix + value
+}
+
 export function panelSocketUrl(base: string, path: string): URL {
   const url = new URL(base)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

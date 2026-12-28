@@ -65,6 +65,8 @@ pub struct ActiveLease {
     pub machine_id: Option<CompactString>,
     /// Optional canonical account key reserved in `DailySessionLedger` (committed on commit, rolled back on pre-commit abort).
     pub daily_account_key: Option<CompactString>,
+    /// Optional canonical account key reserved in `DailyImageLedger` (committed on commit, rolled back on pre-commit abort).
+    pub daily_image_account_key: Option<CompactString>,
     /// Shared upstream account key whose `AccountConcurrency` slot this lease holds
     /// (`codex.quota.account_max_concurrency`). Released exactly once with the node slot.
     pub account_key: Option<CompactString>,
@@ -96,6 +98,11 @@ pub(crate) enum SessionPublication {
     None,
     LinkOnly,
     Sticky,
+    /// The primary lease remains the sole publisher of the sticky binding.
+    CodexBranch {
+        holder: GateToken,
+        followup: Option<[u8; 32]>,
+    },
 }
 
 #[derive(Clone, Debug)]

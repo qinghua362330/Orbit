@@ -1,3 +1,5 @@
+pub(crate) mod pool_activation;
+
 use crate::config::{DATAPLANE_MODE, GatewayConfig};
 #[cfg(test)]
 use crate::cp_routes::vm_codex::write_codex_accounts;
@@ -59,7 +61,7 @@ use vm2_schedcfg::gate::{
 use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
 use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
-/// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
+/// Lightweight operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
 pub struct GatewayStatsResponse {
     pub ok: bool,
@@ -87,10 +89,15 @@ pub struct GatewayStatsResponse {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    pub billing_staged_bills: usize,
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector served by the HTTP gateway.
+/// In-memory stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
@@ -143,6 +150,8 @@ impl GatewayStatsCollector {
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
+            billing_uncharged_requests: store_stats.billing_uncharged_requests,
+            billing_staged_bills: store_stats.billing_staged_bills,
             background_tasks: (*self.background_tasks).clone(),
         }
     }
@@ -737,7 +746,7 @@ struct PushedTelemetryState {
     by_key: HashMap<String, String>,
     last_full_at: u64,
     // Plugin decisions committed after this topology read started supersede its PG snapshot.
-    degraded_changes: HashMap<CompactString, bool>,
+    degraded_changes: HashMap<CompactString, (bool, bool)>,
 }
 
 impl PushedTelemetryState {
@@ -754,8 +763,9 @@ impl PushedTelemetryState {
         if !self.degraded_changes.is_empty() {
             for row in &mut batch {
                 if let Some(key) = row["node_key"].as_str()
-                    && let Some(&restricted) = self.degraded_changes.get(key)
+                    && let Some(&(degraded, restricted)) = self.degraded_changes.get(key)
                 {
+                    row["openai_degraded"] = Value::Bool(degraded);
                     row["openai_degraded_restricted"] = Value::Bool(restricted);
                 }
             }
@@ -893,6 +903,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1005,7 +1016,7 @@ impl GeminiHostCache {
 type AccountSnapshotRow = (String, Option<Value>, Option<Value>);
 
 struct PgTopologyReads {
-    openai_degraded_restricted_res: Result<Option<HashSet<String>>, String>,
+    openai_degraded_res: Result<Option<HashMap<String, bool>>, String>,
     pools_res: Result<Vec<Value>, String>,
     accounts_res: Result<Vec<AccountSnapshotRow>, String>,
     endpoints_res: Result<Vec<Value>, String>,
@@ -1021,7 +1032,7 @@ struct PgTopologyReads {
 }
 
 struct ValidatedPgTopologyReads {
-    openai_degraded_restricted: Option<HashSet<String>>,
+    openai_degraded: Option<HashMap<String, bool>>,
     db_pools: Vec<Value>,
     account_snaps: Vec<AccountSnapshotRow>,
     api_endpoints: Vec<Value>,
@@ -1047,7 +1058,7 @@ impl PgTopologyReads {
     /// fallback). Adding a new field to `PgTopologyReads` without handling it here is a compile error.
     fn try_into_validated(self) -> Result<ValidatedPgTopologyReads, (&'static str, String)> {
         let Self {
-            openai_degraded_restricted_res,
+            openai_degraded_res,
             pools_res,
             accounts_res,
             endpoints_res,
@@ -1062,8 +1073,7 @@ impl PgTopologyReads {
             cluster_nodes_res,
         } = self;
         Ok(ValidatedPgTopologyReads {
-            openai_degraded_restricted: openai_degraded_restricted_res
-                .map_err(|e| ("openai_degraded_restricted", e))?,
+            openai_degraded: openai_degraded_res.map_err(|e| ("openai_degraded_restricted", e))?,
             db_pools: pools_res.map_err(|e| ("db_pools", e))?,
             account_snaps: accounts_res.map_err(|e| ("account_snapshots", e))?,
             api_endpoints: endpoints_res.map_err(|e| ("api_endpoints", e))?,
@@ -1087,7 +1097,14 @@ trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
+    fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
+    async fn load_codex_daily_images_used(
+        &self,
+        _day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        Ok(HashMap::new())
+    }
     async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch;
 }
 
@@ -1108,6 +1125,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
         self.store.runtime_view.set_scope_accounts(accounts);
     }
 
+    fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.store.runtime_view.set_gemini_models(models);
+    }
+
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
         self.store.runtime_view.routing()
     }
@@ -1119,7 +1140,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads {
         let s = &self.store.scheduler_store;
         let (
-            openai_degraded_restricted_res,
+            openai_degraded_res,
             pools_res,
             accounts_res,
             endpoints_res,
@@ -1133,7 +1154,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             daily_used_res,
             cluster_nodes_res,
         ) = tokio::join!(
-            s.load_topology_openai_degraded_restricted(),
+            s.load_topology_openai_degraded(),
             s.load_topology_db_pools(),
             s.load_topology_account_snapshots(),
             s.load_topology_api_endpoints(),
@@ -1148,8 +1169,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             s.load_topology_cluster_node_ids(),
         );
         PgTopologyReads {
-            openai_degraded_restricted_res: openai_degraded_restricted_res
-                .map_err(|e| e.to_string()),
+            openai_degraded_res: openai_degraded_res.map_err(|e| e.to_string()),
             pools_res: pools_res.map_err(|e| e.to_string()),
             accounts_res: accounts_res.map_err(|e| e.to_string()),
             endpoints_res: endpoints_res.map_err(|e| e.to_string()),
@@ -1163,6 +1183,17 @@ impl TopologyDataPort for StoreTopologyDataPort {
             daily_used_res: daily_used_res.map_err(|e| e.to_string()),
             cluster_nodes_res: cluster_nodes_res.map_err(|e| e.to_string()),
         }
+    }
+
+    async fn load_codex_daily_images_used(
+        &self,
+        day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        self.store
+            .scheduler_store
+            .load_topology_codex_daily_images_used(day_start_iso)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch {
@@ -1242,6 +1273,7 @@ struct GatheredTopology {
     proxy_rows: Vec<JsObject>,
     ipv6_enabled: bool,
     daily_sessions_used: HashMap<String, u32>,
+    codex_daily_images_used: Option<HashMap<String, u32>>,
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
@@ -1911,12 +1943,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -2050,6 +2091,49 @@ impl RustTopologyController {
         }
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        let codex_daily_image_gate_enabled = vm2_schedcfg::pools::codex_quota(&routing)
+            .get("daily_image_limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 0)
+            || vms.iter().any(|vm| {
+                vm2_schedcfg::codex::is_codex_vm(vm)
+                    && vm2_sched_helpers::panel::slots::summary::codex_window_override(vm)
+                        .and_then(|ov| ov.get("daily_image_limit").and_then(Value::as_u64))
+                        .is_some_and(|v| v > 0)
+            });
+        let codex_daily_images_used = if codex_daily_image_gate_enabled {
+            let day_start_ms = scheduler_core::daily_gate::next_day_reset_ms(now_u64, &reset_tz)
+                .saturating_sub(86_400_000);
+            let day_start_iso = gateway_upstream::format_utc_rfc3339_ms(day_start_ms);
+            match self
+                .inner
+                .data_port
+                .load_codex_daily_images_used(&day_start_iso)
+                .await
+            {
+                // The ledger names an account by the hash of its id.
+                Ok(used) => Some(
+                    used.into_iter()
+                        .filter_map(|(account, n)| {
+                            let key = match account.strip_prefix("openai:") {
+                                Some(id) => vm2_schedcfg::codex::chatgpt_id_key(Some(id))?,
+                                None => account,
+                            };
+                            Some((key, n))
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "rust topology: load_codex_daily_images_used failed; preserving live baseline"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let daily_gate = Some(gate_cfg);
 
         let input = TopologyInput {
@@ -2073,7 +2157,7 @@ impl RustTopologyController {
                 .live_sources
                 .get()
                 .and_then(|ls| ls.health.snapshot_map_nonempty()),
-            openai_degraded_restricted_vm_ids: pg.openai_degraded_restricted,
+            openai_degraded: pg.openai_degraded,
             config_version,
             now_ms: now_f64,
         };
@@ -2091,6 +2175,7 @@ impl RustTopologyController {
             proxy_rows,
             ipv6_enabled,
             daily_sessions_used,
+            codex_daily_images_used,
             daily_gate_enabled,
             codex_daily_gate_enabled,
             cluster_node_ids,
@@ -2173,8 +2258,37 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
+    /// Hand the probed models of every Google account to the model list. While the host cannot be
+    /// read the last answer stays, so the list does not shrink with it.
+    fn publish_gemini_models(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        let models = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            if gathered
+                .input
+                .gemini_prefs
+                .get(id)
+                .and_then(|p| p.get("schedulable"))
+                == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            let models: Vec<String> = env
+                .get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            (!models.is_empty()).then(|| (format!("gemini_env:{id}"), Arc::new(models)))
+        });
+        self.inner.data_port.set_gemini_models(models.collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
+        self.publish_gemini_models(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff {
             let current = self.inner.engine.config_snapshot();
@@ -2196,10 +2310,11 @@ impl RustTopologyController {
             omit_gemini_dynamic: gathered.gemini_retry.is_some(),
             pool: Some(pool_cfg),
         };
-        let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {
+        // A successful empty PG read means the last exit was removed. Query errors abort gather.
+        let proxy_view = ProxyView {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
-        });
+        };
         let live_sources = self.inner.live_sources.get();
         let foreign_external = live_sources
             .and_then(|ls| (ls.foreign)())
@@ -2280,6 +2395,14 @@ impl RustTopologyController {
                     None
                 }
             };
+            let daily_images_used = if codex {
+                let acc_key = vm2_schedcfg::codex::resolve_codex_account_session_key(vm);
+                gathered.codex_daily_images_used.as_ref().and_then(|map| {
+                    (!acc_key.is_empty()).then(|| map.get(&acc_key).copied().unwrap_or(0))
+                })
+            } else {
+                None
+            };
             SlotLive {
                 gate,
                 host_memory_critical,
@@ -2287,6 +2410,7 @@ impl RustTopologyController {
                 external_in_flight: ext,
                 kernel_health,
                 daily_sessions_used,
+                daily_images_used,
             }
         };
         let gemini_external = |node_key: &str, node_id: &str| -> f64 {
@@ -2299,7 +2423,7 @@ impl RustTopologyController {
         };
         let batch_live = BatchLive {
             ipv6_enabled: gathered.ipv6_enabled,
-            proxy_pool: proxy_view.as_ref(),
+            proxy_pool: Some(&proxy_view),
             ctx: &live_ctx,
             omit_codex_dynamic: true,
             slot_live: &slot_live,
@@ -2431,6 +2555,25 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
+        // Team members share chatgpt_account_id. As in batch import, conflicting
+        // known emails rule out a reimport without changing the quota or billing key.
+        for node in &snap.nodes {
+            if node.node_type == NodeType::CodexVm
+                && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
+                && let Some(email) = vm
+                    .pointer("/codex/email")
+                    .or_else(|| vm.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                snap.codex_member_hashes.insert(
+                    node.node_key.clone(),
+                    Sha256::digest(email.to_ascii_lowercase()).into(),
+                );
+            }
+        }
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }
@@ -3323,6 +3466,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3331,6 +3476,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3347,7 +3493,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3448,8 +3603,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3458,8 +3618,30 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 
@@ -3538,6 +3720,16 @@ impl CodexPerSlotRefresher {
             };
         }
 
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
         // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
@@ -3612,6 +3804,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3623,6 +3821,12 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
@@ -3630,6 +3834,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3651,6 +3856,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };
@@ -3741,6 +3952,7 @@ pub struct WiredGatewayRuntime {
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
     topology_resync_wake: Option<Arc<Notify>>,
+    pub(crate) pool_activation: Option<pool_activation::Activation>,
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
     codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
@@ -3990,6 +4202,7 @@ impl WiredGatewayRuntime {
         // 0. With a topology controller, supervise the 2s diff telemetry + 45s heartbeat +
         //    drift::detect loop (the initial startup snapshot is already synced before 5-table
         //    hydration).
+        let (pool_activation, mut activation_queue) = pool_activation::channel();
         let topology_resync_wake: Option<Arc<Notify>> =
             if let Some(controller) = rust_topology_controller.clone() {
                 let wake = Arc::new(Notify::new());
@@ -4012,17 +4225,14 @@ impl WiredGatewayRuntime {
                                 if *rx.borrow() {
                                     break;
                                 }
-                                // Coalesce rapid metadata invalidation bursts so topology sync
-                                // does not starve `gemini_host_list` or burn CPU rebuilding.
-                                tokio::select! {
-                                    _ = rx.changed() => {
-                                        if *rx.borrow() {
-                                            break;
-                                        }
-                                    }
-                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                let pending = tokio::select! {
+                                    _ = rx.changed() => break,
+                                    pending = activation_queue.batch() => pending,
+                                };
+                                let applied = controller.sync_topology("metadata_wake").await;
+                                for confirmation in pending {
+                                    let _ = confirmation.send(applied);
                                 }
-                                let _ = controller.sync_topology("metadata_wake").await;
                             }
                             _ = ticker.tick() => {
                                 if *rx.borrow() {
@@ -4495,6 +4705,7 @@ impl WiredGatewayRuntime {
             engine,
             vm2_risk_engine,
             rust_topology_controller,
+            pool_activation: topology_resync_wake.as_ref().map(|_| pool_activation),
             topology_resync_wake,
             codex_runtime_topology_trigger,
             anthropic_quota_sink,
@@ -4533,16 +4744,22 @@ impl WiredGatewayRuntime {
     pub(crate) fn degraded_update_callback(&self) -> crate::cp_wire::plugins::DegradedUpdate {
         let engine = Arc::clone(&self.engine);
         let controller = self.rust_topology_controller.clone();
-        Arc::new(move |node_key, restricted| {
+        Arc::new(move |record| {
+            let node_key = CompactString::from(format!("codex_vm:{}", record.vm_id));
+            let degraded = vm2_monitors::openai_degraded::needs_recovery(record);
+            let restricted = record.restricted;
             let mut pushed = controller.as_ref().map(|ctrl| ctrl.inner.pushed.lock());
             if let Some(state) = &mut pushed {
                 state.by_key.remove(node_key.as_str());
-                state.degraded_changes.insert(node_key.clone(), restricted);
+                state
+                    .degraded_changes
+                    .insert(node_key.clone(), (degraded, restricted));
             }
             engine.update_telemetry(TelemetryBatchRequest {
                 source: TelemetrySource::Full,
                 nodes: vec![NodeTelemetryUpdate {
                     node_key,
+                    openai_degraded: Some(degraded),
                     openai_degraded_restricted: Some(restricted),
                     ..Default::default()
                 }],
@@ -4660,13 +4877,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -6357,7 +6576,7 @@ mod tests {
         async fn load_pg(&self, _day_key: &str) -> PgTopologyReads {
             let st = self.state.lock();
             PgTopologyReads {
-                openai_degraded_restricted_res: Ok(Some(HashSet::new())),
+                openai_degraded_res: Ok(Some(HashMap::new())),
                 pools_res: st.pools_res.clone(),
                 accounts_res: Ok(Vec::new()),
                 endpoints_res: Ok(Vec::new()),
@@ -7365,6 +7584,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_readiness_follows_the_slot_across_pool_changes() {
+        let tmp = std::env::temp_dir().join(format!("topology-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-test.json"),
+            serde_json::json!({
+                "id":"vm-test", "platform":"codex", "status":"running", "codex":{},
+                "proxy":{"id":"px-local", "host":"local", "scheme":"local"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(vec![], vec![], None)),
+        });
+        let (ctrl, _) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        let local = serde_json::json!({"id":"px-local", "enabled":1, "status":"ok"});
+        let mut ready = Vec::new();
+        for rows in [
+            vec![local.clone()],
+            vec![serde_json::json!({"id":"px-local", "enabled":0, "status":"dead"})],
+            vec![serde_json::json!({"id":"px-other", "enabled":1, "bound_vm_id":"vm-test"})],
+            vec![],
+            vec![local],
+        ] {
+            port.state.lock().proxies_res = Ok(rows);
+            assert!(ctrl.sync_topology("resync_wake").await);
+            let pushed = ctrl.inner.pushed.lock().by_key["codex_vm:vm-test"].clone();
+            let update: NodeTelemetryUpdate = serde_json::from_str(&pushed).unwrap();
+            ready.push(update.proxy_ready.unwrap());
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert_eq!(ready, [true, false, false, false, true]);
+    }
+
+    #[tokio::test]
     async fn round15_daily_used_err_preserves_baseline_and_recovers() {
         let tmp = std::env::temp_dir().join(format!(
             "kin-topo-r15-daily-{}-{}",
@@ -7556,15 +7811,16 @@ mod tests {
     #[test]
     fn in_flight_topology_preserves_newer_plugin_restriction_and_recovery() {
         let mut state = PushedTelemetryState::default();
-        for restricted in [true, false] {
+        for (degraded, restricted) in [(true, false), (true, true), (false, false)] {
             state
                 .degraded_changes
-                .insert("codex_vm:a".into(), restricted);
+                .insert("codex_vm:a".into(), (degraded, restricted));
             state.reset();
             let stale = serde_json::json!({
                 "node_key": "codex_vm:a", "openai_degraded_restricted": !restricted
             });
             let selected = state.select(vec![stale], 1, false);
+            assert_eq!(selected[0]["openai_degraded"], degraded);
             assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
         }
     }
@@ -7599,6 +7855,8 @@ mod tests {
         )
         .unwrap();
 
+        std::fs::write(tmp.join("vms/vm-codex-pg18.json"),
+            br#"{"id":"vm-codex-pg18","platform":"openai","status":"running","codex":{},"policy":{"priority":10}}"#).unwrap();
         let admin = gateway_store::build_pg_pool(&base_url, 2).expect("build admin pg pool");
         admin
             .get()
@@ -7739,7 +7997,7 @@ mod tests {
             let validated = reads
                 .try_into_validated()
                 .map_err(|(q, err)| format!("PG query `{q}` failed on real PG18: {err}"))?;
-            if validated.openai_degraded_restricted != Some(HashSet::new()) {
+            if validated.openai_degraded != Some(HashMap::new()) {
                 return Err("expected an authoritative empty plugin restriction set".into());
             }
             if validated.db_pools.len() != 1 {
@@ -7848,27 +8106,63 @@ mod tests {
                 status: "degraded".into(),
                 ..Default::default()
             };
-            store.plugins().upsert_slot_state(&record).await.map_err(|e| e.to_string())?
-                .publish(store.cache().as_ref());
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: "codex_vm:vm-codex-pg18".into(),
+                    quota_reset_7d_at_ms: Some(Some(engine.now_ms() + 36 * 3_600_000)),
+                    ..Default::default()
+                }],
+            });
+            let tier = || engine.live_snapshot().nodes.into_iter()
+                .find(|n| n.node_key == "codex_vm:vm-codex-pg18")
+                .map(|n| (n.weight_tier, n.openai_degraded));
+            if tier() != Some((6, Some(false))) {
+                return Err(format!("expected automatic weekly tier before degradation: {:?}", tier()));
+            }
+            for restricted in [false, true] {
+                let state = vm2_store::repos::plugins::PluginSlotStateRecord { restricted, ..record.clone() };
+                store.plugins().upsert_slot_state(&state).await.map_err(|e| e.to_string())?
+                    .publish(store.cache().as_ref());
+                let loaded = gw.scheduler_store.load_topology_openai_degraded().await.map_err(|e| e.to_string())?;
+                if loaded.as_ref().and_then(|m| m.get(&record.vm_id)) != Some(&restricted)
+                    || !ctrl.sync_topology("resync_wake").await || tier() != Some((1, Some(true))) {
+                    return Err("plugin verdict lost during topology reload".into());
+                }
+            }
             let published = Arc::new(OnceLock::new());
             let seen = Arc::clone(&published);
-            let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |node, value| {
-                seen.set((node, value)).unwrap();
+            let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |rec| {
+                seen.set((rec.vm_id.clone(), vm2_monitors::openai_degraded::needs_recovery(rec))).unwrap();
             });
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
                 .await.map_err(|e| e.to_string())?;
-            if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
-                || gw.scheduler_store.load_topology_openai_degraded_restricted().await
-                    .map_err(|e| e.to_string())? != Some(HashSet::new())
+            let recovered_row = store
+                .plugins()
+                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &record.vm_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if published.get() != Some(&("vm-codex-pg18".into(), false))
+                || !ctrl.sync_topology("resync_wake").await || tier() != Some((6, Some(false)))
+                || gw.scheduler_store.load_topology_openai_degraded().await
+                    .map_err(|e| e.to_string())? != Some(HashMap::new())
+                || !recovered_row.as_ref().is_some_and(|r| {
+                    r.status == "normal"
+                        && !r.restricted
+                        && r.consecutive_degraded == 0
+                        && r.detection_source.as_deref() == Some("manual_recover")
+                })
             {
-                return Err("VM cooldown clear must commit and push recovery immediately".into());
+                return Err(format!(
+                    "VM cooldown clear must commit normal state and push recovery immediately: {recovered_row:?}"
+                ));
             }
 
             // A pre-045 database cannot authorize recovery of previously restricted slots.
             admin.get().await.map_err(|e| e.to_string())?
                 .batch_execute(&format!("ALTER TABLE \"{schema}\".plugin_slot_states DROP COLUMN restricted"))
                 .await.map_err(|e| e.to_string())?;
-            if gw.scheduler_store.load_topology_openai_degraded_restricted().await
+            if gw.scheduler_store.load_topology_openai_degraded().await
                 .map_err(|e| e.to_string())?.is_some()
             {
                 return Err("missing restricted column must omit the telemetry field".into());

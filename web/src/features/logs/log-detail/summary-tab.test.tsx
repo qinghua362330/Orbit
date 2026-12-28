@@ -97,6 +97,36 @@ function baseRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
 }
 
 describe('原生槽日志', () => {
+  it('分清原生槽的价表估算、未计价和实际扣费，包括实扣为零', () => {
+    const show = (via: string, cost: number | null, actual: number | null) =>
+      renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab
+            scrollToRedirect={false}
+            row={baseRow({
+              via,
+              costUsd: cost,
+              actualCostUsd: actual,
+              totalTokens: 8,
+              inputTokens: 8,
+              groupCostMultiplier: 2,
+              statusCode: 200,
+              upstreamStatus: 200,
+            })}
+          />
+        </TooltipProvider>
+      )
+    const estimate = show('terminal', 0.125, null)
+    expect(estimate).toContain('按模型价格表估算，Orbit 未扣费')
+    expect(estimate).toContain('参考价')
+    expect(estimate).toContain('0.125')
+    expect(estimate).not.toContain('分组倍率')
+    expect(estimate).not.toContain('总费用')
+    expect(show('terminal', null, null)).not.toContain('参考价')
+    expect(show('terminal', 0.125, 0)).toContain('总费用')
+    expect(show('other', 0.125, null)).not.toContain('参考价')
+  })
+
   it('只显示原生编号，链接带来源，编号冲突时不显示错误的托管槽账号或链接', () => {
     const view = (keyId: string) =>
       renderToStaticMarkup(
@@ -374,6 +404,66 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).not.toContain('下游已提交 2xx，但流内终态失败')
   })
 
+  describe('foreign session verdict', () => {
+    const summary = (values: Partial<UsageLogRow>) =>
+      renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab row={baseRow(values)} scrollToRedirect={false} />
+        </TooltipProvider>
+      )
+
+    it('places the observation after thinking effort, including on an existing gateway verdict', () => {
+      const html = summary({
+        statusCode: 200,
+        errorCode: null,
+        reasoningEffort: 'high',
+        intercept: {
+          kind: 'pass',
+          by: 'jev',
+          foreign_session: 'unknown_history',
+        },
+      })
+      expect(html).toMatch(
+        /思考强度.*外来会话<.*历史未验证 · 观察放行.*客户端信息/
+      )
+    })
+
+    it('shows lookup failure without thinking effort and does not imply unknown history', () => {
+      const html = summary({
+        intercept: {
+          kind: 'pass',
+          by: 'foreign_session',
+          foreign_session: 'lookup_failed',
+        },
+      })
+      expect(html).toMatch(/会话信息.*会话查询失败 · 观察放行.*客户端信息/)
+      expect(html).not.toContain('历史未验证')
+    })
+
+    it.each([
+      ['foreign_session_rejected', null, '历史未验证 · 已拒绝'],
+      [null, 'session_verification_unavailable', '验证服务不可用 · 可重试'],
+      [null, null, '验证未通过 · 已拦截'],
+    ] as const)(
+      'distinguishes blocks by code %s or final state %s',
+      (errorCode, finalState, label) => {
+        const html = summary({
+          errorCode,
+          finalState,
+          intercept: { kind: 'block', by: 'foreign_session' },
+        })
+        expect(html).toContain(label)
+        expect(html).not.toContain('观察放行')
+      }
+    )
+
+    it('does not infer a verdict from an unrelated block or status code', () => {
+      expect(
+        summary({ statusCode: 400, intercept: { kind: 'block', by: 'jev' } })
+      ).not.toContain('外来会话')
+    })
+  })
+
   it('renders requested/actual thinking effort mapping (ultra/xhigh) styled by actual effort', () => {
     const mappedHtml = renderToStaticMarkup(
       <TooltipProvider>
@@ -485,9 +575,9 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(withSignalHtml).toContain('不是这条日志写入时的计数')
     expect(withSignalHtml).toContain('查看槽位')
     expect(withSignalHtml).not.toContain('已受限')
-    // Review item 2: main label is Chinese 「降级」, English only in title.
+    // A request carries a signal, while the account verdict depends on the streak.
     expect(withSignalHtml).not.toContain('命中降级')
-    expect(withSignalHtml).toMatch(/title="degraded[^"]*"[^>]*>降级</)
+    expect(withSignalHtml).toMatch(/title="degraded[^"]*"[^>]*>降级信号</)
 
     // Suggestion A: restricted slots append 「· 已受限」 after the signal line.
     const restrictedSignalHtml = renderToStaticMarkup(
@@ -518,7 +608,7 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       </TooltipProvider>
     )
     expect(cellHtml).toContain('data-codex-degraded="true"')
-    expect(cellHtml).toContain('降级')
+    expect(cellHtml).toContain('降级信号')
     // Suggestion C: amber-800 text on amber-500/15 for contrast at 10px.
     expect(cellHtml).toMatch(
       /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/

@@ -13,8 +13,22 @@ pub(super) const MAX_REPLY: usize = 4096;
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "telemetry" | "quota" | "subscription" | "management"
+        "telemetry" | "quota" | "subscription" | "management" | "dispatch"
     )
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Dispatch {
+    revision: u64,
+    enabled: bool,
+}
+
+fn dispatch(bytes: &[u8]) -> Option<Dispatch> {
+    let record: Dispatch = object(bytes)?;
+    (1..=MAX_SAFE_INTEGER)
+        .contains(&record.revision)
+        .then_some(record)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -126,6 +140,7 @@ impl Subscription {
 
 pub(super) fn check_body(action: &str, bytes: &[u8]) -> Reply<()> {
     let valid = match action {
+        "dispatch" => dispatch(bytes).is_some(),
         "telemetry" => policy(bytes).is_some(),
         "management" => management(bytes).is_some(),
         "quota" => object::<QuotaRefresh>(bytes).is_some_and(|v| v.refresh),
@@ -189,11 +204,37 @@ impl Quota {
     }
 }
 
+/// Internal projection only. Never expose the plan or an unchecked value
+/// from the controller as a public key or panel response.
+pub(super) fn capacity(buf: &[u8]) -> Option<(u32, Value)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Snapshot {
+        plan: Subscription,
+        quota: Quota,
+        max_turns: u32,
+    }
+    if buf.len() > MAX_REPLY {
+        return None;
+    }
+    let data: Snapshot = object(buf)?;
+    if !data.plan.valid() || !data.quota.valid() || !(1..=12).contains(&data.max_turns) {
+        return None;
+    }
+    let limit = if data.plan.status == "ok" {
+        data.max_turns
+    } else {
+        data.max_turns.min(4)
+    };
+    Some((limit, serde_json::to_value(data.quota).ok()?))
+}
+
 pub(super) fn sanitized(action: &str, buf: &[u8]) -> Option<Value> {
     if buf.len() > MAX_REPLY {
         return None;
     }
     match action {
+        "dispatch" => serde_json::to_value(dispatch(buf)?).ok(),
         "telemetry" => serde_json::to_value(policy(buf)?).ok(),
         "management" => serde_json::to_value(management(buf)?).ok(),
         "subscription" => {
@@ -253,7 +294,7 @@ mod tests {
 
     #[test]
     fn admin_only_telemetry_and_quota_are_not_key_routes() {
-        for action in ["telemetry", "quota"] {
+        for action in ["telemetry", "quota", "dispatch"] {
             let path = format!("/v1/{action}");
             for method in [Method::GET, Method::POST, Method::DELETE] {
                 assert_eq!(panel_action(&method, action), method != Method::DELETE);
@@ -261,6 +302,29 @@ mod tests {
                 assert!(!panel_action(&method, &format!("{action}/")));
                 assert!(!panel_action(&method, &format!("v1/{action}")));
             }
+        }
+    }
+
+    #[test]
+    fn dispatch_is_revision_bound_and_cannot_relay_diagnostics() {
+        assert!(handles("dispatch"));
+        for enabled in [true, false] {
+            let packet = json!({"revision":42, "enabled": enabled});
+            let wire = packet.to_string();
+            assert!(check_body("dispatch", wire.as_bytes()).is_ok());
+            assert_eq!(sanitized("dispatch", wire.as_bytes()), Some(packet));
+        }
+        for wire in [
+            r#"{"revision":0,"enabled":true}"#,
+            r#"{"revision":2,"enabled":0}"#,
+            r#"{"revision":2,"enabled":false,"enabled":true}"#,
+            r#"{"revision":2,"enabled":false,"token":"unset"}"#,
+            r#"{"revision":9007199254740992,"enabled":true}"#,
+            r#"[1,false]"#,
+            r#"{"enabled":true}"#,
+        ] {
+            assert!(check_body("dispatch", wire.as_bytes()).is_err());
+            assert!(sanitized("dispatch", wire.as_bytes()).is_none());
         }
     }
 

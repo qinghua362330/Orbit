@@ -238,6 +238,48 @@ impl UsersRepo {
         Ok(row.as_ref().map(UserRecord::from_row))
     }
 
+    /// Account settings can spend time in the password job queue. A late
+    /// writer must not undo another operator's edit or replay activity fields.
+    /// Compare the mutable access fields on the write connection, even when
+    /// the before-image came from the read cache. None signals a conflict.
+    pub async fn update_access_if_current(
+        &self,
+        expected: &UserRecord,
+        patch: &UserInput,
+    ) -> Result<Option<UserRecord>> {
+        let c = self.store.db().write().await?;
+        let status = patch.enabled.map(|_| patch.status());
+        let row = c
+            .query_opt(
+                "UPDATE users SET password_hash = COALESCE($1, password_hash), \
+             role = COALESCE($2, role), concurrency = COALESCE($3, concurrency), \
+             vm_create_quota = COALESCE($4, vm_create_quota), \
+             status = COALESCE($5, status), updated_at = $6 \
+             WHERE id = $7 AND deleted_at IS NULL AND username = $8 \
+             AND password_hash = $9 AND role = $10 AND concurrency = $11 \
+             AND vm_create_quota = $12 AND status = $13 RETURNING *",
+                &[
+                    &patch.password_hash,
+                    &patch.role,
+                    &patch.concurrency.map(|n| n as i32),
+                    &patch.vm_create_quota.map(|n| n as i32),
+                    &status,
+                    &patch.updated_at,
+                    &expected.id,
+                    &expected.username,
+                    &expected.password_hash,
+                    &expected.role,
+                    &(expected.concurrency as i32),
+                    &(expected.vm_create_quota as i32),
+                    &expected.status,
+                ],
+            )
+            .await?;
+        drop(c);
+        self.invalidate(Some(&expected.id), Some(&expected.username), None);
+        Ok(row.as_ref().map(UserRecord::from_row))
+    }
+
     /// Record a sign-in time only.
     pub async fn touch_last_login(&self, id: &str, at: Option<&str>) -> Result<Option<UserRecord>> {
         if id.is_empty() {
@@ -292,22 +334,5 @@ impl UsersRepo {
             )
             .await?;
         Ok(row.get::<_, i32>(0) as i64)
-    }
-
-    /// Atomic balance credit/debit (negative delta = charge).
-    pub async fn add_balance(&self, id: &str, delta: f64) -> Result<Option<UserRecord>> {
-        let delta = if delta.is_finite() { delta } else { 0.0 };
-        let prev = self.get_by_id(id).await?;
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                "UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL RETURNING *",
-                &[&delta, &now, &id],
-            )
-            .await?;
-        drop(c);
-        self.invalidate(Some(id), prev.as_ref().map(|p| p.username.as_str()), None);
-        Ok(row.as_ref().map(UserRecord::from_row))
     }
 }

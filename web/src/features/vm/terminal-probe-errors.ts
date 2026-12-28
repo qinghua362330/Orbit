@@ -10,6 +10,10 @@ type Stage = keyof typeof stageNames
 // Never render a gateway message, error type, free-form code or request body.
 // A code is meaningful only with the corresponding HTTP status.
 const guidance = {
+  terminal_dispatch_paused: [
+    403,
+    '槽位已暂停接单。请由管理员在槽位列表恢复接单后再试，终端无需重启。',
+  ],
   terminal_proxy_unavailable: [
     503,
     '出口代理暂不可用。请检查槽位的代理绑定并点击「同步出口」。',
@@ -60,6 +64,8 @@ function explain(stage: Stage, status: number) {
       return '请检查面板登录状态和读取密钥的权限。'
     return '无法读取本槽 Key，请检查槽位状态和面板连接。'
   }
+  if (stage === 'message' && status === 403)
+    return '请求被拒绝，请检查本槽 Key 的权限、有效期以及槽位是否暂停接单。'
   if (status === 401 || status === 403)
     return '未通过授权，请检查本槽 Key、有效期和访问权限。'
   if (status === 429) return '请求受限，请核对并发、队列和剩余额度。'

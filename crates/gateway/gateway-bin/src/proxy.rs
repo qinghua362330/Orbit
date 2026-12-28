@@ -26,6 +26,8 @@ mod auth_quota;
 mod fallback;
 mod image_key;
 mod internal_meta;
+mod terminal_ws;
+pub(crate) use terminal_ws::enabled as terminal_ws_enabled;
 mod unified_http;
 mod ws_codec;
 mod ws_session;
@@ -33,10 +35,10 @@ mod ws_session;
 use agent_sessions::handle_agent_sessions_http;
 pub use auth_quota::{GatewayRateLimiter, resolve_origin_pool_id};
 pub(crate) use auth_quota::{
-    acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
+    PaidWork, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
+    current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded, used_up_refusal,
 };
 pub(crate) use fallback::{answer_unhandled, is_agent_sessions_request};
 use fallback::{answer_unhandled_websocket, is_websocket_upgrade};
@@ -55,8 +57,9 @@ pub(crate) use unified_http::pool_busy_response;
 pub(crate) use unified_http::mark_unstamped;
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, PreCommitRace, PreCommitTail, body_read_error_response,
+    canonical_from_rendered, handle_unified_http, localized_error_response,
+    race_pre_commit_keepalive, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -222,6 +225,20 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
     Router::new()
         .fallback(handle_gateway_request)
         .with_state(state)
+}
+
+fn ws_upgrade_required() -> Response {
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "websocket_upgrade_required",
+                "message": "WebSocket upgrade required",
+            }
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Clone, Copy)]
@@ -410,15 +427,33 @@ async fn handle_gateway_request(
     }
 
     if let Some(key) = image_key {
-        return image_key::dispatch(&state, req, key, operation).await;
+        return Box::pin(image_key::dispatch(&state, req, key, operation)).await;
     }
     if let Some(key) = req.extensions().get::<gateway_store::ApiKeyAuthRecord>()
         && vm2_panel::handlers::keys::is_terminal_key_id(key.id.as_str())
     {
-        // Never dispatch a terminal credential into the regular scheduler, including
-        // alternate URLs, WebSocket upgrades, and aliases of unrelated API methods.
+        if method == Method::GET && matches!(path.as_str(), "/v1/me/usage" | "/v1/me/quota") {
+            return crate::terminal_slots::self_service::read(&state, req).await;
+        }
+        // Upgrade only Responses and keep every turn on the authenticated
+        // terminal path. Never send terminal credentials to the pool scheduler.
+        if method == Method::GET && matches!(path.as_str(), "/v1/responses" | "/responses") {
+            if !is_websocket_upgrade(req.headers()) {
+                return ws_upgrade_required();
+            }
+            return terminal_ws::upgrade(&state, req, inflight).await;
+        }
         if let Some(kind) = crate::terminal_slots::payload::endpoint(&method, &path) {
-            return handle_unified_http(&state, kind, req, inflight).await;
+            let response = handle_unified_http(&state, kind, req, inflight).await;
+            if crate::terminal_slots::payload::legacy::is_path(&path) {
+                return crate::cp_routes::inference_extra::completions_response(
+                    response,
+                    "sonnet".into(),
+                    true,
+                )
+                .await;
+            }
+            return response;
         }
         return crate::terminal_slots::aux(&state, req).await;
     }
@@ -468,17 +503,7 @@ async fn handle_gateway_request(
             || crate::cp_routes::inference_extra::parse_codex_realtime_sideband_path(&path)
                 .is_some())
     {
-        return (
-            StatusCode::UPGRADE_REQUIRED,
-            Json(json!({
-                "error": {
-                    "type": "invalid_request_error",
-                    "code": "websocket_upgrade_required",
-                    "message": "WebSocket upgrade required",
-                }
-            })),
-        )
-            .into_response();
+        return ws_upgrade_required();
     }
 
     // 4b. Native Rust Google AI Plan Panel APIs (`/api/panel/gemini/google-ai-plan/*`)

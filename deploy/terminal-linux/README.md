@@ -28,13 +28,16 @@ for name in slots cluster-slots data store vms pg; do mkdir -p "$ROOT/state/$nam
 install -m 600 "$DEPLOY/compose.yaml" "$ROOT/compose.yaml"
 ```
 
-目录由 root 持有，权限 0700。仅新建的空 `state/pg` 按所选 PostgreSQL 镜像的 postgres UID 和 GID 设置属主。两个基础镜像见 [compose.yaml](compose.yaml)，配置 `pull_policy: never`，需事先在本机准备并核对来源。部署数据、私有镜像、构建目录及密钥均须留在 Git 和公开发布包之外。
+目录由 root 持有，权限 0700。仅新建的空 `state/pg` 按所选 PostgreSQL 镜像的 postgres UID 和 GID 设置属主。[compose.yaml](compose.yaml) 设置了 `pull_policy: never`。请事先在本机准备并核对 PostgreSQL 镜像，按下节在同一份源码构建 Orbit 控制镜像。部署数据、私有镜像、构建目录及密钥均须留在 Git 和公开发布包之外。
 
 ## 2. 构建同一版本的网关、页面和终端
 
 使用本机 Linux x86_64 工具链编译。以下步骤假设 Cargo 使用各工作区默认的 `target` 目录。若在独立构建机运行，将产物按相同目录结构安装到部署机。
 
 ```sh
+docker build --platform linux/amd64 --build-arg ORBIT_LINUX=1 \
+  --build-arg VITE_PANEL_BASE=/orbit --build-arg VITE_TERMINAL_KVM=1 \
+  -t "orbit-control:$(cat VERSION)" .
 cargo build --locked --release -p gateway-bin --bin kin-gateway
 cargo build --locked --release --manifest-path terminal/rust-host/Cargo.toml
 cargo build --locked --release --manifest-path terminal/rust-guest/Cargo.toml
@@ -42,16 +45,20 @@ cargo build --locked --release --manifest-path terminal/rust-guest/Cargo.toml
   cd web
   pnpm install --frozen-lockfile
   VITE_PANEL_BASE=/orbit VITE_TERMINAL_PLATFORM=linux VITE_TERMINAL_KVM=1 pnpm run build
+  python3 -IB ../deploy/terminal-linux/check_panel.py dist --base /orbit
 )
 install -m 755 target/release/kin-gateway "$ROOT/release/bin/"
 install -m 755 terminal/rust-host/target/release/kin-terminal-host "$ROOT/release/bin/"
 cp -R VERSION migrations "$ROOT/release/"
 cp -R web/dist "$ROOT/release/web/"
+python3 -IB "$DEPLOY/check_panel.py" "$ROOT/release/web/dist" --base /orbit
 mkdir -p "$ROOT/release/terminal/slot"
 cp terminal/*.py "$ROOT/release/terminal/"
 cp -R terminal/vendor "$ROOT/release/terminal/"
 cp terminal/slot/official.py terminal/slot/proxyenv.py "$ROOT/release/terminal/slot/"
 ```
+
+控制镜像根据同一份源码的版本和运行包清单构建，包括集群助手、Codex 离线质量检测数据、Python 和 NumPy。构建需要能访问锁定的依赖和上游公开运行包。运行包的访问权限、签名和许可仍由原发行方决定。独立 Compose 使用挂载的网关和页面，跳过通用升级入口。请在新发行目录内校验挂载版页面，保留上一版目录和镜像供回滚。
 
 `VITE_TERMINAL_KVM=1` 打开目标节点和运行形态选择。原版命令行程序由使用者通过授权渠道准备。`terminal/verify_release.py` 以 GnuPG 复核仓库中的官方签名清单，随后用清单核对实际文件。示例中 `CLAUDE_LINUX_X64` 指向准备好的 Linux x64 程序。只复制程序本身。
 
@@ -204,7 +211,7 @@ VM2API_TERMINAL_CLUSTER_SECRET_FILE=/run/cc-private/cluster-key
 RUST_LOG=warn
 ```
 
-若只需要本机 Docker，省略集群镜像、集群控制器及第 3 节，构建前端时不设 `VITE_TERMINAL_KVM`，同时去掉两项 `VM2API_TERMINAL_CLUSTER_*`。只配置其中一项也会启用分流。双控制器下，`slot` 到 `slot4999` 归本机，`slot5000` 到 `slot9999` 归集群。从单控制器升级前先检查现有本机编号是否与集群范围冲突，有冲突请先规划迁移。已有集群槽时不要直接切回单控制器。
+若只需要本机 Docker，省略集群镜像、集群控制器及第 3 节，两个构建命令都设 `VITE_TERMINAL_KVM=0`，页面校验命令加 `--docker-only`，同时去掉两项 `VM2API_TERMINAL_CLUSTER_*`。只配置其中一项也会启用分流。双控制器下，`slot` 到 `slot4999` 归本机，`slot5000` 到 `slot9999` 归集群。从单控制器升级前先检查现有本机编号是否与集群范围冲突，有冲突请先规划迁移。已有集群槽时不要直接切回单控制器。
 
 ## 5. 启动与 HTTPS 入口
 
@@ -272,6 +279,18 @@ python3 terminal/bench_claude.py --base-url https://panel.example.org/orbit --tu
 默认在 CLI 启动时并行建连，超过 32 KiB 且压缩有效的请求用 gzip。加 `--plain` 可测关闭这两项优化后的结果。它们只影响这次测量，不修改客户端的日常配置。长测需显式使用 `--long --turns 2`，每轮上下文约 4.5 万 token，实际计量随模型和客户端版本变化。
 
 首轮从启动 CLI 前计时，后续从写入本轮消息计时。`wire_text_ms` 是本地收到第一段非空白正文的时间，`client_text_ms` 是 CLI 给出第一段正文的时间，两者相减得到 `cli_delivery_ms`。首轮预连接和 CLI 启动可以重叠。工具输出计时、传输大小和校验结果，不输出 Key 和对话内容。
+
+### 终端槽回收站
+
+在 **虚拟机** 页以管理员身份打开 **终端槽回收站**。已停止且没有请求、工具或终端连接的槽，才能从操作菜单移入。首个保留编号、未确认停止或无法核对归属的槽会被拒绝。移入后该槽停止接单，原盘、登记号和 Key 绑定保留，不会释放磁盘空间。
+
+1. 核对记录中的名称、原节点、运行方式和移入时间。缺少原归属证明的历史记录只能查看。
+2. 恢复时网关复核当前 Key、用户归属和代理，控制器核对记录版本、原磁盘与停机状态。遇到 409 或未收到回执时先刷新列表，查明状态后再决定下一步。不要用同名新盘代替原盘。
+3. 恢复成功后槽仍保持停机。停用的 Key 继续停用。检查节点和运行设置后再手动启动。原节点若还有回收记录，先处理这些记录，避免移除节点后丢失访问路径。
+
+**成套备份**　先停止写入并核对所有槽已安全停机。保存 PostgreSQL 一致性备份、`state/slots` 和 `state/cluster-slots` 整个目录、原节点数据卷及控制器配置。这些文件可能含敏感信息，应限制访问。每个控制器目录下的 `control`、`retired/<槽号>.json`、`retired/<槽号>.archive/` 与登记记录的 `restored_revision` 一起决定可见状态。不要单独移动标记、手改归属或清空归档目录。
+
+**升级和回滚**　网关、静态面板、控制器与客机镜像按同版发布。先在独立测试环境验证恢复后仍停机，确认无在途请求再切换。旧控制器无法识别新版恢复记录。回滚前核对数据兼容性，若需恢复快照，应将同一时间点的控制器、数据库和磁盘作为一组处理，不要直接用旧程序覆盖新状态。回收站只保留移入时仍存在的资源，无法重建已丢失的卷或凭据。
 
 ### 异常与回退
 

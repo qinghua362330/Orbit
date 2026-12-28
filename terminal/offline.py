@@ -5,7 +5,6 @@ import math
 import re
 import time
 from contextlib import closing
-from datetime import datetime
 from http.client import HTTPConnection
 
 COUNTERS = (
@@ -16,6 +15,9 @@ COUNTERS = (
     "total_tokens",
 )
 TOTALS = (*COUNTERS, "requests", "errors", "cancelled", "reused", "unknown_usage")
+WINDOW_COUNTS = (*COUNTERS, "requests", "unknown_usage")
+WINDOW_BASES = {"week": ("subscription", "rolling_7d"), "month": ("rolling_30d",)}
+REPORTED_MODEL = re.compile(r"claude-[A-Za-z0-9_.-]{1,96}(?:\[1m\])?")
 HISTORY_COUNTERS = (
     "total",
     "archived",
@@ -36,12 +38,15 @@ LABELS = {
 }
 
 
-def midnight():
-    now = datetime.now()
-    return int(
-        now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0).timestamp()
-        * 1000
-    )
+# Match the panel's Shanghai (+8 hours) billing day on any worker timezone.
+DAY_MS = 86_400_000
+SHANGHAI_OFFSET_MS = 8 * 3_600_000
+
+
+def midnight(now_ms=None):
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return now_ms - (now_ms + SHANGHAI_OFFSET_MS) % DAY_MS
 
 
 def number(value, *, optional=False):
@@ -94,6 +99,81 @@ def _history(raw):
     return result
 
 
+def _window_counts(raw):
+    if not isinstance(raw, dict):
+        return None
+    counts = {}
+    for key in WINDOW_COUNTS:
+        value = raw.get(key)
+        if type(value) is not int or not 0 <= value < 2**53:
+            return None
+        counts[key] = value
+    if (
+        counts["unknown_usage"] > counts["requests"]
+        or (not counts["requests"] and counts["total_tokens"])
+        or counts["total_tokens"]
+        != sum(counts[key] for key in COUNTERS if key != "total_tokens")
+    ):
+        return None
+    return counts
+
+
+def _window_models(raw, totals):
+    # Only complete, additive groupings are meaningful. Keep valid window
+    # totals if an old or incompatible guest has no usable breakdown.
+    if not isinstance(raw, list) or len(raw) > 10:
+        return None
+    rows = []
+    seen = set()
+    named = 0
+    for item in raw:
+        counts = _window_counts(item)
+        if not counts or not counts["requests"] or "reported_model" not in item:
+            return None
+        kind = item.get("kind")
+        name = item["reported_model"]
+        if kind == "reported":
+            named += 1
+            if (
+                named > 8
+                or not isinstance(name, str)
+                or not REPORTED_MODEL.fullmatch(name)
+            ):
+                return None
+            label = name
+        elif kind in ("unreported", "other") and name is None:
+            label = kind
+        else:
+            return None
+        if label in seen:
+            return None
+        seen.add(label)
+        rows.append(dict(counts, kind=kind, reported_model=name))
+    if any(sum(r[key] for r in rows) != totals[key] for key in WINDOW_COUNTS):
+        return None
+    return rows
+
+
+def _windows(raw):
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for period, bases in WINDOW_BASES.items():
+        row = raw.get(period)
+        counts = _window_counts(row)
+        if counts is None or row.get("basis") not in bases:
+            continue
+        start = row.get("since_ms")
+        if type(start) is not int or not 0 <= start <= 8_640_000_000_000_000:
+            continue
+        window = dict(counts, since_ms=start, basis=row["basis"])
+        models = _window_models(row.get("models"), counts)
+        if models is not None:
+            window["models"] = models
+        result[period] = window
+    return result
+
+
 def clean(raw):
     # No session names, prompts, free-form errors, authentication or tool data.
     report = {
@@ -107,6 +187,9 @@ def clean(raw):
     history = _history(raw.get("history"))
     if history is not None:
         report["history"] = history
+    windows = _windows(raw.get("windows"))
+    if windows:
+        report["windows"] = windows
     return report
 
 
@@ -116,9 +199,12 @@ def capture(port, key):
 
 
 def capture_response(conn, key):
+    # Stamp the same instant used to select the day. A slow read that crosses
+    # midnight must not label yesterday's totals as today's new usage.
+    captured_ms = int(time.time() * 1000)
     conn.request(
         "GET",
-        f"/v1/overview?limit=200&since_ms={midnight()}",
+        f"/v1/overview?limit=200&since_ms={midnight(captured_ms)}",
         headers={"x-api-key": key},
     )
     with conn.getresponse() as response:
@@ -128,7 +214,7 @@ def capture_response(conn, key):
         if len(payload) > MAX_REPORT_BYTES:
             raise ValueError("Oversized guest report")
         raw = json.loads(payload)
-    raw["snapshot_ms"] = int(time.time() * 1000)
+    raw["snapshot_ms"] = captured_ms
     return clean(raw)
 
 
@@ -140,7 +226,8 @@ def restore(raw):
         history = report["history"]
         history["interrupted"] += history["waiting_tool"]
         history["waiting_tool"] = 0
-    if report["snapshot_ms"] < midnight():
+    start = midnight()
+    if not start <= report["snapshot_ms"] < start + DAY_MS:
         report["today"] = {
             **dict.fromkeys(TOTALS, 0),
             "cache_hit_rate": None,

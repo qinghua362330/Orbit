@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -138,6 +139,34 @@ class GuestControls(unittest.TestCase):
                 self.assertIsNone(res.getheader("X-Session-ID"))
                 return payload
 
+    def test_capacity_requires_managed_mode_auth_and_no_selector(self):
+        self.req("capacity", code=404)
+        with patch.object(self.srv, "passive_quota", self.srv.quota):
+            self.req("capacity", code=401, key=None)
+            self.req("capacity?refresh=true", code=400)
+            self.req("capacity", {}, 405)
+            for field in (
+                "X-Session-ID",
+                "X-Conversation-ID",
+                "X-Claude-Code-Session-ID",
+                "X-VM2API-Pool",
+            ):
+                self.req("capacity", code=400, **{field: "no"})
+            for mode in ("demo", "deepseek"):
+                with patch.object(self.srv, "mode", mode):
+                    self.req("capacity", code=404)
+            value = self.req("capacity")
+            self.assertEqual(
+                value,
+                {
+                    "plan": {"status": "unknown"},
+                    "quota": self.req("quota"),
+                    "max_turns": 4,
+                },
+            )
+        self.probe.assert_not_called()
+        self.status.assert_not_called()
+
     def test_policy_persists_and_is_bound_to_its_revision(self):
         policy = self.req("telemetry")
         self.assertEqual(policy, privacy.default_policy())
@@ -252,6 +281,47 @@ class GuestControls(unittest.TestCase):
                 self.req("quota", {"refresh": True})["status"], "signed_out"
             )
             self.probe.assert_called_once()
+
+    def test_owner_usage_windows_use_only_fresh_data_without_invoking_a_cli(self):
+        owner = gateway.digest("test-only")
+        self.srv.resident = owner
+        self.srv.passive_quota = self.srv.quota
+        self.assertEqual(self.srv.usage_windows("other"), {})
+        self.assertIsNone(self.req("usage")["five_hour"])
+        profile = self.home / ".claude" / ".credentials.json"
+        profile.parent.mkdir(exist_ok=True)
+        profile.touch()
+        reset = int(time.time()) + 600
+        sample = reading(0)
+        sample["five_hour"]["resets_at"] = reset
+        sample["seven_day"] = {"used_percentage": 10.25, "resets_at": reset}
+        self.srv.quota.refresh(lambda: sample)
+        with patch.object(Path, "open", side_effect=AssertionError("no reads")):
+            report = self.req("usage?limit=0")
+            self.assertEqual(report["platform"], "anthropic")
+            self.assertEqual(report["unit"], "percent_used")
+            self.assertEqual(report["source"], "claude-code")
+            self.assertEqual(
+                report["five_hour"],
+                {"utilization": 0, "status": None, "resets_at": reset},
+            )
+            self.assertEqual(report["seven_day"]["utilization"], 10.25)
+            self.assertNotIn("seven_day_opus", report)
+            self.assertNotIn("five_hour", self.req("usage?since_ms=1"))
+            self.assertEqual(report["recent"], [])
+            with patch.object(quota.time, "time", return_value=time.time() + 305):
+                self.assertIsNone(self.req("usage")["seven_day"])
+            self.srv.login._review = True
+            try:
+                self.assertIsNone(self.req("usage")["five_hour"])
+            finally:
+                self.srv.login._review = False
+        replacement = profile.with_suffix(".new")
+        replacement.touch()
+        replacement.replace(profile)
+        self.assertIsNone(self.req("usage")["seven_day"])
+        self.status.assert_not_called()
+        self.probe.assert_not_called()
 
     def test_manual_terminal_switch_invalidates_read_only_views_before_next_probe(self):
         profile = self.home / ".claude" / ".credentials.json"
