@@ -17,6 +17,7 @@ import mock_model
 from gateway import STANDBY_TARGET, start_gateway
 from runtime import cli_models
 from schema import MAX_SYSTEM_BYTES, Request, digest
+from test_gateway import TOOL
 
 KEY = "slot-" + secrets.token_urlsafe(32)
 
@@ -115,7 +116,7 @@ class Managed(unittest.TestCase):
         self.assertEqual(len({s["pid"] for s in blanks}), STANDBY_TARGET)
         return {s["id"]: s["pid"] for s in blanks}
 
-    def request(self, client, text, *, stream=False, identity=None):
+    def request(self, client, text, *, stream=False, identity=None, **options):
         headers = {"x-api-key": KEY}
         if identity:
             headers["X-Session-ID"] = identity
@@ -126,6 +127,7 @@ class Managed(unittest.TestCase):
                 {
                     "model": "sonnet",
                     "max_tokens": 4096,
+                    **options,
                     "stream": stream,
                     "messages": [{"role": "user", "content": text}],
                 }
@@ -224,6 +226,57 @@ class Managed(unittest.TestCase):
         self.g.service_actions()
         self.assertNotIn(first, self.g.saved)
         self.assertEqual(self.calls.call_count, 3)
+
+    def test_two_managed_chats_stay_warm_until_expiry_or_eviction(self):
+        self.g.enable_resident(self.owner)
+        self.wait_for_pool()
+        options = {"model": "claude-opus-4-6", "system": "fixture", "tools": [TOOL]}
+        with closing(
+            HTTPConnection("127.0.0.1", self.g.server_port, timeout=30)
+        ) as client:
+            first, _, _ = self.request(client, "first", **options)
+            second, _, _ = self.request(client, "second", **options)
+            self.assertNotEqual(first, second)
+            # Age both idle timers. One session has less than a full
+            # idle window left so renewal must respect its own deadline.
+            with self.g.lock:
+                chats = (self.g.saved[first], self.g.saved[second])
+                processes = {s.id: s.terminal.process for s in chats}
+                chats[0].deadline = time.monotonic() + 60
+                deadlines = {s.id: s.deadline for s in chats}
+                for s in chats:
+                    s.warm_until = time.monotonic() - 1
+            self.assertNotEqual(processes[first].pid, processes[second].pid)
+            self.g.service_actions()
+            active = {s["id"]: s for s in self.g.sessions(self.owner)}
+            for sid, name in ((first, "first"), (second, "second")):
+                self.assertTrue(active[sid]["warm"], name)
+                self.assertEqual(active[sid]["pid"], processes[sid].pid)
+                with self.g.lock:
+                    self.assertEqual(self.g.saved[sid].deadline, deadlines[sid])
+                    self.assertLessEqual(self.g.saved[sid].warm_until, deadlines[sid])
+                current, _, text = self.request(
+                    client, "history?", identity=sid, **options
+                )
+                self.assertEqual((current, text), (sid, name + "\nhistory?"))
+                with self.g.lock:
+                    self.assertIs(self.g.saved[sid].terminal.process, processes[sid])
+
+            third, _, _ = self.request(client, "third", **options)
+            active = {s["id"]: s for s in self.g.sessions(self.owner)}
+            self.assertFalse(active[first]["warm"])
+            self.assertEqual(active[second]["pid"], processes[second].pid)
+            self.assertTrue(active[third]["warm"])
+            processes[first].wait(timeout=10)
+            with self.g.lock:
+                self.g.saved[second].deadline = time.monotonic() - 1
+            self.g.service_actions()
+            active = {s["id"]: s for s in self.g.sessions(self.owner)}
+            self.assertNotIn(second, active)
+            self.assertTrue(active[third]["warm"])
+            processes[second].wait(timeout=10)
+        self.assertEqual(self.calls.call_count, 5)
+        self.assertEqual(self.g.meter.report(self.owner)["totals"]["reused"], 2)
 
     def test_confirmed_login_replaces_only_blank_workers_without_a_guest_restart(self):
         self.g.enable_resident(self.owner)

@@ -277,6 +277,10 @@ class SessionTests(unittest.TestCase):
         (row,) = self.usage(sid)["recent"]
         self.assertEqual((row["status"], row["request_id"]), ("tool", first_id))
         self.assertIsNone(row["first_ms"])
+        self.assertEqual(
+            (row["history_mode"], row["first_block_kind"]), ("warm", "tool")
+        )
+        self.assertLessEqual(row["message_start_ms"], row["first_block_ms"])
         result = [
             {"type": "tool_result", "tool_use_id": call["id"], "content": "private-42"}
         ]
@@ -298,6 +302,16 @@ class SessionTests(unittest.TestCase):
             [(last_id, "ok"), (first_id, "tool")],
         )
         self.assertIsNotNone(report["recent"][0]["first_ms"])
+        last = report["recent"][0]
+        self.assertEqual(
+            (last["history_mode"], last["first_block_kind"]), ("tool", "text")
+        )
+        self.assertIsNone(last["cli_init_ms"])
+        self.assertGreaterEqual(last["intake_ms"], 0)
+        self.assertLessEqual(last["dispatch_ms"], last["message_start_ms"])
+        self.assertLessEqual(last["message_start_ms"], last["first_block_ms"])
+        self.assertLessEqual(last["first_block_ms"], last["first_ms"])
+        self.assertLessEqual(last["first_ms"], last["elapsed_ms"])
         self.assertNotIn("private-42", str(report))
         self.assertEqual(self.usage(sid, B)["recent"], [])
 

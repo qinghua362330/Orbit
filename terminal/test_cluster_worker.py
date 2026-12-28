@@ -802,8 +802,7 @@ class RelayReuse(Case):
         head = f"HTTP/1.1 {self.status} QA\r\n".encode() + self.reply_headers
         if method == b"POST":
             peer.sendall(
-                head + b"Transfer-Encoding: chunked\r\n\r\n"
-                b"2\r\n{}\r\n0\r\n\r\n"
+                head + b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
             )
         else:
             body = b'{"data":[{"id":"sonnet"}]}' if path == b"/v1/models" else b"{}"
@@ -828,9 +827,25 @@ class RelayReuse(Case):
 
     RECEIPT = "/v1/usage?request_id=req_" + "a" * 32 + "&limit=1"
 
+    def read_control(self, reply, path):
+        expected = b'{"data":[{"id":"sonnet"}]}' if path == "/v1/models" else b"{}"
+        self.assertEqual(reply.read(), expected)
+
     def test_hot_receipt_can_give_its_relay_back_to_a_tool_result(self):
-        for action in ("complete", "abandon", "close"):
-            with self.subTest(action=action), ThreadPoolExecutor(1) as executor:
+        for target, action in (
+            (self.RECEIPT, "complete"),
+            (self.RECEIPT, "abandon"),
+            (self.RECEIPT, "close"),
+            ("/v1/overview?limit=0&since_ms=1798387200000", "complete"),
+            ("/v1/overview?limit=0", "abandon"),
+            ("/v1/models", "complete"),
+            ("/v1/telemetry", "close"),
+            ("/v1/quota", "complete"),
+        ):
+            with (
+                self.subTest(target=target, action=action),
+                ThreadPoolExecutor(1) as executor,
+            ):
                 pool = self.pool()
                 wait_for = pool._available.wait_for
                 entered = threading.Event()
@@ -845,7 +860,7 @@ class RelayReuse(Case):
                 self.request(pool)
                 with (
                     patch.object(pool._available, "wait_for", waiting),
-                    pool.response("GET", self.RECEIPT, None, {}) as reply,
+                    pool.response("GET", target, None, {}) as reply,
                 ):
                     future = executor.submit(self.request, pool)
                     self.assertTrue(entered.wait(timeout=2))
@@ -854,13 +869,13 @@ class RelayReuse(Case):
                         with self.assertRaises(http.client.NotConnected):
                             future.result(timeout=1)
                     if action != "abandon":
-                        self.assertEqual(reply.read(), b"{}")
+                        self.read_control(reply, target)
                 if action != "close":
                     future.result(timeout=1)
                 self.assertEqual(
                     self.host.call_count - count, 2 if action == "abandon" else 1
                 )
-                self.assertEqual(pool._hot_receipts, 0)
+                self.assertEqual(pool._hot_reads, 0)
                 self.assertFalse(pool._waiting)
 
     def test_hot_receipt_timeout_falls_back_once_without_replaying_post(self):
@@ -877,26 +892,40 @@ class RelayReuse(Case):
         self.assertEqual(self.host.call_count, 2)
         self.assertEqual(self.methods, [b"POST", b"GET", b"POST"])
 
-    def test_only_a_warm_kvm_receipt_can_delay_a_post(self):
+    def test_only_a_warm_kvm_short_read_can_delay_a_post(self):
         for runtime, warm, path in (
             ("docker", True, self.RECEIPT),
             ("kvm", False, self.RECEIPT),
             ("kvm", True, "/v1/usage"),
             ("kvm", True, self.RECEIPT + "&other=1"),
             ("kvm", True, "/v1/messages"),
+            ("docker", True, "/v1/models"),
+            ("kvm", False, "/v1/overview?limit=0&since_ms=1"),
+            ("kvm", True, "/v1/overview?limit=1&since_ms=1"),
+            ("kvm", True, "/v1/overview?limit=0&since_ms=-1"),
+            ("kvm", True, "/v1/overview?limit=0&since_ms=0&x=1"),
+            ("kvm", True, "/v1/overview?limit=0&since_ms=" + "1" * 17),
+            ("kvm", True, "/v1/models?after_id=sonnet"),
+            ("kvm", True, "/v1/login"),
+            ("kvm", True, "/v1/quota"),
+            ("kvm", True, "/v1/telemetry"),
         ):
             with self.subTest(runtime=runtime, warm=warm, path=path):
                 pool = self.pool(runtime)
                 if warm:
                     self.request(pool)
-                method = "POST" if path == "/v1/messages" else "GET"
+                method = (
+                    "POST"
+                    if path in ("/v1/messages", "/v1/quota", "/v1/telemetry")
+                    else "GET"
+                )
                 with (
                     pool.response(method, path, None, {}) as reply,
                     patch.object(pool._available, "wait_for") as wait,
                 ):
                     self.request(pool)
                     wait.assert_not_called()
-                    self.assertEqual(reply.read(), b"{}")
+                    self.read_control(reply, path)
 
     def test_kvm_probe_stream_and_usage_negotiate_on_each_lease(self):
         machine = self.saved()

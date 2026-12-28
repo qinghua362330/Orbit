@@ -157,11 +157,13 @@ class Slot:
         self.discovered_models = ()
         self.pending = {}
         self.pending_echo = None
+        self.pending_client = None
         self.deadline = 0
         self.lock = threading.Lock()
         self.closed = False
         self.prefix = ""
         self.visible_prefix = None
+        self.latest_signed_prefix = None
         self.input_digest = None
         self.scope_digest = None
         self.seed = None
@@ -181,6 +183,9 @@ class Slot:
         self.first_ms = None
         self.elapsed_ms = None
         self.started = time.monotonic()
+        self.timing = {}
+        self.first_block_kind = None
+        self.history_mode = None
         self.created = int(time.time() * 1000)
         self.last_use = self.created
         self.profile = None
@@ -205,6 +210,12 @@ class Slot:
     @property
     def privacy_revision(self):
         return self.process_privacy["revision"] if self.process_privacy else None
+
+    def mark(self, stage):
+        # One monotonic origin per HTTP turn. These are observed offsets,
+        # not estimates of time spent inside the remote model.
+        if stage not in self.timing:
+            self.timing[stage] = round((time.monotonic() - self.started) * 1000, 2)
 
     def launch(self, req, base_url, timeout, deepseek_key=None):
         self.resuming = False
@@ -500,6 +511,15 @@ class Slot:
                         raise upstream("Malformed CLI event")
                     if obj.get("parent_tool_use_id"):
                         continue
+                    # The CLI can also send system/init on a subsequent
+                    # prompt. Only a fresh process has a startup interval.
+                    if (
+                        not self.warming
+                        and not self.reused
+                        and obj.get("type") == "system"
+                        and obj.get("subtype") == "init"
+                    ):
+                        self.mark("cli_init_ms")
                     if (
                         obj.get("type") in ("stream_event", "result")
                         and obj.get("session_id", self.id) != self.id
@@ -616,6 +636,7 @@ class Slot:
         if req.live_results:
             self.configure_turn(req, followup=req.prompt)
             self.deliver(req.live_results)
+        self.mark("dispatch_ms")
         ends = time.monotonic() + TURN_MAX_SECONDS
         calls = {}
         deferred = []
@@ -644,6 +665,7 @@ class Slot:
             if kind == "cli_end":
                 raise upstream("CLI did not return a model stream")
             if kind == "message_start":
+                self.mark("message_start_ms")
                 if self.seed is not None:
                     self.seed.unlink(missing_ok=True)
                     self.seed = None
@@ -685,6 +707,16 @@ class Slot:
                 )
             elif kind == "content_block_start":
                 raw = e["content_block"]
+                if self.first_block_kind is None:
+                    self.mark("first_block_ms")
+                    if raw["type"] in THOUGHT_BLOCKS:
+                        self.first_block_kind = "thinking"
+                    elif raw["type"] in ("tool_use", "server_tool_use"):
+                        self.first_block_kind = "tool"
+                    elif raw["type"] == "text":
+                        self.first_block_kind = "text"
+                    else:
+                        self.first_block_kind = "other"
                 index = len(msg["content"])
                 if raw["type"] == "text":
                     current = {"type": "text", "text": raw.get("text", "")}

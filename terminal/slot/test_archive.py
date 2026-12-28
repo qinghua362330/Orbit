@@ -230,6 +230,50 @@ class ArchiveTests(unittest.TestCase):
             ).fetchone()[0]
         )
 
+    def test_latest_signed_alias_migration_ambiguity_and_old_writer(self):
+        old = self.finish("legacy")
+        db = self.g.archive.conn
+        db.execute("DROP TRIGGER clear_old_latest_signed")
+        db.execute("DROP INDEX by_latest_signed_history")
+        db.execute("ALTER TABLE conversations DROP COLUMN latest_signed_prefix")
+        self.restart()
+        self.assertIsNone(self.finish("new", sid=old.id).latest_signed_prefix)
+
+        def signed(signature):
+            return {
+                "content": [
+                    {"type": "thinking", "thinking": "private", "signature": signature},
+                    *REPLY["content"],
+                ]
+            }
+
+        ids = []
+        for signature in ("one", "two"):
+            req = request("first")
+            slot = self.g.claim(OWNER, req)
+            self.g.keep(slot, req, signed(signature))
+            req = request("second")
+            slot = self.g.claim(OWNER, req, slot.id)
+            self.g.keep(slot, req, signed("latest"))
+            self.assertTrue(slot.latest_signed_prefix)
+            ids.append(slot.id)
+        self.restart()
+        history = [
+            user("first"),
+            assistant(REPLY),
+            user("second"),
+            assistant(signed("latest")),
+        ]
+        req = request("continue", history=history)
+        self.assertIn("Multiple", self.blocked(req))
+        self.blocked(req, owner=OTHER)
+        db = self.g.archive.conn
+        # A rolled-back gateway advances a transcript without the new column.
+        db.execute("UPDATE conversations SET prefix=? WHERE id=?", ("e" * 64, ids[0]))
+        self.assertIsNone(self.g.archive.lookup(OWNER, ids[0])["latest_signed_prefix"])
+        self.blocked(req, ids[0])
+        self.assertEqual(self.g.claim(OWNER, req).id, ids[1])
+
     def test_stateless_turn_receipt_is_atomic_scoped_and_cleared_on_release(self):
         self.g.mode = "live"
         history = [user("private prior user"), assistant(REPLY)]
@@ -593,6 +637,67 @@ os._exit(0)
         follow = [*history, user(results), assistant(REPLY)]
         next_turn = self.g.claim(OWNER, request("again", history=follow, **opts))
         self.assertEqual(next_turn.id, slot.id)
+
+    def test_notification_after_native_bash_keeps_the_rendered_chain(self):
+        self.g.mode = "live"
+
+        def prompt(n):
+            return (
+                "[Context: <reminder>Authoritative Local DateTime: now</reminder> "
+                "THREAD ID - Your current thread ID is: qa.]\n\n"
+                f"[Message sent-at: now]\n\nquestion {n}"
+            )
+
+        def build(text, history=()):
+            req = request(text, history=history, tools=[ALMA_BASH])
+            req.affinity = digest("external")
+            return req
+
+        plain = {"content": [{"type": "text", "text": "done\n"}]}
+        notice = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "done\n<alma_notification>OK</alma_notification>",
+                }
+            ]
+        }
+        req = build(prompt(1))
+        slot = self.g.claim(OWNER, req)
+        self.g.keep(slot, req, notice)
+        history = [user(prompt(1)), assistant(plain)]
+        req = build(prompt(2), history)
+        self.assertIs(self.g.claim(OWNER, req), slot)
+        call = {
+            "type": "tool_use",
+            "name": "Bash",
+            "id": "toolu_demo",
+            "input": {"command": "printf done", "description": "Show the marker"},
+        }
+        slot.pending = {call["id"]: None}
+        slot.terminal = Mock()
+        slot.terminal.process.poll.return_value = None
+        slot.events = Mock()
+        self.g.keep(slot, req, {"content": [call]})
+        echoed = copy.deepcopy(call)
+        echoed["input"]["run_in_background"] = False
+        history.extend([user(prompt(2)), assistant({"content": [echoed]})])
+        returned = result(call["id"], "done")
+        req = build(returned["content"], history)
+        self.blocked(build(result("toolu_wrong", "done")["content"], history))
+        self.blocked(req, owner=OTHER)
+        with patch.dict(echoed["input"], {"command": "different"}):
+            self.blocked(build(returned["content"], history))
+        self.assertIs(self.g.claim(OWNER, req), slot)
+        slot.pending.clear()
+        self.g.keep(slot, req, notice)
+        self.blocked(req)
+        history.extend([returned, assistant(plain)])
+        self.restart()
+        self.g.mode = "live"
+        follow = build(prompt(3), history)
+        self.assertEqual(self.g.claim(OWNER, follow).id, slot.id)
+        self.assertFalse(follow.import_history)
 
     def test_foreground_flag_is_not_a_generic_optional_boolean_default(self):
         from gateway import tool_echo

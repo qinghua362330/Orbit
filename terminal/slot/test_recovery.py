@@ -4,18 +4,431 @@ import json
 import tempfile
 import unittest
 from contextlib import closing
+from email.message import Message
 from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 import mock_model
 import runtime
 from demo_files import pdf
-from gateway import Handler, start_gateway
+from gateway import Gateway, Handler, selectors, start_gateway
 from runtime import Failure
-from schema import digest
+from schema import Request, digest
 from test_gateway import ALMA_BASH, TOOL, A, assistant, result, text_of, user
 from test_media import IMAGE, block
+
+
+class OfflineHistoryCase(unittest.TestCase):
+    """Exercise real history reservations without opening sockets or starting a CLI."""
+
+    def setUp(self):
+        self.enterContext(
+            patch.object(ThreadingHTTPServer, "__init__", return_value=None)
+        )
+        self.enterContext(patch.object(ThreadingHTTPServer, "server_close"))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history"
+        self.owner = digest(A)
+        self.g = None
+        self.restart()
+        self.addCleanup(lambda: self.g.server_close())
+
+    def restart(self):
+        if self.g:
+            self.g.server_close()
+        self.g = Gateway([A], "http://127.0.0.1:1", 0, 60, history_dir=self.root)
+        self.g.mode = self.g.archive.mode = "live"
+
+    @staticmethod
+    def reply(n, signed=True):
+        content = [{"type": "text", "text": f"answer {n}"}]
+        if signed:
+            content.insert(
+                0, {"type": "thinking", "thinking": "", "signature": f"sig-{n}"}
+            )
+        return {"content": content}
+
+    @staticmethod
+    def messages_request(messages, **options):
+        req = Request(
+            {
+                "model": "opus",
+                "thinking": {"type": "adaptive"},
+                "tools": [TOOL],
+                "messages": messages,
+                **options,
+            },
+            native_cache=True,
+        )
+        req.path = "/v1/messages"
+        req.chat = False
+        req.previous_id = req.response_id = None
+        return req
+
+
+class ThoughtHistoryTests(OfflineHistoryCase):
+    def setUp(self):
+        super().setUp()
+        self.slot = self.complete(1)
+        self.assertIs(self.complete(2), self.slot)
+
+    def request(self, n, echo="latest", *, thread="one", **options):
+        history = []
+        for i in range(1, n):
+            signed = echo == "all" or (echo == "latest" and i == n - 1)
+            history.extend([user(f"question {i}"), assistant(self.reply(i, signed))])
+        req = self.messages_request([*history, user(f"question {n}")], **options)
+        req.affinity = digest(thread) if thread else None
+        return req
+
+    def complete(self, n, echo="latest", *, sid=None):
+        req = self.request(n, echo, thread=None if sid else "one")
+        slot = self.g.claim(self.owner, req, sid)
+        self.assertFalse(req.import_history)
+        self.g.keep(slot, req, self.reply(n))
+        return slot
+
+    def test_latest_signature_rolls_forward_without_losing_other_echoes(self):
+        for n, echo in enumerate(("latest", "latest", "all", "none", "latest"), 3):
+            self.assertIs(self.complete(n, echo), self.slot)
+
+    def test_explicit_session_accepts_the_original_latest_signature(self):
+        self.assertIs(self.complete(3, sid=self.slot.id), self.slot)
+
+    def test_mixed_echo_does_not_bypass_identity_or_transcript_checks(self):
+        signature = self.request(3)
+        signature.messages[-2]["content"][0]["signature"] = "changed"
+        thought = self.request(3)
+        thought.messages[-2]["content"][0]["thinking"] = "changed"
+        history = self.request(3)
+        history.messages[0]["content"][0]["text"] = "changed"
+        for label, req in (
+            ("signature", signature),
+            ("thought", thought),
+            ("history", history),
+            ("tools", self.request(3, tools=[])),
+            ("scope", self.request(3, metadata={"user_id": "other"})),
+            ("thread", self.request(3, thread="two")),
+        ):
+            with self.subTest(label=label):
+                if label != "thread":  # A session ID and thread label are exclusive.
+                    with (
+                        patch.object(req, "affinity", None),
+                        self.assertRaises(Failure) as error,
+                    ):
+                        self.g.claim(self.owner, req, self.slot.id)
+                    self.assertEqual(error.exception.code, 409)
+                # Stateless clients may import a changed transcript in isolation.
+                req.messages[-1]["content"][0]["text"] = f"probe {label}"
+                try:
+                    other = self.g.claim(self.owner, req)
+                except Failure as exc:
+                    self.assertEqual(exc.code, 409)
+                else:
+                    self.assertTrue(req.import_history)
+                    self.assertNotEqual(other.id, self.slot.id)
+                    self.g.keep(other, req, self.reply(3))
+                self.assertEqual(self.slot.turns, 2)
+                self.assertEqual(self.slot.phase, "ready")
+
+    def test_mixed_echo_reserves_the_same_input_across_retries(self):
+        self.assertIs(self.complete(3), self.slot)
+        for echo in ("latest", "all", "none"):
+            with self.subTest(echo=echo):
+                with self.assertRaises(Failure) as error:
+                    self.g.claim(self.owner, self.request(3, echo))
+                self.assertEqual(error.exception.code, 409)
+        # A changed next question cannot use a stale alias with an explicit ID.
+        stale = self.request(3, thread=None)
+        stale.messages[-1]["content"][0]["text"] = "a different question"
+        with self.assertRaises(Failure) as error:
+            self.g.claim(self.owner, stale, self.slot.id)
+        self.assertEqual(error.exception.code, 409)
+        self.assertEqual(self.slot.turns, 3)
+
+
+class AlmaNotificationTests(OfflineHistoryCase):
+    notice = "<alma_notification>Done.</alma_notification>"
+
+    @staticmethod
+    def question(n, thread="qa123"):
+        return user(
+            "[Context: <reminder>Authoritative Local DateTime: sample</reminder> "
+            f"THREAD ID - Your current thread ID is: {thread}.]\n\n"
+            f"[Message sent-at: sample]\n\nhello {n}"
+        )
+
+    def answer(self, n, *, signed=True, notice=True):
+        msg = self.reply(n, signed)
+        # Alma removes the final notification without stripping any whitespace.
+        msg["content"][-1]["text"] += " \n\n" + (self.notice if notice else "")
+        return msg
+
+    def request(self, n, echo="latest", *, label="qa123", thread="qa123"):
+        history = []
+        for i in range(1, n):
+            signed = echo == "all" or (echo == "latest" and i == n - 1)
+            msg = self.answer(i, signed=signed, notice=False)
+            history.extend([self.question(i), assistant(msg)])
+        req = self.messages_request([*history, self.question(n, thread)], stream=True)
+        headers = Message()
+        if label:
+            headers["x-conversation-id"] = label
+        identity, req.affinity = selectors(headers, self.owner)
+        self.assertIsNone(identity)
+        return req
+
+    def complete(self, n, echo="latest"):
+        req = self.request(n, echo)
+        slot = self.g.claim(self.owner, req)
+        self.assertFalse(req.import_history)
+        self.assertEqual(slot.turns, n - 1)
+        msg = self.answer(n)
+        self.g.keep(slot, req, msg)
+        self.assertEqual(msg, self.answer(n))  # Never alter the public reply.
+        return slot
+
+    def check_continuation(self, echo):
+        first = self.complete(1, echo)
+        self.assertIs(self.complete(2, echo), first)
+        self.assertIs(self.complete(3, echo), first)
+        self.restart()
+        restored = self.complete(4, echo)
+        self.assertEqual(restored.id, first.id)
+        self.assertIs(self.complete(5, echo), restored)
+
+    def test_all_signatures(self):
+        self.check_continuation("all")
+
+    def test_latest_signature_only(self):
+        self.check_continuation("latest")
+
+    def test_visible_text_only(self):
+        self.check_continuation("none")
+
+    def test_only_the_exact_notification_may_disappear_on_the_same_thread(self):
+        first = self.complete(1)
+        signature = self.request(2)
+        signature.messages[1]["content"][0]["signature"] = "changed"
+        edited = self.request(2)
+        edited.messages[1]["content"][-1]["text"] = "edited \n\n"
+        stripped = self.request(2)
+        stripped.messages[1]["content"][-1]["text"] = "answer 1"
+        for label, req in (
+            ("signature", signature),
+            ("text", edited),
+            ("whitespace", stripped),
+            ("absent label", self.request(2, label=None)),
+            ("different label", self.request(2, label="qa456")),
+            ("different thread", self.request(2, thread="qa456")),
+        ):
+            with self.subTest(label=label):
+                req.messages[-1]["content"][0]["text"] += f" ({label})"
+                try:
+                    other = self.g.claim(self.owner, req)
+                except Failure as exc:
+                    self.assertEqual(exc.code, 409)
+                else:
+                    self.assertTrue(req.import_history)
+                    self.assertNotEqual(other.id, first.id)
+                    self.g.keep(other, req, self.answer(2))
+                self.assertEqual((first.turns, first.phase), (1, "ready"))
+
+    def test_duplicate_during_delivery_after_commit_and_after_restart(self):
+        first = self.complete(1)
+        self.assertIs(self.complete(2), first)
+        req = self.request(3)
+        self.assertIs(self.g.claim(self.owner, req), first)
+
+        def reject_retry(echo):
+            with self.assertRaises(Failure) as error:
+                self.g.claim(self.owner, self.request(3, echo))
+            self.assertEqual(error.exception.code, 409)
+
+        reject_retry("latest")
+        self.g.keep(first, req, self.answer(3))
+        reject_retry("latest")
+        self.restart()
+        for echo in ("latest", "all", "none"):
+            with self.subTest(echo=echo):
+                reject_retry(echo)
+        self.assertEqual(self.g.archive.lookup(self.owner, first.id)["turns"], 3)
+
+    def test_notification_alias_never_replaces_the_actual_response(self):
+        slot = self.complete(1)
+        for i, echo in enumerate(("none", "latest", "all", "latest"), 2):
+            self.assertIs(self.complete(i, echo), slot)
+
+        # A client switching back to all original bytes can still continue.
+        def original(n):
+            req = self.request(n, "all")
+            for message in req.messages[1:-1:2]:
+                message["content"][-1]["text"] += self.notice
+            return req
+
+        self.restart()
+        with self.assertRaises(Failure):
+            self.g.claim(self.owner, original(5))
+        req = original(6)
+        self.assertEqual(self.g.claim(self.owner, req).id, slot.id)
+
+    def test_notification_binding_survives_a_plain_unsigned_reply(self):
+        slot = self.complete(1)
+        self.complete(2)
+        req = self.request(3)
+        self.assertIs(self.g.claim(self.owner, req), slot)
+        plain = self.reply(3, signed=False)
+        self.g.keep(slot, req, plain)
+
+        def next_request(label):
+            req = self.request(4, label=label)
+            req.messages[3]["content"].insert(0, self.reply(2)["content"][0])
+            req.messages[5]["content"] = plain["content"]
+            return req
+
+        unlabelled = next_request(None)
+        unlabelled.messages[-1]["content"][0]["text"] += " separate"
+        self.assertNotEqual(self.g.claim(self.owner, unlabelled).id, slot.id)
+        self.assertTrue(unlabelled.import_history)
+        self.assertIs(self.g.claim(self.owner, next_request("qa123")), slot)
+
+    def test_echo_is_rolled_back_with_an_incomplete_commit(self):
+        req = self.request(1)
+        slot = self.g.claim(self.owner, req)
+        db = self.g.archive.conn
+        db.execute("""CREATE TRIGGER reject_echo BEFORE INSERT ON history_echoes
+            BEGIN SELECT RAISE(ABORT,'write failed'); END""")
+        with self.assertRaises(Failure) as fail:
+            self.g.keep(slot, req, self.answer(1))
+        self.assertEqual(fail.exception.code, 503)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(
+            db.execute("SELECT phase FROM conversations").fetchone()[0], "running"
+        )
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM history_echoes").fetchone()[0], 0
+        )
+
+
+class AlmaTextToolTests(OfflineHistoryCase):
+    @staticmethod
+    def calls(n):
+        raw, echoed = [], []
+        for i in range(n):
+            args = {
+                "command": f"printf 'marker {i} >'",
+                "description": "Display marker",
+            }
+            if i:
+                args["timeout_ms"] = 6000
+            obj = {"name": "Bash", "arguments": args}
+            raw.append("<tool_call>\n" + json.dumps(obj, indent=2) + "\n</tool_call>")
+            args["run_in_background"] = False
+            echoed.append(
+                "<tool_call>" + json.dumps(obj, separators=(",", ":")) + "</tool_call>"
+            )
+        return "\n".join(raw), "\n\n\n".join(echoed)
+
+    @staticmethod
+    def answer(text):
+        return {"content": [{"type": "text", "text": text}]}
+
+    def begin(self, history, label="qa123"):
+        req = self.messages_request(history, tools=[])
+        req.affinity = digest(label) if label else None
+        return req, self.g.claim(self.owner, req)
+
+    def test_parallel_then_single_bash_returns_then_stored_history(self):
+        question = AlmaNotificationTests.question
+        history = [question(1)]
+        req, slot = self.begin(history)
+        for n in (5, 1):
+            raw, view = self.calls(n)
+            self.g.keep(slot, req, self.answer(raw))
+            self.assertFalse(slot.pending)
+            history.extend(
+                [
+                    assistant(self.answer(view)),
+                    user(
+                        "\n".join(
+                            f"<tool_response>marker {j}</tool_response>"
+                            for j in range(n)
+                        )
+                    ),
+                ]
+            )
+            req, next_slot = self.begin(history)
+            self.assertIs(next_slot, slot)
+            self.assertFalse(req.live_results)
+            self.assertFalse(req.import_history)
+        self.g.keep(slot, req, self.answer("done" + AlmaNotificationTests.notice))
+        report = "\n".join(
+            repr(tuple(row))
+            for row in self.g.archive.conn.execute("SELECT * FROM history_echoes")
+        )
+        for secret in ("marker", "qa123", "printf", "notice"):
+            self.assertNotIn(secret, report)
+        self.restart()
+        history.extend([assistant(self.answer("done")), question(2)])
+        # Alma discards whitespace-only text parts when loading the completed step.
+        first = history[1]["content"][0]
+        saved = first["text"]
+        first["text"] = saved.replace("\n\n\n", "\n")
+        req, restored = self.begin(history)
+        self.assertFalse(req.import_history)
+        self.assertEqual(restored.id, slot.id)
+        self.g.keep(restored, req, self.answer("ok"))
+        first["text"] = saved
+        with self.assertRaises(Failure):
+            self.begin(history)
+
+    def test_text_calls_cannot_be_redirected_or_modified(self):
+        q = AlmaNotificationTests.question(1)
+        req, slot = self.begin([q])
+        raw, echo = self.calls(2)
+        self.g.keep(slot, req, self.answer(raw))
+        response = "<tool_response>ok</tool_response>"
+        for i, (change, count, label) in enumerate(
+            (
+                (echo, 1, "qa123"),
+                (echo.replace("false", "true"), 2, "qa123"),
+                (echo.replace("marker 0", "marker 7"), 2, "qa123"),
+                (echo.replace("\n\n\n", "\n\n"), 2, "qa123"),
+                (echo, 2, None),
+                (echo, 2, "another"),
+            )
+        ):
+            returned = "\n".join([response.replace("ok", str(i))] * count)
+            req, other = self.begin(
+                [q, assistant(self.answer(change)), user(returned)], label
+            )
+            self.assertTrue(req.import_history)
+            self.assertNotEqual(other.id, slot.id)
+            self.g.keep(other, req, self.answer("different"))
+
+    def test_incomplete_tags_and_unspecified_changes_do_not_produce_aliases(self):
+        from gateway import _alma_render
+
+        raw, _ = self.calls(1)
+        tag = AlmaNotificationTests.notice
+        for text in (
+            tag,
+            "code \x60" + tag,
+            "ok" + tag + tag,
+            "ok" + tag + "more",
+            "ok<alma_notification>open",
+            "ok<alma_notification>" + ("🔵" * 501) + "</alma_notification>",
+            raw + "extra",
+            raw.replace("Bash", "Other"),
+            raw.replace('"name":', '"name":"Other","name":'),
+            raw.replace('"command":', '"run_in_background":true,"command":'),
+            raw.replace('"command":', '"timeout_ms":false,"command":'),
+            raw.replace("printf", r"\ud800"),
+            raw * 33,
+        ):
+            with self.subTest(size=len(text)):
+                self.assertIsNone(_alma_render(text))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -790,10 +1203,10 @@ class RecoveryTests(unittest.TestCase):
     def test_failed_tool_checkpoint_does_not_publish_executable_arguments(self):
         write = self.g.archive.write
 
-        def fail(slot, phase):
+        def fail(slot, phase, **options):
             if phase == "waiting_tool":
                 raise Failure(503, "Interrupted checkpoint")
-            write(slot, phase)
+            write(slot, phase, **options)
 
         with patch.object(self.g.archive, "write", fail):
             data = self.send("lookup", stream=True, tools=[TOOL])

@@ -56,15 +56,16 @@ COMMIT;
 _INSERT = """
 INSERT INTO conversations
 (id, owner, version, phase, created, last_use, name, model, tokens, route, profile, affinity,
-prefix, visible_prefix, scope_digest, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
+prefix, visible_prefix, latest_signed_prefix, scope_digest, response_id, turns, can_chat, resumes, receipt, first_ms, elapsed_ms)
 VALUES (:id,:owner,:version+1,:phase,:created,:last_use,:name,:model,:tokens,
-:route,:profile,:affinity,:prefix,:visible_prefix,:scope_digest,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
+:route,:profile,:affinity,:prefix,:visible_prefix,:latest_signed_prefix,:scope_digest,:response_id,:turns,:can_chat,:resumes,:receipt,:first_ms,:elapsed_ms)
 ON CONFLICT(id) DO NOTHING
 """
 _UPDATE = """
 UPDATE conversations SET
     version=version+1, phase=:phase, last_use=:last_use,
     tokens=:tokens, prefix=:prefix, visible_prefix=:visible_prefix, scope_digest=:scope_digest,
+    latest_signed_prefix=:latest_signed_prefix,
     response_id=:response_id, turns=:turns, can_chat=:can_chat,
     resumes=:resumes, receipt=:receipt, first_ms=:first_ms, elapsed_ms=:elapsed_ms
 WHERE id=:id AND owner=:owner AND version=:version AND phase=:before
@@ -139,6 +140,10 @@ def _verified(row):
         and (
             row["visible_prefix"] is None
             or re.fullmatch("[a-f0-9]{64}", row["visible_prefix"])
+        )
+        and (
+            row["latest_signed_prefix"] is None
+            or re.fullmatch("[a-f0-9]{64}", row["latest_signed_prefix"])
         )
         and (
             row["scope_digest"] is None
@@ -259,6 +264,10 @@ class Archive:
                 db.execute("ALTER TABLE conversations ADD COLUMN affinity TEXT")
             if "visible_prefix" not in columns:
                 db.execute("ALTER TABLE conversations ADD COLUMN visible_prefix TEXT")
+            if "latest_signed_prefix" not in columns:
+                db.execute(
+                    "ALTER TABLE conversations ADD COLUMN latest_signed_prefix TEXT"
+                )
             if "scope_digest" not in columns:
                 db.execute("ALTER TABLE conversations ADD COLUMN scope_digest TEXT")
             # Additive v1 extensions. If an older gateway advances a transcript,
@@ -270,6 +279,12 @@ class Archive:
                 CREATE TRIGGER IF NOT EXISTS clear_old_visibility AFTER UPDATE OF prefix ON conversations
                     WHEN NEW.prefix != OLD.prefix AND NEW.visible_prefix = OLD.visible_prefix
                     BEGIN UPDATE conversations SET visible_prefix=NULL WHERE id=NEW.id; END;
+                CREATE INDEX IF NOT EXISTS by_latest_signed_history ON
+                    conversations(latest_signed_prefix,owner,profile,route)
+                    WHERE latest_signed_prefix IS NOT NULL;
+                CREATE TRIGGER IF NOT EXISTS clear_old_latest_signed AFTER UPDATE OF prefix ON conversations
+                    WHEN NEW.prefix != OLD.prefix AND NEW.latest_signed_prefix = OLD.latest_signed_prefix
+                    BEGIN UPDATE conversations SET latest_signed_prefix=NULL WHERE id=NEW.id; END;
                 CREATE TABLE IF NOT EXISTS history_inputs (
                     owner BLOB NOT NULL, fingerprint TEXT NOT NULL, session TEXT NOT NULL,
                     PRIMARY KEY(owner,fingerprint,session)
@@ -277,6 +292,18 @@ class Archive:
                 CREATE INDEX IF NOT EXISTS inputs_by_session ON history_inputs(session);
                 CREATE TRIGGER IF NOT EXISTS remove_history_inputs AFTER DELETE ON conversations
                     BEGIN DELETE FROM history_inputs WHERE session=OLD.id; END;
+                CREATE TABLE IF NOT EXISTS history_echoes (
+                    binding TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    exact TEXT NOT NULL, visible TEXT, latest TEXT,
+                    settled INTEGER NOT NULL, session TEXT NOT NULL,
+                    PRIMARY KEY(binding, fingerprint, session)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS echoes_by_session ON history_echoes(session);
+                CREATE TRIGGER IF NOT EXISTS remove_echoes AFTER DELETE ON conversations
+                    BEGIN DELETE FROM history_echoes WHERE session=OLD.id; END;
+                CREATE TRIGGER IF NOT EXISTS advance_echoes AFTER UPDATE OF prefix ON conversations
+                    WHEN NEW.prefix != OLD.prefix
+                    BEGIN DELETE FROM history_echoes WHERE session=OLD.id; END;
             """)
             # After a crash we can prove only fully committed, idle turns.
             # A previous tool may have run externally even if it has no reply.
@@ -335,20 +362,33 @@ class Archive:
     @_storage
     def seek(self, owner, req, prefix):
         """Never select an arbitrary transcript when two histories match."""
-        predicate = (
-            "response_id=:value"
+        # A single OR across these indexes can scan every conversation for
+        # this owner under the gateway lock. Seek each exact key and de-dupe
+        # IDs before checking ambiguity, including any client presentation.
+        binding = getattr(req, "echo_binding", None)
+        keys = (
+            ("response_id",)
             if req.previous_id
-            else "(prefix=:value OR visible_prefix=:value)"
+            else ("prefix", "visible_prefix", "latest_signed_prefix")
         )
+        scope = """c.owner=:owner AND c.profile=:profile AND c.route=:route
+                   AND (:affinity IS NULL OR c.affinity=:affinity)"""
+        lookups = [
+            f"SELECT c.id FROM conversations c WHERE c.{key}=:value AND {scope}"
+            for key in keys
+        ]
+        if binding and not req.previous_id:
+            lookups.append(f"""SELECT c.id FROM history_echoes e
+                CROSS JOIN conversations c ON c.id=e.session
+                WHERE e.binding=:binding AND e.fingerprint=:value AND {scope}""")
         rows = (
             self._db()
             .execute(
-                f"""SELECT id FROM conversations WHERE owner=:owner AND {predicate}
-                AND profile=:profile AND route=:route
-                AND (:affinity IS NULL OR affinity=:affinity) LIMIT 2""",
+                " UNION ".join(lookups) + " LIMIT 2",
                 {
                     "owner": _tag(owner),
                     "value": req.previous_id or prefix,
+                    "binding": binding,
                     "profile": req.profile,
                     "route": req.path,
                     "affinity": req.affinity,
@@ -361,6 +401,32 @@ class Archive:
                 409, "Multiple sessions match this history. Supply X-Session-ID."
             )
         return rows[0][0] if rows else None
+
+    @_storage
+    def echo_view(self, sid, binding, prefix):
+        """Return the matched chain plus its post-tool presentation, if any."""
+        rows = self._db().execute(
+            """SELECT fingerprint,exact,visible,latest,settled FROM history_echoes
+            WHERE session=? AND binding=?""",
+            (sid, binding),
+        )
+        matched = settled = None
+        for key, exact, visible, latest, final in rows:
+            if key == prefix:
+                matched = (exact, visible, latest)
+            if final:
+                settled = (exact, visible, latest)
+        return matched, settled if matched and matched != settled else None
+
+    @_storage
+    def echo_inputs(self, sid):
+        return {
+            row[0]
+            for row in self._db().execute(
+                "SELECT COALESCE(visible,exact) FROM history_echoes WHERE session=?",
+                (sid,),
+            )
+        }
 
     @_storage
     def timed_out_tool(self, owner, req, prefix):
@@ -405,7 +471,9 @@ class Archive:
             self._db()
             .execute(
                 """SELECT phase FROM conversations WHERE owner=? AND route=?
-            AND (prefix IN (?,?) OR visible_prefix=?) AND phase!='ready'
+            AND (prefix IN (?,?) OR visible_prefix=? OR latest_signed_prefix=?
+                 OR id IN (SELECT session FROM history_echoes WHERE fingerprint=? AND binding=?))
+            AND phase!='ready'
             AND scope_digest IS ? AND (? IS NULL OR affinity IS NULL OR affinity=?) LIMIT 1""",
                 (
                     _tag(owner),
@@ -413,6 +481,9 @@ class Archive:
                     prefix,
                     visible,
                     visible,
+                    prefix,
+                    prefix,
+                    req.echo_binding,
                     req.scope_digest,
                     req.affinity,
                     req.affinity,
@@ -464,6 +535,7 @@ class Archive:
         slot.name = row["name"]
         slot.prefix = row["prefix"]
         slot.visible_prefix = row["visible_prefix"]
+        slot.latest_signed_prefix = row["latest_signed_prefix"]
         slot.scope_digest = row["scope_digest"]
         slot.profile = row["profile"]
         slot.affinity = row["affinity"]
@@ -479,7 +551,7 @@ class Archive:
         slot.last_request_id = row["receipt"]
 
     @_storage
-    def write(self, slot, phase, *, timeout_source=None):
+    def write(self, slot, phase, *, timeout_source=None, alternates=(), echoes=()):
         # Only the transition writing a new user turn may insert a row.
         expected = {
             "running": ("ready", "new"),
@@ -507,6 +579,7 @@ class Archive:
             "affinity": slot.affinity,
             "prefix": slot.prefix,
             "visible_prefix": slot.visible_prefix,
+            "latest_signed_prefix": slot.latest_signed_prefix,
             "scope_digest": slot.scope_digest,
             "response_id": slot.response_id,
             "turns": slot.turns,
@@ -520,7 +593,7 @@ class Archive:
         statement = _UPDATE if slot.version else _INSERT
         db = self._db()
         reserve = phase == "running" and slot.input_digest is not None
-        if reserve:
+        if reserve or echoes:
             db.execute("BEGIN IMMEDIATE")
         try:
             if db.execute(statement, fields).rowcount != 1:
@@ -534,9 +607,20 @@ class Archive:
                 )
                 if timeout_source and saved.rowcount != 1:
                     raise Failure(409, "This handoff has already been imported")
+                for alternate in alternates:
+                    db.execute(
+                        "INSERT OR IGNORE INTO history_inputs VALUES (?,?,?)",
+                        (fields["owner"], alternate, slot.id),
+                    )
+            if echoes:
+                db.executemany(
+                    "INSERT INTO history_echoes VALUES (?,?,?,?,?,?,?)",
+                    ((*echo, slot.id) for echo in echoes),
+                )
+            if reserve or echoes:
                 db.execute("COMMIT")
         except BaseException:
-            if reserve and db.in_transaction:
+            if (reserve or echoes) and db.in_transaction:
                 db.execute("ROLLBACK")
             raise
         slot.phase = phase

@@ -14,7 +14,11 @@ CONNECT_SECONDS = 3
 CONTROL_SECONDS = 195
 RESPONSE_SECONDS = 975
 INFERENCE = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
-RECEIPT = re.compile(r"/v1/usage\?request_id=req_[a-f0-9]{32}&limit=1")
+SHORT_GET = re.compile(
+    r"/v1/(?:usage\?request_id=req_[a-f0-9]{32}&limit=1"
+    r"|overview\?limit=0(?:&since_ms=[0-9]{1,16})?"
+    r"|models|quota|telemetry)"
+)
 
 
 def _healthy(conn):
@@ -43,8 +47,8 @@ class GuestPool:
         self._exited = exited
         self._lock = threading.Lock()
         self._available = threading.Condition(self._lock)
-        self.receipt_wait = 0
-        self._hot_receipts = 0
+        self.short_get_wait = 0
+        self._hot_reads = 0
         self._waiting = False
         self._idle = deque()
         self._timer = None
@@ -126,12 +130,12 @@ class GuestPool:
 
     def _borrow(self, *, inference=False):
         with self._edit_idle() as retired:
-            # The gateway fetches a small indexed usage receipt at EOF. A
-            # rapid tool result can race this GET for the only warm relay.
+            # A receipt, model list or periodic panel read can briefly
+            # borrow the only warm relay just as a user submits a prompt.
             # Only one POST may wait, never for a stream or a cold connect.
             if (
                 inference
-                and self._hot_receipts
+                and self._hot_reads
                 and not self._idle
                 and not self._waiting
                 and not self._closed
@@ -139,8 +143,8 @@ class GuestPool:
                 self._waiting = True
                 try:
                     self._available.wait_for(
-                        lambda: self._idle or not self._hot_receipts or self._closed,
-                        timeout=self.receipt_wait,
+                        lambda: self._idle or not self._hot_reads or self._closed,
+                        timeout=self.short_get_wait,
                     )
                 finally:
                     self._waiting = False
@@ -200,14 +204,16 @@ class GuestPool:
     ):
         inference = method == "POST" and target.partition("?")[0] in INFERENCE
         conn = self._borrow(inference=inference)
-        receipt = False
+        short_read = False
         try:
             if conn.sock is None:
                 conn.connect()
-            elif self.receipt_wait and method == "GET" and RECEIPT.fullmatch(target):
+            elif (
+                self.short_get_wait and method == "GET" and SHORT_GET.fullmatch(target)
+            ):
                 with self._available:
-                    self._hot_receipts += 1
-                    receipt = True
+                    self._hot_reads += 1
+                    short_read = True
             # Recheck the original generation after connecting or retiring
             # stale peers, before sending the guest key on any lease.
             if self._closed or self._exited(self.process):
@@ -247,9 +253,9 @@ class GuestPool:
             if complete and _healthy(conn) and self._park(conn, response):
                 conn = None
         finally:
-            if receipt:
+            if short_read:
                 with self._available:
-                    self._hot_receipts -= 1
+                    self._hot_reads -= 1
                     self._available.notify()
             if conn is not None:
                 conn.close()

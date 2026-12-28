@@ -577,7 +577,7 @@ class RelayPool(guest_http.GuestPool):
         )
         self.guest = guest
         if guest.runtime == "kvm":
-            self.receipt_wait = 0.2
+            self.short_get_wait = 0.2
 
     def _request_headers(self, headers):
         if self.guest.runtime == "kvm":

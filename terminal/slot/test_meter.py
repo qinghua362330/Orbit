@@ -64,6 +64,25 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual(report["recent"][0]["input_tokens"], 7)
         self.assertEqual(db.report(A, request_id="missing")["recent"], [])
 
+    def test_long_context_models_keep_their_receipts_and_strict_ids(self):
+        db = self.open_db()
+        for n, model in enumerate(
+            ("opus[1m]", "sonnet[1m]", "claude-opus-5-6[1m]", "deepseek-flash")
+        ):
+            request_id = f"req_{n}"
+            self.assertTrue(record(db, request_id, model=model))
+            (row,) = db.report(A, request_id=request_id)["recent"]
+            self.assertEqual(row["model"], model)
+            self.assertEqual(row["total_tokens"], 45)
+        for model in ("opus[1m][1m]", "haiku[1m]", "opus[extra]", "sk-raw[1m]", None):
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                record(db, "invalid", model=model)
+        with self.assertRaises(ValueError):
+            record(db, "req_[1m]")
+        with self.assertRaises(ValueError):
+            record(db, "invalid", session="id[1m]")
+        self.assertEqual(db.report(A)["totals"]["requests"], 4)
+
     def test_empty_and_zero_input(self):
         db = self.open_db()
         report = db.report(A)
@@ -78,6 +97,39 @@ class TestUsageLedger(unittest.TestCase):
         self.assertIsNone(totals["cache_hit_rate"])
         record(db, "cold", usage=usage(3, 1, 0, 2))
         self.assertEqual(db.report(A)["totals"]["cache_hit_rate"], 0)
+
+    def test_timing_fields_are_nullable_on_upgrade_and_idempotent(self):
+        path = self.temp_path()
+        legacy = self.open_db(path)
+        record(legacy, "old")
+        timing = dict(
+            intake_ms=4,
+            dispatch_ms=5,
+            cli_init_ms=9,
+            message_start_ms=22,
+            first_block_ms=40,
+        )
+        stages = ("history_mode", "first_block_kind", *timing)
+        for name in stages:
+            legacy._db.execute(f"ALTER TABLE usage_log DROP COLUMN {name}")
+        legacy.close()
+        current = self.open_db(path)
+        self.assertTrue(
+            record(
+                current,
+                "new",
+                history_mode="imported",
+                first_block_kind="thinking",
+                timing=timing,
+            )
+        )
+        self.assertFalse(record(current, "new", history_mode="warm", timing={}))
+        rows = {row["request_id"]: row for row in current.report(A)["recent"]}
+        self.assertTrue(all(rows["old"][k] is None for k in stages))
+        self.assertEqual(rows["new"]["history_mode"], "imported")
+        self.assertEqual(rows["new"]["first_block_kind"], "thinking")
+        self.assertEqual({k: rows["new"][k] for k in timing}, timing)
+        self.assertEqual(current.report(B)["recent"], [])
 
     def test_rolling_health_is_independent_of_today_recent_limit_and_other_owners(self):
         db = self.open_db()
@@ -169,6 +221,56 @@ class TestUsageLedger(unittest.TestCase):
         self.assertEqual(db.report(B, session=S2)["totals"]["requests"], 0)
         self.assertNotIn("owner", db.report(A)["recent"][0])
         self.assertNotIn("owner-a", json.dumps(db.report(A)))
+
+    def test_panel_refresh_reuses_only_unchanged_summaries(self):
+        db = self.open_db()
+        now = 2_000_000_000
+        start = now * 1000
+        with patch("meter.time.time", return_value=now) as clock:
+            record(db, "one", first_ms=30)
+            record(db, "other", owner=B, status="error", first_ms=100)
+            with patch.object(db, "_summary", wraps=db._summary) as aggregate:
+                first = db.report(A, 0, since_ms=start, health=True)
+                self.assertEqual(first["health_24h"][-1], [1, 0])
+                self.assertEqual(first["today"], first["totals"])
+                self.assertEqual(aggregate.call_count, 1)
+                first["totals"]["requests"] = -1
+                first["today"]["p50_first_ms"] = -1
+                clock.return_value = now + 86401
+                again = db.report(A, 1, since_ms=start, health=True)
+                self.assertEqual(aggregate.call_count, 1)
+                self.assertEqual(again["totals"]["requests"], 1)
+                self.assertEqual(again["today"]["p50_first_ms"], 30)
+                self.assertEqual(again["health_24h"], [[0, 0]] * 48)
+                self.assertEqual(again["recent"][0]["request_id"], "one")
+            self.assertEqual(db.report(B, 0, since_ms=start)["totals"]["errors"], 1)
+            self.assertEqual(db.report(A, 0, since_ms=start)["totals"]["errors"], 0)
+            self.assertEqual(
+                db.report(A, 0, since_ms=start + 1)["today"]["requests"], 0
+            )
+            record(db, "two", session=S2, first_ms=80, status="tool")
+            combined = db.report(A, 0, since_ms=start + 1)
+            self.assertEqual(combined["totals"]["p50_first_ms"], 55)
+            self.assertEqual(combined["today"]["p50_first_ms"], 80)
+            for selector in ({"request_id": "one"}, {"session": S1}):
+                single = db.report(A, 0, since_ms=start + 1, **selector)
+                self.assertEqual(single["totals"]["requests"], 1)
+                self.assertEqual(single["today"]["requests"], 0)
+
+    def test_panel_refresh_sees_other_connections_committing(self):
+        path = self.temp_path()
+        reader, writer = self.open_db(path), self.open_db(path)
+        record(reader, "first", usage=None, first_ms=None)
+        before = reader.report(A, 0, since_ms=0)
+        self.assertEqual(before["totals"]["requests"], 1)
+        record(writer, "second", first_ms=40)
+        self.assertFalse(record(writer, "second", first_ms=99))
+        after = reader.report(A, 0, since_ms=0)
+        self.assertEqual(after, writer.report(A, 0, since_ms=0))
+        self.assertEqual(after["totals"]["requests"], 2)
+        self.assertEqual(after["totals"]["unknown_usage"], 1)
+        self.assertEqual(after["totals"]["p50_first_ms"], 40)
+        self.assertEqual(after["totals"]["total_tokens"], 45)
 
     def test_local_midnight_and_custom_since_boundary(self):
         db = self.open_db()
@@ -279,6 +381,12 @@ class TestUsageLedger(unittest.TestCase):
             {"route": "/v1/messages?key=fixture"},
             {"model": "sk-test-raw"},
             {"first_ms": float("nan")},
+            {"timing": {"cli_init_ms": float("inf")}},
+            {"timing": {"dispatch_ms": -1}},
+            {"timing": {"first_block_ms": True}},
+            {"timing": {"text": "never persist"}},
+            {"history_mode": "debug details"},
+            {"first_block_kind": "private name"},
         ):
             with self.subTest(metadata=metadata), self.assertRaises(ValueError):
                 record(db, "bad", **metadata)

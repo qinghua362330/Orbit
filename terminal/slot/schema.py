@@ -295,6 +295,48 @@ _THREAD = re.compile(
 )
 
 
+def alma_context(messages):
+    """Bind client-specific reply formatting to a labelled Alma thread.
+
+    Tool replies carry no thread header. Walk back through only complete
+    tool responses to the last ordinary user message. A negative count
+    distinguishes a native handoff, which still needs its pending IDs.
+    """
+    count = None
+    for msg in reversed(messages):
+        if msg["role"] != "user":
+            continue
+        parts = msg["content"]
+        if parts and all(b["type"] == "tool_result" for b in parts):
+            if count is None:
+                count = -1
+            continue
+        if not parts or parts[0]["type"] != "text":
+            return None
+        value = parts[0]["text"]
+        if value.startswith("[Context: <reminder>Authoritative Local DateTime:"):
+            match = _THREAD.search(value)
+            if match and value.find("[Message sent-at: ", match.end()) != -1:
+                return match[1], count or 0
+            return None
+        if not (
+            len(parts) == 1
+            and value.startswith("<tool_response>")
+            and value.endswith("</tool_response>")
+        ):
+            return None
+        n = value.count("<tool_response>")
+        if (
+            not 1 <= n <= 32
+            or n != value.count("</tool_response>")
+            or n != 1 + value.count("</tool_response>\n<tool_response>")
+        ):
+            return None
+        if count is None:
+            count = n
+    return None
+
+
 def _alma_followup(message, results):
     """Extract only the last complete Alma question after a failed handoff.
 
@@ -324,8 +366,10 @@ def _alma_followup(message, results):
         i += 1
         # With memory enabled Alma prepends the context to its memory block
         # instead of the timestamp. The latter then occupies its own block.
-        if "]\n\n## " in context and i < len(parts) and _SENT_AT.fullmatch(
-            parts[i]["text"]
+        if (
+            "]\n\n## " in context
+            and i < len(parts)
+            and _SENT_AT.fullmatch(parts[i]["text"])
         ):
             i += 1
         elif not _SENT_AT.search(context):
@@ -361,6 +405,8 @@ class Request:
         self.affinity = None
         self.import_history = False
         self.echo_prefix = None
+        self.alma = self.echo_binding = self.client_prefix = None
+        self.settled_prefix = None
         self.tool_echo = None
         self.joined_last_user = False
         self.timeout_prompt = None

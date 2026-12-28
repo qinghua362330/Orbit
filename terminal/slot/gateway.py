@@ -35,6 +35,7 @@ from schema import (
     MODELS,
     THOUGHT_BLOCKS,
     Request,
+    alma_context,
     check,
     digest,
     normalize,
@@ -116,6 +117,170 @@ def history_keys(messages, previous="", public=None):
     ):
         return exact, history_key(messages, public or previous, visible=True)
     return exact, None
+
+
+def _echo_binding(req, count):
+    return digest(["alma-v1", req.affinity, req.scope_digest, req.alma[0], count])
+
+
+def _alma_text_calls(text):
+    """Reproduce Alma's JSON-in-text Bash echo, never execute or dispatch it.
+
+    The client serializes each call on its own line and fills one optional
+    flag. Reject other tools, duplicate keys, unsupported inputs, examples
+    in code fences and truncated replies. Preserve every intervening byte.
+    """
+    start, end = "<tool_call>", "</tool_call>"
+    if (
+        not text.endswith(end)
+        or "\x60" in text
+        or not 1 <= text.count(start) <= 32
+        or text.count(start) != text.count(end)
+    ):
+        return None
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_unique_object, parse_constant=_invalid_number
+    )
+    segments = []
+    pos = count = 0
+    while pos < len(text):
+        offset = text.find(start, pos)
+        if offset == -1:
+            return None
+        if offset > pos:
+            segments.append(text[pos:offset])
+        pos = offset + len(start)
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        try:
+            call, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            return None
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        if not (
+            text.startswith(end, pos)
+            and isinstance(call, dict)
+            and call.keys() == {"name", "arguments"}
+            and call["name"] == "Bash"
+        ):
+            return None
+        pos += len(end)
+        args = call["arguments"]
+        if not (
+            isinstance(args, dict)
+            and args.keys() <= {"command", "description", "timeout_ms"}
+            and all(
+                isinstance(args.get(k), str) and args[k]
+                for k in ("command", "description")
+            )
+        ):
+            return None
+        fields = {"command": args["command"], "description": args["description"]}
+        if "timeout_ms" in args:
+            timeout = args["timeout_ms"]
+            if type(timeout) is not int or not 1000 <= timeout <= 600000:
+                return None
+            fields["timeout_ms"] = timeout
+        fields["run_in_background"] = False
+        encoded = json.dumps(
+            {"name": "Bash", "arguments": fields},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if re.search(r"[\ud800-\udfff]", encoded):
+            return None
+        segments.append(start + encoded + end)
+        count += 1
+    # While running, Alma separates text and tool parts with a newline.
+    # On the next user turn it omits whitespace-only parts between calls.
+    text = "\n".join(segments)
+    settled = "\n".join(p for p in segments if p.strip())
+    return text, count, settled
+
+
+def _alma_render(text):
+    # Only a single complete trailing notification is display metadata.
+    # In particular, do not trim even one whitespace character from prose.
+    start, end = "<alma_notification>", "</alma_notification>"
+    if start not in text and end not in text:
+        return _alma_text_calls(text)
+    body, _, suffix = text.partition(start)
+    if (
+        not body.strip()
+        or body.endswith("\x60")
+        or not suffix.endswith(end)
+        or "<tool_call>" in body
+        or end in body
+    ):
+        return None
+    note = suffix[: -len(end)]
+    if (
+        not note.strip()
+        or "<" in note
+        or ">" in note
+        or len(note) > 1000
+        or len(note.encode("utf-16-le")) > 2000
+    ):
+        return None
+    return body, 0, body
+
+
+def _advance(history, previous, *, signed=True):
+    """Roll full, visible and latest-signature views without trusting input."""
+    head, public, last = previous
+    exact, visible = history_keys(history, head, public)
+    latest = None
+    if signed and public:
+        if any(b["type"] in THOUGHT_BLOCKS for b in history[-1]["content"]):
+            latest = history_key(history, public)
+        elif last:
+            latest = history_key(history, last)
+    return exact, visible, latest
+
+
+def _alma_echoes(req, history, previous, pending):
+    """Keep the rendered chain separate from the original CLI reply chain."""
+    if not req.alma:
+        return (), None
+    blocks = history[-1]["content"]
+    rendered = None
+    if (
+        not pending
+        and blocks
+        and blocks[-1]["type"] == "text"
+        and all(b["type"] in THOUGHT_BLOCKS for b in blocks[:-1])
+    ):
+        rendered = _alma_render(blocks[-1]["text"])
+    if not rendered and not req.client_prefix:
+        return (), None
+
+    def display(text):
+        reply = [*blocks[:-1], {**blocks[-1], "text": text}]
+        return [history[0], {"role": "assistant", "content": reply}]
+
+    count = -1 if pending else 0
+    current = settled = history
+    if rendered:
+        text, count, stored = rendered
+        current = display(text)
+        settled = current if stored == text else display(stored)
+    base = req.client_prefix or previous
+    heads = _advance(current, base)
+    binding = _echo_binding(req, count)
+    keys = set(heads) - {None}
+    rows = [(binding, key, *heads, 0) for key in keys]
+    # A bounded second chain covers the whole tool step. Do not enumerate
+    # arbitrary combinations of edited whitespace or missing messages.
+    prior = req.settled_prefix if req.alma[1] > 0 else None
+    if not pending and (prior or settled is not current):
+        final = _advance(settled, prior or base)
+        rows.extend((binding, key, *final, 1) for key in set(final) - keys - {None})
+    handoff = None
+    if pending:
+        original = tool_echo(history, req.tools, *base[:2])
+        handoff = (binding, original or (heads, set()))
+    return rows, handoff
 
 
 # Alma 0.4.3048 fills these optional flags without publishing their defaults.
@@ -236,7 +401,7 @@ def tool_echo(messages, tools, previous="", public=None):
     return keys, explicit
 
 
-def matches_tool_echo(slot, owner, req):
+def matches_tool_echo(slot, owner, req, *, client=False):
     """The alternate digest is usable only by the original waiting process."""
     if not (
         req.tool_echo
@@ -251,7 +416,15 @@ def matches_tool_echo(slot, owner, req):
     ):
         return False
     keys, supplied = req.tool_echo
-    original, sent = slot.pending_echo or ((slot.prefix, slot.visible_prefix), set())
+    if client:
+        if not slot.pending_client or slot.pending_client[0] != req.echo_binding:
+            return False
+        original, sent = slot.pending_client[1]
+    else:
+        original, sent = slot.pending_echo or (
+            (slot.prefix, slot.visible_prefix),
+            set(),
+        )
     # Compare only the exact incoming digest. Stripping incoming thinking
     # would also accept an altered signature. Never drop an explicit value.
     if sent == supplied:
@@ -395,6 +568,7 @@ class Gateway(ThreadingHTTPServer):
                         s.id
                         for s in self.saved.values()
                         if matches_tool_echo(s, owner, req)
+                        or matches_tool_echo(s, owner, req, client=True)
                     ]
                     if len(matches) == 1:
                         identity = matches[0]
@@ -410,7 +584,8 @@ class Gateway(ThreadingHTTPServer):
                     and (
                         s.response_id == req.previous_id
                         if req.previous_id
-                        else prefix in (s.prefix, s.visible_prefix)
+                        else prefix
+                        in (s.prefix, s.visible_prefix, s.latest_signed_prefix)
                     )
                 ]
                 if len(matches) > 1:
@@ -469,23 +644,33 @@ class Gateway(ThreadingHTTPServer):
         if prev:
             head, profile, path = prev.prefix, prev.profile, prev.path
             visible = prev.visible_prefix
+            latest_signed = prev.latest_signed_prefix
             row = None
         elif self.archive:
             row = self.archive.lookup(owner, identity)
             head, profile, path = row["prefix"], row["profile"], row["route"]
             visible = row["visible_prefix"]
+            latest_signed = row["latest_signed_prefix"]
         else:
             raise Failure(409, "Session expired, busy or unknown")
         # The CLI receives only the newest input. A matching ID alone must
         # never import missing messages, change tools or switch protocols.
         if head and (profile != req.profile or path != req.path):
             raise Failure(409, "History or settings do not match this session")
-        if prefix and prefix not in (head, visible):
-            if not prev or not matches_tool_echo(prev, owner, req):
+        if prefix and prefix not in (head, visible, latest_signed):
+            if req.echo_binding:
+                req.client_prefix, req.settled_prefix = self.archive.echo_view(
+                    identity, req.echo_binding, prefix
+                )
+            if req.client_prefix:
+                return prev, row
+            if prev and matches_tool_echo(prev, owner, req, client=True):
+                req.client_prefix = (prefix, public, None)
+            elif prev and matches_tool_echo(prev, owner, req):
+                # Only a verified schema default can amend a native handoff.
+                req.echo_prefix = (prefix, public, None)
+            else:
                 raise Failure(409, "History or settings do not match this session")
-            # Future client histories include the applied defaults. Adopt
-            # that prefix only when the handoff commits successfully.
-            req.echo_prefix = (prefix, public)
         return prev, row
 
     def claim(
@@ -518,6 +703,19 @@ class Gateway(ThreadingHTTPServer):
         req.import_history = False
         prefix, public = history_keys(req.messages[:-1])
         req.echo_prefix = req.tool_echo = None
+        req.alma = req.echo_binding = req.client_prefix = None
+        req.settled_prefix = None
+        if (
+            req.affinity
+            and not identity
+            and not preparing
+            and self.mode == "live"
+            and self.archive
+            and req.path == "/v1/messages"
+        ):
+            req.alma = alma_context(req.messages)
+            if req.alma and prefix:
+                req.echo_binding = _echo_binding(req, req.alma[1])
         if (
             req.results
             and prefix
@@ -611,7 +809,11 @@ class Gateway(ThreadingHTTPServer):
                 slot.standby = standby
                 slot.login_epoch = self.login_epoch
             slot.started = now
+            slot.timing = {}
+            slot.history_mode = None
+            slot.first_block_kind = None
             slot.pending_echo = None
+            slot.pending_client = None
             if not slot.prefix:
                 slot.affinity = req.affinity
             slot.scope_digest = req.scope_digest
@@ -642,7 +844,15 @@ class Gateway(ThreadingHTTPServer):
                         self.archive.write(slot, "running", timeout_source=expired)
                     else:
                         phase = "delivering" if delivery else "running"
-                        self.archive.write(slot, phase)
+                        # Reserve every accepted client presentation against
+                        # retries, even when the original response was echoed.
+                        alternatives = ()
+                        if latest and slot.version:
+                            alternatives = tuple(
+                                input_digest(req, view, latest)
+                                for view in self.archive.echo_inputs(slot.id)
+                            )
+                        self.archive.write(slot, phase, alternates=alternatives)
                 except BaseException:
                     self._retire(slot)
                     raise
@@ -670,11 +880,20 @@ class Gateway(ThreadingHTTPServer):
                 # A refusal, a stop before the first token or a hosted-tool
                 # response can lack public text. Keep the explicit continuation ID.
                 history.append({"role": "assistant", "content": []})
-            previous = req.echo_prefix or (slot.prefix, slot.visible_prefix)
-            next_prefix, next_public = history_keys(history, *previous)
+            previous = req.echo_prefix or (
+                slot.prefix,
+                slot.visible_prefix,
+                slot.latest_signed_prefix,
+            )
+            next_prefix, next_public, latest_signed = _advance(
+                history,
+                previous,
+                signed=not slot.pending and req.path == "/v1/messages",
+            )
             echo = None
             if slot.pending and self.mode == "live" and req.path == "/v1/messages":
-                echo = tool_echo(history, req.tools, *previous)
+                echo = tool_echo(history, req.tools, *previous[:2])
+            echoes, handoff = _alma_echoes(req, history, previous, slot.pending)
         with self.lock:
             if self.closing:
                 raise Failure(503, "Stopping")
@@ -683,13 +902,15 @@ class Gateway(ThreadingHTTPServer):
                     slot.resume_count += 1
                 slot.prefix = next_prefix
                 slot.visible_prefix = next_public
+                slot.latest_signed_prefix = latest_signed
                 slot.pending_echo = echo
+                slot.pending_client = handoff
                 slot.response_id = req.response_id
                 slot.turns += 1
                 slot.last_use = int(time.time() * 1000)
                 if self.archive:
                     self.archive.write(
-                        slot, "waiting_tool" if slot.pending else "ready"
+                        slot, "waiting_tool" if slot.pending else "ready", echoes=echoes
                     )
             self.running.discard(slot)
             if slot.login_epoch != self.login_epoch:
@@ -724,6 +945,9 @@ class Gateway(ThreadingHTTPServer):
                 first_ms=slot.first_ms,
                 elapsed_ms=slot.elapsed_ms,
                 reused=slot.reused,
+                history_mode=slot.history_mode,
+                first_block_kind=slot.first_block_kind,
+                timing=slot.timing,
             )
         except Exception:  # noqa: BLE001 - never repeat inference to repair accounting
             # A statistics failure must never cause a second paid inference.
@@ -889,28 +1113,26 @@ class Gateway(ThreadingHTTPServer):
                     s.deadline = now
                     self.refresh_after = now + 60
                 continue
+            count = warm.get(s.owner, 0)
             if (
                 s.owner == self.resident
-                and not warm.get(s.owner)
+                and (count == 0 or (count < 2 and s.prefix))
+                and sum(warm.values()) < 4
                 and s.deadline > now
                 and s.terminal.process.poll() is None
             ):
-                # Preserve the newest managed worker for its session lifetime.
-                # Only a blank, unclaimed terminal may wait indefinitely.
-                s.warm_until = now + 120
+                # Keep both sides of an alternating conversation hot within
+                # the existing two-worker limit. Never extend a chat's lease.
                 if s.auto_claim and not s.prefix:
                     s.deadline = now + 1800
-            if (
-                s.warm_until <= now
-                or warm.get(s.owner, 0) >= 2
-                or sum(warm.values()) >= 4
-            ):
+                s.warm_until = min(now + 120, s.deadline)
+            if s.warm_until <= now or count >= 2 or sum(warm.values()) >= 4:
                 if self.archive and s.version:
                     self._retire(s)
                 else:
                     s.cooling = self.reaper.submit(s.end_process)
             else:
-                warm[s.owner] = warm.get(s.owner, 0) + 1
+                warm[s.owner] = count + 1
 
     def drop(self, slot):
         with self.lock:
@@ -1460,6 +1682,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(e.code, str(e))
 
     def do_POST(self):
+        received = time.monotonic()
         slot = None
         request_id = "req_" + secrets.token_hex(16)
         recorded = False
@@ -1549,10 +1772,22 @@ class Handler(BaseHTTPRequestHandler):
                     if req.stream:
                         held.append(evt)
                     return
+                # A committed stream can be draining concurrently with the
+                # next turn on this slot. Never overwrite that turn's timer.
                 if (
-                    evt["type"] == "content_block_delta"
-                    and evt["delta"].get("text")
+                    not committed
                     and current.first_ms is None
+                    and (
+                        (
+                            evt["type"] == "content_block_delta"
+                            and evt["delta"].get("text")
+                        )
+                        or (
+                            evt["type"] == "content_block_start"
+                            and evt["content_block"]["type"] == "text"
+                            and evt["content_block"].get("text")
+                        )
+                    )
                 ):
                     current.first_ms = round(
                         (time.monotonic() - current.started) * 1000, 2
@@ -1568,6 +1803,7 @@ class Handler(BaseHTTPRequestHandler):
             slot = current = self.server.claim(
                 owner, req, identity, request_id=request_id
             )
+            slot.timing["intake_ms"] = round((slot.started - received) * 1000, 2)
             self.session_id = slot.id
             self.request_id = request_id
             if not req.live_results:
@@ -1587,6 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.history_mode = "resumed"
             else:
                 self.history_mode = "new"
+            slot.history_mode = self.history_mode
             msg = slot.turn(req, emit)
             self.server.record(slot, request_id, "tool" if slot.pending else "ok")
             recorded = True

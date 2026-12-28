@@ -23,7 +23,21 @@ _TOKEN_FIELDS = (
     "cache_creation_input_tokens",
 )
 _ROUTES = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
+# The standalone host can read the ledger without the guest's schema stack.
+_MODEL = re.compile(
+    r"(?:haiku|deepseek-flash|(?:opus|sonnet|claude-[\w.-]{1,96})(?:\[1m\])?)",
+    re.ASCII,
+)
 _STATUSES = ("ok", "tool", "error", "cancelled")
+_HISTORY_MODES = ("new", "warm", "resumed", "imported", "tool")
+_BLOCK_KINDS = ("thinking", "text", "tool", "other")
+_TIMINGS = (
+    "intake_ms",
+    "dispatch_ms",
+    "cli_init_ms",
+    "message_start_ms",
+    "first_block_ms",
+)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_log (
     owner BLOB NOT NULL,
@@ -44,7 +58,16 @@ CREATE TABLE IF NOT EXISTS usage_log (
 );
 CREATE INDEX IF NOT EXISTS usage_by_owner ON usage_log(owner, created_ms);
 CREATE INDEX IF NOT EXISTS usage_by_session ON usage_log(owner, session, created_ms);
+-- Cover the lifetime counters and read both middle observations in order.
+-- NULL last keeps unmeasured requests in the totals. The distinct sort key
+-- also prevents a scoped ORDER BY first_ms (even in an older reader) from
+-- scanning an owner's full history instead of using its session/date index.
+CREATE INDEX IF NOT EXISTS usage_by_latency ON usage_log(
+    owner, first_ms IS NULL, first_ms, status, reused, input_tokens, output_tokens,
+    cache_read_input_tokens, cache_creation_input_tokens
+);
 """
+_OWNER_SCOPE = "owner = ?"
 # Adding a NULL counter makes a row ineligible for *both* sides of the ratio.
 _SUMMARY = """
 SELECT COUNT(*) AS requests,
@@ -69,7 +92,8 @@ FROM (
 _RECENT = """
 SELECT request_id, created_ms, session, model, route, status, reused, first_ms,
        elapsed_ms, input_tokens, output_tokens, cache_read_input_tokens,
-       cache_creation_input_tokens
+       cache_creation_input_tokens, history_mode, first_block_kind,
+       intake_ms, dispatch_ms, cli_init_ms, message_start_ms, first_block_ms
 FROM usage_log WHERE {scope} ORDER BY created_ms DESC, rowid DESC LIMIT ?
 """
 
@@ -180,9 +204,19 @@ class UsageLedger:
 
     def __init__(self, path=None):
         self._lock = threading.Lock()
+        self._summary_cache = None
         self._db = private_connection(path)
         try:
             self._db.executescript(_SCHEMA)
+            # Receipts from an older guest have no stage measurements. Keep
+            # those NULL, also when an older binary writes after a rollback.
+            self._db.execute("BEGIN IMMEDIATE")
+            columns = {r[1] for r in self._db.execute("PRAGMA table_info(usage_log)")}
+            for name in ("history_mode", "first_block_kind", *_TIMINGS):
+                if name not in columns:
+                    kind = "REAL" if name in _TIMINGS else "TEXT"
+                    self._db.execute(f"ALTER TABLE usage_log ADD COLUMN {name} {kind}")
+            self._db.commit()
         except BaseException:
             self._db.close()
             raise
@@ -200,10 +234,25 @@ class UsageLedger:
         elapsed_ms,
         reused,
         status,
+        history_mode=None,
+        first_block_kind=None,
+        timing=None,
     ):
         """Return True for a new record and False for an idempotent replay."""
         if route not in _ROUTES or status not in _STATUSES:
             raise ValueError("Invalid usage route or status")
+        # Model IDs can include a validated context modifier such as [1m].
+        # Do not loosen the grammar for request IDs or session tags.
+        if not isinstance(model, str) or not _MODEL.fullmatch(model):
+            raise ValueError("Invalid usage model")
+        if history_mode is not None and history_mode not in _HISTORY_MODES:
+            raise ValueError("Invalid history mode")
+        if first_block_kind is not None and first_block_kind not in _BLOCK_KINDS:
+            raise ValueError("Invalid block kind")
+        if timing is None:
+            timing = {}
+        if not isinstance(timing, dict) or timing.keys() - set(_TIMINGS):
+            raise ValueError("Invalid timing metadata")
         if usage is not None and not isinstance(usage, dict):
             raise ValueError("Expected usage object or None")
         # Do not serialize usage wholesale. It can contain arbitrary provider data.
@@ -216,21 +265,27 @@ class UsageLedger:
             _tag(request_id),
             int(time.time() * 1000),
             _tag(session) if session is not None else None,
-            _tag(model),
+            model,
             route,
             status,
             int(bool(reused)),
             _ms(first_ms),
             _ms(elapsed_ms),
             *counters,
+            history_mode,
+            first_block_kind,
+            *(_ms(timing.get(k)) for k in _TIMINGS),
         )
         with self._lock:
             cursor = self._db.execute(
                 """INSERT INTO usage_log
                    (owner, request_id, created_ms, session, model, route, status,
                     reused, first_ms, elapsed_ms, input_tokens, output_tokens,
-                    cache_read_input_tokens, cache_creation_input_tokens)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cache_read_input_tokens, cache_creation_input_tokens,
+                    history_mode, first_block_kind, intake_ms, dispatch_ms,
+                    cli_init_ms, message_start_ms, first_block_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(owner, request_id) DO NOTHING""",
                 fields,
             )
@@ -245,13 +300,48 @@ class UsageLedger:
         result["p50_first_ms"] = None
         if count:
             # Averages both middle observations for even sample sizes.
+            # COUNT(first_ms) excludes NULL so both offsets land before the
+            # unmeasured tail in the owner index. Filtered sets sort separately.
+            order = (
+                "ORDER BY first_ms IS NULL, first_ms"
+                if scope == _OWNER_SCOPE
+                else "AND first_ms IS NOT NULL ORDER BY first_ms"
+            )
             result["p50_first_ms"] = self._db.execute(
                 f"""SELECT AVG(first_ms) FROM (
-                    SELECT first_ms FROM usage_log WHERE {scope}
-                    AND first_ms IS NOT NULL ORDER BY first_ms LIMIT ? OFFSET ?)""",
+                    SELECT first_ms FROM usage_log WHERE {scope} {order}
+                    LIMIT ? OFFSET ?)""",
                 (*params, 2 - count % 2, (count - 1) // 2),
             ).fetchone()[0]
         return result
+
+    def _summaries(self, scope, params, start):
+        # Only unfiltered owner totals repeat on each panel refresh. Keep one
+        # pair of scalar summaries, never receipts or rolling health buckets.
+        stamp = None
+        if scope == _OWNER_SCOPE:
+            # Read inside the report transaction. data_version detects other
+            # writers (including an older guest), total_changes our own writes.
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
+            stamp = (params[0], start, version, self._db.total_changes)
+            if self._summary_cache and self._summary_cache[0] == stamp:
+                _, totals, today = self._summary_cache
+                return totals.copy(), today.copy()
+
+        totals = self._summary(scope, params)
+        if (
+            stamp
+            and not self._db.execute(
+                "SELECT 1 FROM usage_log WHERE owner = ? AND created_ms < ? LIMIT 1",
+                (params[0], start),
+            ).fetchone()
+        ):
+            today = totals.copy()
+        else:
+            today = self._summary(scope + " AND created_ms >= ?", [*params, start])
+        if stamp:
+            self._summary_cache = stamp, totals.copy(), today.copy()
+        return totals, today
 
     def _health(self, scope, params):
         # Match the panel's rolling 24-hour timeline. A tool handoff is a
@@ -285,7 +375,7 @@ class UsageLedger:
         if type(limit) is not int or not 0 <= limit <= 1000:
             raise ValueError("Expected a limit between 0 and 1000")
         start = _midnight() if since_ms is None else _ms(since_ms)
-        scope = "owner = ?"
+        scope = _OWNER_SCOPE
         params = [_owner(owner)]
         if request_id is not None:
             scope += " AND request_id = ?"
@@ -298,11 +388,10 @@ class UsageLedger:
             # in other processes sharing the same database.
             self._db.execute("BEGIN")
             try:
+                totals, today = self._summaries(scope, params, start)
                 result = {
-                    "totals": self._summary(scope, params),
-                    "today": self._summary(
-                        scope + " AND created_ms >= ?", [*params, start]
-                    ),
+                    "totals": totals,
+                    "today": today,
                     "recent": [
                         _detail(row)
                         for row in self._db.execute(
