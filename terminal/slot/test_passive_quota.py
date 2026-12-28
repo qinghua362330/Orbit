@@ -272,6 +272,7 @@ class PassiveQuotaTests(SyntheticProfile):
         with os.fdopen(read_fd, "rb") as reader:
             slot = SimpleNamespace(
                 deadline=40,
+                waiting_result=None,
                 discard_cli=False,
                 config_request=None,
                 warming=False,

@@ -691,6 +691,10 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type": "application/json",
             **selector,
         }
+        if self.command == "POST" and path == "/v1/responses":
+            # This is a private formatting preference. Do not copy arbitrary
+            # client headers or change the validated request sent to the CLI.
+            headers["X-Orbit-Responses"] = "vm2api"
         if policy:
             headers["X-Orbit-Admission"] = policy[0]
         target = path + ("?" + query if query else "")

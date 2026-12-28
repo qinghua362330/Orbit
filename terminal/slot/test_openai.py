@@ -481,7 +481,7 @@ class ExtendedProtocolTests(unittest.TestCase):
                     adapted = Adapter(RESPONSES, {**body, "input": history})
                     request = MessagesRequest(adapted.body)
                     self.assertEqual(request.messages[1]["content"], calls)
-                    self.assertEqual(set(request.results), {"toolu_1", "toolu_2"})
+                    self.assertEqual(list(request.results), ["toolu_2", "toolu_1"])
                     self.assertFalse(request.joined_last_user)
 
     def test_tool_batch_preserves_user_and_developer_text_outside_results(self):
@@ -1004,6 +1004,41 @@ class ExtendedProtocolTests(unittest.TestCase):
             options = json.loads(native.extra)
             self.assertEqual(options["tool_choice"]["name"], "mcp__slot__" + name)
             self.assertEqual(options["tools"][0]["name"], "mcp__slot__" + name)
+
+    def test_compact_responses_keep_the_active_tool_contract_in_json_and_sse(self):
+        body = {"input": "hi", "tools": TOOLS_RESPONSES, "tool_choice": "required"}
+        block = {
+            "type": "tool_use",
+            "name": "get_order",
+            "id": "toolu_test",
+            "input": {"id": "42"},
+        }
+        for stream in (False, True):
+            options = {**body, "stream": stream}
+            original = Adapter(RESPONSES, options)
+            compact = Adapter(RESPONSES, options, echo_catalog=False)
+            self.assertEqual(compact.body, original.body)
+            self.assertEqual(compact.declared_tools, original.declared_tools)
+            if stream:
+                frames = [
+                    d
+                    for event in _events([block], "tool_use")
+                    for _, d in compact.events(event)
+                ]
+                replies = [d["response"] for d in frames if "response" in d]
+                self.assertGreaterEqual(len(replies), 2)
+            else:
+                replies = [
+                    compact.response({"content": [block], "stop_reason": "tool_use"})
+                ]
+            for reply in replies:
+                self.assertNotIn("tools", reply)
+                self.assertNotIn("tool_choice", reply)
+            (call,) = replies[-1]["output"]
+            self.assertEqual(
+                (call["call_id"], call["name"]), ("toolu_test", "get_order")
+            )
+            self.assertEqual(json.loads(call["arguments"]), {"id": "42"})
 
     def test_choice_aliases_echo_in_responses_format(self):
         fn = {"type": "function", "name": "get_order"}

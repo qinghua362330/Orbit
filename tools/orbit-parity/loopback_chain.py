@@ -258,6 +258,7 @@ def exercise(call):
     original = call(
         "/responses", {"model": "sonnet", "tools": [tool], "input": "lookup order 42"}
     )
+    assert "tools" not in original and "tool_choice" not in original
     (invocation,) = original["output"]
     assert invocation["name"] == TOOL["name"]
     delta = {

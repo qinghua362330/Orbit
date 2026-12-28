@@ -1,6 +1,7 @@
 """本机集成测试：真实 Claude Code CLI + 模拟上游，不需要真实凭据。"""
 
 import json
+import os
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -244,13 +245,20 @@ class ToolStopTests(unittest.TestCase):
 
     def test_serial_mcp_callbacks_are_still_checked_on_delivery(self):
         a, b = self.receipt("a", "1"), self.receipt("b", "2")
-        self.slot.folder.glob.side_effect = [[a], [b]]
+        # The serial callback becomes visible only after the first reply.
+        arrived = [a]
+        self.slot.folder.glob.side_effect = lambda _: tuple(arrived)
+        a.rename.side_effect = lambda _: arrived.remove(a)
+        b.rename.side_effect = lambda _: arrived.remove(b)
         msg = self.turn(
             "tool_use", self.draft('{"id":"1"}', "a"), self.draft('{"id":"2"}', "b")
         )
         first, second = msg["content"]
         results = {second["id"]: "two", first["id"]: "one"}
         with patch("runtime.publish") as send:
+            send.side_effect = (
+                lambda _, value: arrived.append(b) if value == "one" else None
+            )
             with self.assertRaises(Failure) as partial:
                 self.slot.deliver({first["id"]: "one"})
             self.assertEqual(partial.exception.code, 409)
@@ -264,6 +272,162 @@ class ToolStopTests(unittest.TestCase):
             )
         self.assertFalse(self.slot.pending)
         self.assertFalse(self.slot.outstanding)
+
+    def test_parallel_receipts_follow_results_even_if_arrival_order_differs(self):
+        for initial in (("a", "b"), ("b", "a")):
+            with self.subTest(initial=initial):
+                paths = {k: self.receipt(k, v) for k, v in (("a", "1"), ("b", "2"))}
+                self.slot.folder.glob.return_value = [paths[k] for k in initial]
+                msg = self.turn(
+                    "tool_use",
+                    self.draft('{"id":"1"}', "a"),
+                    self.draft('{"id":"2"}', "b"),
+                )
+                first, second = [b["id"] for b in msg["content"]]
+                self.assertEqual(list(self.slot.pending), [first, second])
+                results = {
+                    second: {"isError": True, "content": ["2"]},
+                    first: {"content": ["1"]},
+                }
+                sent = []
+
+                def record(path, answer):
+                    sent.append((path, answer))
+
+                def confirmed():
+                    self.assertEqual(self.slot.waiting_result[0], "b")
+                    self.assertEqual(len(sent), 1)
+                    yield {"type": "receipt_seen"}
+
+                self.slot.events = confirmed()
+                with patch("runtime.publish", side_effect=record):
+                    self.slot.deliver(results)
+                    with self.assertRaises(Failure):
+                        self.slot.deliver(results)
+                self.assertEqual(list(results), [second, first])
+                self.assertEqual(
+                    sent,
+                    [
+                        (paths["b"].with_suffix(".reply"), results[second]),
+                        (paths["a"].with_suffix(".reply"), results[first]),
+                    ],
+                )
+                self.assertIsNone(self.slot.waiting_result)
+                self.assertFalse(self.slot.readers)
+                self.assertFalse(self.slot.pending)
+
+    def test_new_callbacks_extend_the_grace_for_a_slow_sibling_without_blocking_serial_calls(
+        self,
+    ):
+        a, b, c = [self.receipt(key, key) for key in "abc"]
+        self.slot.folder.glob.side_effect = [[a], [b], [], [c]]
+        msg = self.turn(
+            "tool_use", *(self.draft(json.dumps({"id": key}), key) for key in "abc")
+        )
+        results = {m["id"]: m["input"] for m in reversed(msg["content"])}
+        self.slot.events = iter([{"type": "receipt_seen"}, {"type": "receipt_seen"}])
+        clock = [0.0]
+
+        def delay(_):
+            clock[0] += 0.025
+
+        with (
+            patch("runtime.publish") as send,
+            patch("runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("runtime.time.sleep", side_effect=delay),
+        ):
+            self.slot.deliver(results)
+            self.assertEqual(
+                [c.args[1]["id"] for c in send.call_args_list], list("cba")
+            )
+        self.assertFalse(self.slot.outstanding)
+        self.assertEqual(self.slot.folder.glob.call_count, 4)
+
+    def test_batch_confirmation_is_top_level_and_bound_to_private_id_and_session(self):
+        acknowledgement = {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "internal"}],
+            },
+            "session_id": self.slot.id,
+            "parent_tool_use_id": None,
+        }
+        self.assertTrue(self.slot._confirmed_result(acknowledgement, "internal"))
+        self.assertFalse(self.slot._confirmed_result(acknowledgement, "stale"))
+        for override in (
+            {"session_id": None},
+            {"parent_tool_use_id": "nested"},
+            {"type": "assistant"},
+            {"session_id": "other"},
+            {"message": {"role": "user", "content": "internal"}},
+            {"message": dict(acknowledgement["message"], role="assistant")},
+            {
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "tool_use_id": "internal"}],
+                }
+            },
+        ):
+            self.assertFalse(
+                self.slot._confirmed_result({**acknowledgement, **override}, "internal")
+            )
+
+    def test_timeout_preserves_a_partial_cli_frame_and_never_uses_a_second_reader(self):
+        readfd, writefd = os.pipe()
+        self.addCleanup(os.close, readfd)
+        self.addCleanup(os.close, writefd)
+        with os.fdopen(readfd, "rb", closefd=False) as stream:
+            frames = self.slot.events = self.slot.read_cli(Mock(stdout=stream))
+            self.addCleanup(frames.close)
+            os.write(writefd, b'{"type":"stream_')
+            self.assertFalse(self.slot._confirm_result("a", time.monotonic() + 0.04))
+            self.assertIsNone(self.slot.waiting_result)
+            os.write(writefd, b'event","event":{"type":"message_start"}}\n')
+            self.slot.deadline = time.monotonic() + 1
+            self.assertEqual(next(frames), {"type": "message_start"})
+
+    def test_readers_reject_json_boolean_for_number_before_accepting_any_callback(self):
+        for actual in (True, {"n": [True]}):
+            wanted = 1 if actual is True else {"n": [1]}
+            callback = self.receipt("a", actual)
+            self.slot.folder.glob.return_value = [callback]
+            with self.assertRaisesRegex(Failure, "MCP arguments changed"):
+                self.turn("tool_use", self.draft(json.dumps({"id": wanted}), "a"))
+            callback.rename.assert_not_called()
+
+    def test_late_callback_cannot_redirect_a_waiting_reply(self):
+        for b in (self.receipt("a", "1"), self.receipt("b", "tampered")):
+            a = self.receipt("a", "1")
+            self.slot.folder.glob.side_effect = [[a], [b]]
+            msg = self.turn(
+                "tool_use", self.draft('{"id":"1"}', "a"), self.draft('{"id":"2"}', "b")
+            )
+            results = {v["id"]: v["input"] for v in msg["content"]}
+            with patch("runtime.publish") as send:
+                with self.assertRaises(Failure):
+                    self.slot.deliver(results)
+                send.assert_not_called()
+                self.assertFalse(self.slot.pending)
+                self.assertTrue(self.slot.discard_cli)
+                self.assertEqual(self.slot.interruption, "tool_interrupted")
+                with self.assertRaises(Failure):
+                    self.slot.deliver(results)
+                send.assert_not_called()
+
+    def test_missing_receipt_signal_uses_one_timeout_for_the_entire_batch(self):
+        self.slot.folder.glob.return_value = [self.receipt(x, x) for x in "abc"]
+        msg = self.turn(
+            "tool_use", *(self.draft(json.dumps({"id": x}), x) for x in "abc")
+        )
+        results = {m["id"]: m["input"] for m in reversed(msg["content"])}
+        self.slot.events = iter([{"type": "receipt_timeout"}])
+        with patch("runtime.publish") as send:
+            self.slot.deliver(results)
+            self.assertEqual(
+                [x.args[1] for x in send.call_args_list], list(results.values())
+            )
+        self.assertIsNone(self.slot.waiting_result)
 
     def test_argument_fragments_follow_confirmation_and_cannot_reveal_discarded_fields(
         self,

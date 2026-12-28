@@ -776,6 +776,8 @@ class InstalledCLI(unittest.TestCase):
                 self.assertEqual(sent["name"], raw["name"])
                 self.assertEqual(sent["input_schema"]["type"], "object")
                 self.assertNotIn("type", sent)
+                self.assertNotIn("readOnlyHint", json.dumps(sent))
+                self.assertNotIn("readOnlyHint", json.dumps(result))
                 (call,) = result["content"]
                 self.assertEqual((call["input"], call["name"]), (args, name))
                 self.assertNotEqual(call["id"], raw["id"])
@@ -1092,6 +1094,7 @@ class InstalledCLI(unittest.TestCase):
             first = {"messages": [user(prompt)]} if chat else {"input": prompt}
             base = {"model": "sonnet", "tools": tools}
             sid, start = self.call({**base, **first, "tool_choice": choice}, path)
+            self.assertNotIn("readOnlyHint", json.dumps([start, self.sent()["tools"]]))
             self.assertEqual(
                 [t["name"] for t in self.sent()["tools"]], ["mcp__slot__lookup"]
             )
@@ -1119,6 +1122,7 @@ class InstalledCLI(unittest.TestCase):
                     ],
                 }
             actual, final = self.call({**base, **follow, "tool_choice": "auto"}, path)
+            self.assertNotIn("readOnlyHint", json.dumps([final, self.sent()["tools"]]))
             self.assertEqual(sid, actual)
             self.assertIn("result: delivered", json.dumps(final))
             self.assertEqual(

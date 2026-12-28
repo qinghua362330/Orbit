@@ -22,7 +22,7 @@ work="$(mktemp -d)"
 python3 -IB tools/orbit-parity/verify.py --upstream "$UPSTREAM" --out "$work/result"
 ```
 
-`--out` 必须是工作树之外尚不存在的目录。仅检查基线导出和测试代码可加 `--prepare-only`，此时不会生成通过标记。若环境已有 `CARGO_TARGET_DIR`，本分支的网关测试会复用它，上游编译仍在本次结果目录内。
+`--out` 必须是工作树之外尚不存在的目录。仅检查基线导出和测试代码可加 `--prepare-only`，此时不会生成通过标记。若环境已有 `CARGO_TARGET_DIR`，本分支的网关测试会复用它。上游默认在本次结果目录内编译。多次运行可以用 `--upstream-target` 指向受信任的原版专用 Cargo 缓存，须在两个工作树外，且与 Orbit 的构建目录分开。
 
 | 产物 | 如何判断 |
 | --- | --- |
@@ -138,7 +138,7 @@ python3 -IB tools/orbit-parity/wire_chain.py "$work/wire.json"
 
 - 每条路径发 96 次请求，覆盖 `/v1` 及短路径、Messages、Chat、Responses、旧式补全、JSON、SSE、用量开关、单工具和顺序或倒序交回的双工具。每个请求必须恰有一次合成模型调用。每条路径核验 60 份工具结果与调用的对应关系。
 - 对普通网关记录新池从创建到首次可列模型的时间。上游公开版只在模型列表返回 `pool_forbidden` 时允许等至多 5 秒，记录失败次数。Orbit 必须第一次即可读取。三条路径均不重试推理。
-- 比较时对时间和动态 ID 做归一化，仍检查 ID 引用关系。原生 Responses 若附带调用方工具和选择配置，先逐项核对声明，把核对数量保留在 `catalog_fields`。该项不参与其余报文字段的摘要比较。
+- 比较时对时间和动态 ID 做归一化，仍检查 ID 引用关系。原生 Responses 若附带调用方工具和选择配置，先逐项核对声明，把核对数量保留在 `catalog_fields`。所有响应字段都参与摘要比较，包括工具目录。只规范时间戳与生成的标识引用。
 - `differences` 非空时脚本写完报告后以非零状态退出。`matches_separate_forward_run` 仅标出倒序回填与另一组顺序回填完全相符的情形，方便定位官方 CLI 的重排。这些行仍是差异项。`verified_tool_results` 计的是配对正确的结果数量。不要把 HTTP 200、工具配对正确和整条响应一致混在一起。
 
 ## 9. 新建池、面板登录和并发修改

@@ -491,7 +491,7 @@ class ReorderedTools(OfflineHistoryCase):
                 req = self.request(history, mode)
                 sid = slot.id if mode == "explicit" else None
                 self.assertIs(self.g.claim(self.owner, req, sid), slot)
-                self.assertEqual(set(req.live_results), {A, B})
+                self.assertEqual(list(req.live_results), [B, A])
                 for key, suffix in ((A, "alpha"), (B, "beta")):
                     self.assertEqual(
                         req.live_results[key]["content"][0]["text"],

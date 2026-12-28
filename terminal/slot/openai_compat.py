@@ -150,12 +150,13 @@ def _response_item(block, complete):
 class Adapter:
     """Convert one HTTP request plus its final response or SSE sequence."""
 
-    def __init__(self, path, body):
+    def __init__(self, path, body, *, echo_catalog=True):
         if path not in ("/v1/chat/completions", "/v1/responses"):
             raise ValueError("Unknown endpoint")
         if not isinstance(body, dict):
             raise TypeError("Expected an object")
         self.chat = path == "/v1/chat/completions"
+        self.echo_catalog = echo_catalog
         translated, self.aliases = (body, {}) if self.chat else expand_namespaces(body)
         self.body, self.declared_tools = normalize_request(translated, self.chat)
         self.legacy_call_id = (
@@ -297,7 +298,9 @@ class Adapter:
             key in self.original for key in ("text", "response_format", "output_format")
         ):
             response["text"] = _response_text(self.original)
-        if "tools" in self.original or "tool_choice" in self.original:
+        if self.echo_catalog and (
+            "tools" in self.original or "tool_choice" in self.original
+        ):
             response["tools"] = self.original.get("tools") or []
             response["tool_choice"] = self._choice()
         return response

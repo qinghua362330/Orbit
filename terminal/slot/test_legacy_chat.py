@@ -242,20 +242,27 @@ class LegacyWireTests(OfflineHistoryCase):
         self.enterContext(patch.object(self.g.login, "check_ready"))
         self.enterContext(patch.object(runtime.Slot, "configure_turn"))
         self.enterContext(patch.object(runtime.Slot, "launch", self.launch))
-        self.enterContext(patch.object(runtime.Slot, "receipt", self.receipt))
         self.publish = self.enterContext(patch("runtime.publish"))
-
-    @staticmethod
-    def receipt(slot, calls, deadline, *, check_batch=False):
-        return calls.pop("fixture_cli")["id"], "synthetic-reply"
 
     @staticmethod
     def launch(slot, req, *_):
         slot.terminal = Mock()
         slot.terminal.process.poll.return_value = None
+        slot.folder = slot.scratch
 
         def stream():
             if not slot.turns:
+                # Drive the real reader and ID check with a local fixture.
+                (slot.folder / "fixture.call").write_text(
+                    json.dumps(
+                        {
+                            "id": "fixture_cli",
+                            "name": bridge_name(NAME),
+                            "input": json.loads(CALL["arguments"]),
+                        }
+                    ),
+                    encoding="utf8",
+                )
                 yield from cli_frames(True)
             yield from cli_frames(False)
 

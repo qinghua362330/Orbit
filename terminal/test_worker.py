@@ -668,6 +668,22 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn("Cookie", headers)
         self.assertEqual(len(self.guest.calls), 4)
 
+    def test_only_managed_responses_request_the_compact_format(self):
+        self.finish(self.reserve(mode="native"))
+        for path in ("responses", "messages", "chat/completions"):
+            body = {"model": "sonnet", "tools": []}
+            self.expect(
+                200, "POST", f"{ROOT}/slot/v1/{path}", body,
+                headers=[("X-Orbit-Responses", "client-value")],
+            )
+            method, forwarded, headers, data = self.guest.calls[-1]
+            self.assertEqual((method, forwarded), ("POST", f"/v1/{path}"))
+            self.assertEqual(
+                headers.get_all("X-Orbit-Responses", []),
+                ["vm2api"] if path == "responses" else [],
+            )
+            self.assertEqual(json.loads(data), body)
+
     def test_capacity_is_private_native_get_only_and_accepts_no_selector(self):
         self.finish(self.reserve(mode="native"))
         self.finish(self.reserve("second", mode="demo"))

@@ -61,6 +61,8 @@ def metadata(file):
   return [stat.st_mode & 0o777, stat.st_uid, stat.st_gid]
 
 def readonly(directory):
+  required = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+  assert (os.statvfs(directory).f_flag & required) == required
   try:
     (directory / 'must-not-write').write_text('forbidden')
   except OSError as error:

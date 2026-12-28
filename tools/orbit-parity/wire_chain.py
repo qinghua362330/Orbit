@@ -221,8 +221,8 @@ def normalize(payload, request, native):
         out = {}
         for key in sorted(value):
             raw = value[key]
-            # The guest retains the caller-visible catalog on Responses.
-            # It must exactly match the test declaration if present.
+            # Check a returned catalog against the declaration, but never
+            # discard it. An extra field on even one stream frame is a diff.
             if (
                 value.get("object") == "response"
                 and native
@@ -231,7 +231,6 @@ def normalize(payload, request, native):
             ):
                 assert raw == request[key], key
                 annotations += 1
-                continue
             if not argument and key in {"id", "item_id", "call_id", "response_id"}:
                 assert isinstance(raw, str) and raw
                 out[key] = identifiers.setdefault(raw, len(identifiers))
@@ -239,12 +238,12 @@ def normalize(payload, request, native):
                 assert isinstance(raw, int) and raw > 0
                 out[key] = "timestamp"
             else:
-                out[key] = visit(raw, argument=argument or key == "input")
+                out[key] = visit(
+                    raw, argument=argument or key in {"input", "tools", "tool_choice"}
+                )
         return out
 
     normalized = visit(payload)
-    if native and request.get("tools") and "input" in request:
-        assert annotations >= 2
     return digest(normalized), annotations
 
 
@@ -640,7 +639,6 @@ def main():
         "normalization": [
             "timestamp",
             "consistent generated ID references",
-            "independently asserted native Responses catalog",
         ],
         "rows": rows,
     }

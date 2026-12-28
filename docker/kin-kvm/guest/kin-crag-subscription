@@ -98,8 +98,13 @@ def same_file(path, value, mode, uid, gid):
 
 
 def command(*args, pass_fds=()):
+    # libmount 2.41 can fail move_mount on /proc/self/fd/N. Keep the pinned
+    # directory and request mount(2) only for these bind/remount child processes.
+    env = None
+    if args[0] == "mount" and pass_fds:
+        env = dict(os.environ, LIBMOUNT_FORCE_MOUNT2="always")
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-                   pass_fds=pass_fds)
+                   pass_fds=pass_fds, env=env)
 
 
 def project_mount(source, target):

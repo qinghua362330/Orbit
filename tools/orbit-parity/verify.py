@@ -140,10 +140,23 @@ def main() -> None:
         "--out", type=Path, help="a new directory, outside the checkout"
     )
     parser.add_argument(
+        "--upstream-target",
+        type=Path,
+        help="reuse a trusted Cargo build directory dedicated to the pinned upstream",
+    )
+    parser.add_argument(
         "--prepare-only", action="store_true", help="export without running code"
     )
     opts = parser.parse_args()
     os.umask(0o077)
+    if opts.upstream_target is not None:
+        cache = opts.upstream_target.resolve()
+        if cache.is_relative_to(ROOT) or cache.is_relative_to(opts.upstream.resolve()):
+            parser.error("upstream build cache must be outside both checkouts")
+        if os.environ.get("CARGO_TARGET_DIR"):
+            local = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+            if cache.is_relative_to(local) or local.is_relative_to(cache):
+                parser.error("use separate upstream and Orbit build directories")
     if opts.out is None:
         out = Path(tempfile.mkdtemp(prefix="orbit-parity-")).resolve()
     else:
@@ -158,6 +171,7 @@ def main() -> None:
     if opts.prepare_only:
         return
 
+    target = opts.upstream_target.resolve() if opts.upstream_target else out / "target"
     # Isolate artifacts from the normal gateway build. Cargo must already
     # have the locked dependencies on this machine.
     env = {
@@ -184,7 +198,7 @@ def main() -> None:
     }
     env.update(
         CARGO_NET_OFFLINE="true",
-        CARGO_TARGET_DIR=str(out / "target"),
+        CARGO_TARGET_DIR=str(target),
         CARGO_INCREMENTAL="0",
         CARGO_PROFILE_DEV_DEBUG="0",
         CARGO_PROFILE_TEST_DEBUG="0",
@@ -201,7 +215,7 @@ def main() -> None:
         )
 
     cargo("build", "-p", "gateway-platform", "--example", "orbit_matrix")
-    binary = out / "target/debug/examples/orbit_matrix"
+    binary = target / "debug/examples/orbit_matrix"
     subprocess.run(
         [
             sys.executable,

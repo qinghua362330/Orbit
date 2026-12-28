@@ -126,6 +126,25 @@ def upstream(msg):
     return Failure(502, msg)
 
 
+def _same_arguments(left, right):
+    # JSON booleans and numbers are distinct. The CLI may re-encode 1.0 as 1.
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return (
+            type(left) in (int, float) and type(right) in (int, float) and left == right
+        )
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_arguments(left[k], right[k]) for k in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_arguments(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
 def _tool_input(block, args):
     if args:
         try:
@@ -218,6 +237,7 @@ class Slot:
         self.discard_cli = False
         self.discovered_models = ()
         self.pending = {}
+        self.waiting_result = None
         self.pending_echo = None
         self.pending_client = None
         self.pending_search = None
@@ -642,14 +662,20 @@ class Slot:
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout, selectors.EVENT_READ)
             while True:
-                wait = remaining(self.deadline)
-                if self.discard_cli:
+                if self.waiting_result is not None:
+                    # Some CLI versions aggregate acknowledgements. A soft
+                    # timeout must not close this generator or lose partial JSON.
+                    wait = self.waiting_result[1] - time.monotonic()
+                    if wait <= 0 or not sel.select(wait):
+                        yield {"type": "receipt_timeout"}
+                        continue
+                elif self.discard_cli:
                     # An unexpected callback can block the CLI before its
                     # result frame. Do not wait out the entire tool deadline.
                     self._check_unclaimed_tools()
-                    if not sel.select(min(wait, 0.1)):
+                    if not sel.select(min(remaining(self.deadline), 0.1)):
                         continue
-                elif not sel.select(wait):
+                elif not sel.select(remaining(self.deadline)):
                     raise Failure(504, "CLI response timed out")
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
@@ -667,6 +693,10 @@ class Slot:
                     except ValueError:
                         raise upstream("Malformed CLI event")
                     if obj.get("parent_tool_use_id"):
+                        continue
+                    if obj.get("type") == "user" and self.waiting_result is not None:
+                        if self._confirmed_result(obj, self.waiting_result[0]):
+                            yield {"type": "receipt_seen"}
                         continue
                     # Inspect only top-level frames from the verified process,
                     # never model content, MCP results or the emitted API stream.
@@ -769,58 +799,127 @@ class Slot:
         self.interruption = "tool_interrupted"
         raise upstream("Unexpected MCP callback after a non-tool stop")
 
-    def receipt(self, calls, deadline, *, check_batch=False):
-        # The CLI may dispatch MCP calls serially even for one multi-tool message.
-        while time.monotonic() < deadline:
-            # Validate the entire batch already present before accepting its
-            # first call. Further serial calls are checked during delivery.
-            arrived = {}
-            for path in self.folder.glob("*.call"):
-                payload = json.loads(path.read_text(encoding="utf8"))
-                identity = payload["id"]
-                if identity not in calls or identity in arrived:
-                    raise upstream("Unexpected MCP receipt")
-                block = calls[identity]
-                if (
-                    payload["name"] != bridge_name(block["name"])
-                    or payload["input"] != block["input"]
-                ):
-                    raise upstream("MCP arguments changed")
-                arrived[identity] = path
-                if not check_batch:
-                    break
-            if arrived:
-                identity, path = next(iter(arrived.items()))
-                block = calls.pop(identity)
-                path.rename(path.with_suffix(".accepted"))
-                return block["id"], path.with_suffix(".reply")
-            time.sleep(0.004)
-        raise upstream("MCP confirmation missing")
+    def _confirmed_result(self, event, identity):
+        # Only a CLI receipt on this session can release the next result.
+        # Do not inspect tool output, user text or nested agent messages.
+        message = event.get("message")
+        if (
+            event.get("type") != "user"
+            or event.get("parent_tool_use_id") is not None
+            or event.get("session_id") != self.id
+            or not isinstance(message, dict)
+            or message.get("role") != "user"
+        ):
+            return False
+        parts = message.get("content")
+        return isinstance(parts, list) and any(
+            isinstance(part, dict)
+            and part.get("type") == "tool_result"
+            and part.get("tool_use_id") == identity
+            for part in parts
+        )
+
+    def _readers(self):
+        # Validate all present callbacks before accepting any of them, including
+        # callbacks that arrived while the client was executing its own tools.
+        arrived = {}
+        for path in self.folder.glob("*.call"):
+            payload = json.loads(path.read_text(encoding="utf8"))
+            identity = payload["id"]
+            if identity not in self.outstanding or identity in arrived:
+                raise upstream("Unexpected MCP receipt")
+            block = self.outstanding[identity]
+            if payload["name"] != bridge_name(block["name"]) or not _same_arguments(
+                payload["input"], block["input"]
+            ):
+                raise upstream("MCP arguments changed")
+            arrived[identity] = path
+        for identity, path in arrived.items():
+            public = self.outstanding.pop(identity)["id"]
+            path.rename(path.with_suffix(".accepted"))
+            self.readers[public] = (identity, path.with_suffix(".reply"))
+
+    def _wait_for_reader(self, deadline):
+        while not self.readers:
+            if time.monotonic() >= deadline:
+                raise upstream("MCP confirmation missing")
+            self._readers()
+            if not self.readers:
+                time.sleep(0.004)
+
+    def _prefer_reader(self, preferred, deadline):
+        # Siblings can appear in waves. Reset the short grace interval on
+        # progress only. A CLI with a serial or bounded dispatch window must
+        # be able to consume an active result to request another one.
+        idle = time.monotonic() + 0.05
+        while self.outstanding:
+            before = len(self.outstanding)
+            self._readers()
+            if preferred in self.readers:
+                return
+            now = time.monotonic()
+            if len(self.outstanding) < before:
+                idle = now + 0.05
+            if now >= min(deadline, idle):
+                return
+            time.sleep(0.002)
 
     def capture(self, calls):
-        outstanding = dict(calls)
+        self.outstanding = dict(calls)
+        self.readers = {}
         try:
-            first = self.receipt(outstanding, time.monotonic() + 10, check_batch=True)
+            self._wait_for_reader(time.monotonic() + 10)
         except Exception:
             self.interruption = "tool_interrupted"
             self.discard_cli = True
             raise
-        self.first = first
-        self.outstanding = outstanding
         self.pending = dict.fromkeys(b["id"] for b in calls.values())
+
+    def _confirm_result(self, identity, deadline):
+        # Publishing files in order is insufficient. The stdio reader threads
+        # may wake out of order. Use the CLI's own acknowledgement between
+        # concurrent reads. Single and serial receipts need no round trip.
+        self.waiting_result = (identity, min(deadline, time.monotonic() + 0.25))
+        try:
+            event = next(self.events)
+            if event["type"] == "receipt_timeout":
+                return False
+            if event["type"] != "receipt_seen":
+                raise upstream("Unexpected CLI event during tool delivery")
+            return True
+        finally:
+            self.waiting_result = None
 
     def deliver(self, results):
         if not self.pending or results.keys() != self.pending.keys():
             raise Failure(409, "Missing or mismatched tool results")
-        receipt = self.first
-        deadline = time.monotonic() + 30
-        while True:
-            ident, path = receipt
-            publish(path, results[ident])
-            if not self.outstanding:
-                break
-            receipt = self.receipt(self.outstanding, deadline)
-        self.pending.clear()
+        remaining_ids = dict.fromkeys(results)
+        start = time.monotonic()
+        deadline = start + 30
+        order_deadline = start + 0.5
+        confirm = True
+        try:
+            while remaining_ids:
+                self._wait_for_reader(deadline)
+                if self.outstanding:
+                    self._prefer_reader(next(iter(remaining_ids)), start + 0.25)
+                # A serial CLI (or a full parallel window) needs one of the
+                # active results before it can ask for the next one. Never
+                # block on an inactive ID or change which call owns the data.
+                public = next(k for k in remaining_ids if k in self.readers)
+                identity, path = self.readers.pop(public)
+                publish(path, results[public])
+                del remaining_ids[public]
+                if confirm and self.readers and time.monotonic() < order_deadline:
+                    confirm = self._confirm_result(identity, order_deadline)
+        except Exception:
+            # The CLI may already have consumed part of the batch. Do not
+            # accept another delivery, even when the client retries it.
+            self.interruption = "tool_interrupted"
+            self.discard_cli = True
+            raise
+        finally:
+            self.pending.clear()
 
     def turn(self, req, emit):
         self.discard_cli = False

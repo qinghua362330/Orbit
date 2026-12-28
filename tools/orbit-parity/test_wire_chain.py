@@ -25,7 +25,7 @@ class WireChecks(unittest.TestCase):
         self.assertNotEqual(a, value("x", 1, "y", "42"))
         self.assertNotEqual(a, value("x", 1, "x", "43"))
 
-    def test_catalog_is_checked_before_comparing_the_common_fields(self):
+    def test_catalog_is_checked_and_kept_in_the_full_comparison(self):
         request = {
             "input": "hi",
             "tools": [{"type": "function", "name": "check"}],
@@ -38,11 +38,18 @@ class WireChecks(unittest.TestCase):
             "tool_choice": "required",
         }
         basic = {"object": "response", "id": "resp_y"}
-        self.assertEqual(
-            normalize(response, request, True), (normalize(basic, request, False)[0], 2)
+        compact, count = normalize(basic, request, True)
+        self.assertEqual((compact, count), normalize(basic, request, False))
+        with_fields, count = normalize(response, request, True)
+        self.assertEqual(count, 2)
+        self.assertNotEqual(compact, with_fields)
+        self.assertEqual(with_fields, normalize(response, request, False)[0])
+        nested = {"object": "response", "tools": [{"id": "one", "created": 23}]}
+        other = {"object": "response", "tools": [{"id": "two", "created": 23}]}
+        self.assertNotEqual(
+            normalize(nested, {}, False)[0], normalize(other, {}, False)[0]
         )
         for bad in (
-            basic,
             {**response, "tools": []},
             {**response, "tool_choice": "auto"},
         ):

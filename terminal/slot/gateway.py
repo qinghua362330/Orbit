@@ -2877,7 +2877,17 @@ class Handler(BaseHTTPRequestHandler):
                             413, "Request exceeds the inherited context limit"
                         )
                     body["tools"] = json.loads(inherited)
-            adapter = Adapter(path, body) if path != "/v1/messages" else None
+            # The managed API follows the public gateway's Responses shape.
+            # Still expose an implicitly inherited catalog so a delta caller
+            # can tell which tools are in scope. This never affects admission.
+            adapter = None
+            if path != "/v1/messages":
+                compact = (
+                    path == "/v1/responses"
+                    and inherited is None
+                    and self.headers.get_all("X-Orbit-Responses", []) == ["vm2api"]
+                )
+                adapter = Adapter(path, body, echo_catalog=not compact)
             self.adapter = adapter
             known_launch = None
             messages = body.get("messages")

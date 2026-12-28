@@ -1084,7 +1084,8 @@ class RecoveryTests(unittest.TestCase):
         answer = self.call("messages", body)
         self.assertEqual(self.sid, original)
         self.assertEqual(self.history_mode, "tool")
-        self.assertEqual(text_of(answer), "result: first\nsecond")
+        # The client's second receipt arrives first, ahead of a system block.
+        self.assertEqual(text_of(answer), "result: second\nfirst")
         self.assertEqual(self.calls.call_count, 2)
         wire = self.native_dialog()
         tail = wire[-1]["content"]
@@ -1193,6 +1194,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((self.sid, self.history_mode), (original, "tool"))
         self.assertEqual(text_of(answer), "result: ok")
         self.assertEqual(self.calls.call_count, 3)
+        for attempt in self.calls.call_args_list:
+            self.assertNotIn("readOnlyHint", json.dumps(attempt.args[0]["tools"]))
         for attempt in self.calls.call_args_list[1:]:
             outgoing = attempt.args[0]
             flags = {t["name"]: t.get("defer_loading") for t in outgoing["tools"]}
@@ -1481,8 +1484,11 @@ class RecoveryTests(unittest.TestCase):
         messages.append(result(calls[0]["id"], "other result"))
         answer = self.call("messages", body)
         self.assertEqual((self.sid, self.history_mode), (slot, "tool"))
-        for text in ("one result", "other result"):
-            self.assertEqual(text_of(answer).count(text), 1)
+        self.assertEqual(text_of(answer), "result: one result\nother result")
+        for attempt in self.calls.call_args_list:
+            self.assertNotIn("readOnlyHint", json.dumps(attempt.args[0]["tools"]))
+        self.assertNotIn("readOnlyHint", json.dumps(reply))
+        self.assertNotIn("readOnlyHint", json.dumps(answer))
         self.call("messages", body, status=409)
         self.assertEqual(self.calls.call_count, 2)
         messages.extend([assistant(answer), user("finished")])
@@ -1519,8 +1525,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.calls.call_count, 1)
         answer = self.call("messages", returned, label="same-client")
         self.assertEqual((self.sid, self.history_mode), (original, "tool"))
-        for i in range(2):
-            self.assertEqual(text_of(answer).count("receipt-" + str(i)), 1)
+        self.assertEqual(text_of(answer), "result: receipt-0\nreceipt-1")
         self.call("messages", returned, label="same-client", status=409)
         self.assertEqual(self.calls.call_count, 2)
 
