@@ -75,7 +75,10 @@ import {
 } from '@/features/pools/node-pool-badges'
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import {
+  GeminiHostNotice,
+  GeminiMaintenanceLink,
+} from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
@@ -472,12 +475,10 @@ export function GeminiStartupStatus({
 }: {
   inventory: GeminiInventory
 }) {
-  if (!inventory.available)
+  if (!inventory.available || inventory.stale)
     return (
       <div className='space-y-2'>
-        <p role='status' className='text-sm'>
-          {inventory.host_message || '未检测到可用的 Gemini 宿主服务。'}
-        </p>
+        <GeminiHostNotice inventory={inventory} />
         <GeminiMaintenanceLink />
       </div>
     )
@@ -2565,10 +2566,22 @@ function GeminiEnvironmentBody({
       </div>
     )
   if (!inventory.data) return null
-  if (!inventory.data.available)
+  if (
+    !inventory.data.available ||
+    (inventory.data.stale && !inventory.data.environments.length)
+  )
     return (
       <div className='space-y-3'>
         <GeminiStartupStatus inventory={inventory.data} />
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          loading={inventory.isFetching}
+          onClick={() => void inventory.refetch({ cancelRefetch: false })}
+        >
+          刷新环境
+        </Button>
         {perms.admin ? (
           <p className='text-xs text-muted-foreground'>
             无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan

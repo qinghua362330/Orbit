@@ -4,12 +4,13 @@ import type * as JsxRuntime from 'react/jsx-runtime'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { linuxTerminals, panelPrefix } from '@/lib/deployment'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { VmPackageImportCard } from './vm-package-card'
 
 /**
- * 组件级：真实渲染「导入 JSON 包」卡片 → 粘贴包 → 在「模拟计算机系统」里选 → 点创建，
- * 核对发到 /api/panel/vms/package 的请求体。没有 jsdom：SSR 渲染 + 记录 JSX props 调用真实回调。
+ * 组件级：按实际构建配置渲染导入卡片，核对拒绝提交和 /api/panel/vms/package 请求体。
+ * 没有 jsdom：SSR 渲染 + 记录 JSX props 调用真实回调。
  * 全部为合成数据。
  */
 const ui = vi.hoisted(() => ({
@@ -92,6 +93,8 @@ function find(pred: (p: Record<string, unknown>) => boolean) {
 }
 const osPicker = (p: Record<string, unknown>) =>
   p.label === '导入包模拟计算机系统' && typeof p.onChange === 'function'
+const runtimePicker = (p: Record<string, unknown>) =>
+  p.label === '导入包运行形态' && typeof p.onChange === 'function'
 const createButton = (p: Record<string, unknown>) =>
   typeof p.onClick === 'function' &&
   /创建槽位|导入并创建/.test(textOf(p.children))
@@ -107,7 +110,9 @@ function paste(doc: unknown) {
   return render()
 }
 async function submitted() {
-  ;(find(createButton).onClick as () => void)()
+  const button = find(createButton)
+  expect(button.disabled).toBe(false)
+  ;(button.onClick as () => void)()
   await vi.waitFor(() => expect(apiMock).toHaveBeenCalledTimes(1))
   const [url, init] = apiMock.mock.calls[0] as [
     string,
@@ -118,12 +123,26 @@ async function submitted() {
   return JSON.parse(init.body)
 }
 
+async function expectNoSubmission() {
+  // 即使绕过按钮的 disabled，真实回调也不能发请求。等 mutation 的微任务执行完。
+  ;(find(createButton).onClick as () => void)()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(apiMock).not.toHaveBeenCalled()
+}
+
 const claudePkg = (vm: Record<string, unknown> = {}, extra = {}) => ({
   type: 'vm2api-vm-package',
   version: 2,
   vm: { platform: 'anthropic', ...vm },
   ...extra,
 })
+
+const codexPkg = {
+  type: 'vm2api-vm-package',
+  version: 1,
+  vm: { id: 'vm-c-01', platform: 'openai', family: 'codex' },
+  credential: { platform: 'openai', accounts: [] },
+}
 
 beforeEach(() => {
   apiMock.mockReset()
@@ -139,9 +158,59 @@ beforeEach(() => {
 })
 afterEach(() => {
   ui.active = false
+  vi.unstubAllGlobals()
 })
 
-describe('导入页组件：模拟计算机系统选择进入实际导入请求', () => {
+describe('导入页组件：Claude 包按部署方式处理', () => {
+  if (linuxTerminals) {
+    it.each([
+      { kind: '旧版 v1', doc: { ...claudePkg({ id: 'vm-a-01' }), version: 1 } },
+      { kind: '无状态 v2', doc: claudePkg() },
+      {
+        kind: '内层包指定模拟系统',
+        doc: { package: claudePkg({ target_computer_os: 'macos' }) },
+      },
+      {
+        kind: '自带指纹',
+        doc: claudePkg(
+          {},
+          { environment: { fingerprint: { hostname: 'synthetic-host' } } }
+        ),
+      },
+      {
+        kind: '凭证标注 OpenAI 但槽位明确为 Claude',
+        doc: claudePkg({}, { credential: { platform: 'openai' } }),
+      },
+    ])('Linux 终端槽拒绝旧 Claude 包（$kind）', async ({ doc }) => {
+      const html = paste(doc)
+      expect(html).toContain('旧 Claude 包不能创建终端槽')
+      expect(html).toContain('上线一台')
+      expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
+      expect(ui.nodes.some((n) => runtimePicker(n.props))).toBe(false)
+      expect(find(createButton).disabled).toBe(true)
+      await expectNoSubmission()
+    })
+
+    it('Codex 包换成平台冲突的包后不能继续提交', async () => {
+      paste(codexPkg)
+      expect(find(createButton).disabled).toBe(false)
+      const html = paste(claudePkg({ family: 'codex' }))
+      expect(html).toContain('vm.platform 与 vm.family 冲突')
+      await expectNoSubmission()
+    })
+    return
+  }
+
+  if (!panelPrefix) {
+    it('本机独立终端面板没有旧包导入入口', () => {
+      vi.stubGlobal('location', new URL('http://127.0.0.1:8787'))
+      vi.stubGlobal('localStorage', { getItem: () => null })
+      expect(render()).toContain('无法从旧槽包创建')
+      expect(ui.nodes.some((n) => createButton(n.props))).toBe(false)
+      expect(apiMock).not.toHaveBeenCalled()
+    })
+  }
+
   it('在页面上选 macOS 后点创建：请求体 vm.computer_os / target_computer_os = macos', async () => {
     const html = paste(claudePkg())
     expect(html).toContain('模拟计算机系统')
@@ -182,21 +251,6 @@ describe('导入页组件：模拟计算机系统选择进入实际导入请求'
     expect(await submitted()).toEqual(doc)
   })
 
-  it('GPT 包：不显示系统选择，请求只带原有运行形态', async () => {
-    const doc = {
-      type: 'vm2api-vm-package',
-      version: 1,
-      vm: { id: 'vm-c-01', platform: 'openai', family: 'codex' },
-      credential: { platform: 'openai', accounts: [] },
-    }
-    const html = paste(doc)
-    expect(html).not.toContain('导入包模拟计算机系统')
-    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
-    const body = await submitted()
-    expect(body.runtime_type).toBe('host')
-    expect('computer_os' in body.vm).toBe(false)
-  })
-
   it('自带指纹的包：不显示系统选择，请求体原样', async () => {
     const doc = claudePkg(
       {},
@@ -206,8 +260,46 @@ describe('导入页组件：模拟计算机系统选择进入实际导入请求'
     expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
     expect(await submitted()).toEqual(doc)
   })
+})
 
-  it('校验失败：非法 JSON 不发请求', () => {
+describe('导入页组件：Codex 和 Gemini 单槽包', () => {
+  it('GPT 包：不显示系统选择，请求只带原有运行形态', async () => {
+    const html = paste(codexPkg)
+    expect(html).not.toContain('导入包模拟计算机系统')
+    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
+    const body = await submitted()
+    expect(body).toEqual({
+      ...codexPkg,
+      runtime_type: 'host',
+      vm: { ...codexPkg.vm, runtime_type: 'host' },
+    })
+  })
+
+  it('切换到 Gemini 包后不沿用 Codex 的运行形态，保留完整外层包', async () => {
+    paste(codexPkg)
+    ;(find(runtimePicker).onChange as (v: string) => void)('docker')
+    render()
+    expect(find(runtimePicker).value).toBe('docker')
+    const doc = {
+      package: {
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'gemini', family: 'gemini' },
+        credential: { platform: 'gemini', auth_method: 'oauth' },
+      },
+      start: false,
+    }
+    apiMock.mockResolvedValueOnce({
+      platform: 'gemini',
+      environment: { id: 'gemini-synthetic' },
+    })
+    expect(paste(doc)).toContain('导入并创建 Gemini 环境')
+    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
+    expect(ui.nodes.some((n) => runtimePicker(n.props))).toBe(false)
+    expect(await submitted()).toEqual(doc)
+  })
+
+  it('校验失败：非法 JSON 不发请求', async () => {
     render()
     ;(
       find((p) => p.placeholder === '把 vm2api-vm-package 贴在这里')
@@ -216,8 +308,6 @@ describe('导入页组件：模拟计算机系统选择进入实际导入请求'
     const html = render()
     expect(html).toContain('JSON 还不是一份完整的包')
     expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
-    ;(find(createButton).onClick as () => void)()
-    render()
-    expect(apiMock).not.toHaveBeenCalled()
+    await expectNoSubmission()
   })
 })

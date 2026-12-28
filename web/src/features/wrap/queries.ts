@@ -2,6 +2,8 @@ import { queryOptions } from '@tanstack/react-query'
 import type { CragLicenseStatus } from '@/types/panel-vm'
 import { ApiError, api, isApiError } from '@/lib/api'
 
+export const codexStatusKey = ['panel', 'codex-kernel'] as const
+
 export type KernelId = 'cli-node' | 'crag'
 export type CragDownloadSource = 'github' | 'cf_r2'
 

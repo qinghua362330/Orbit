@@ -39,6 +39,8 @@ import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 
 const G = GiB
 const M = 1024 ** 2
+const linux = import.meta.env.VITE_TERMINAL_PLATFORM === 'linux'
+const controlName = linux ? '网关服务器' : '本机 VPS'
 
 function api(
   partial: Partial<ClusterApiNode> & {
@@ -313,7 +315,8 @@ describe('machines', () => {
       status,
       available: true,
     })
-    expect(local.name).toBe('本机 VPS')
+    expect(local.name).toBe(controlName)
+    expect(local.linkSub).toBe(linux ? '网关' : '本机')
     expect(local.address).toBe('192.0.2.10')
     expect(local.slots.map((v) => v.id)).toEqual(['slot2001', 'oliva'])
     expect(local.todayUsd).toBeCloseTo(114.96)
@@ -348,7 +351,7 @@ describe('machines', () => {
       status,
       available: true,
     })
-    expect(ms.map((m) => m.name)).toEqual(['本机 VPS', '节点 A', '远端节点'])
+    expect(ms.map((m) => m.name)).toEqual([controlName, '节点 A', '远端节点'])
     const sum = clusterSummary(ms)
     expect(sum).toMatchObject({
       machines: 3,

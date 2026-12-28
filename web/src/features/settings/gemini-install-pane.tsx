@@ -7,11 +7,17 @@ import {
   useState,
   type MouseEvent,
 } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, Copy, RefreshCw } from 'lucide-react'
 import { isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { linuxTerminals } from '@/lib/deployment'
 import { geminiAuthorizationLabel } from '@/lib/gemini-account-status'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -37,8 +43,10 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
 import {
   geminiInventoryOptions,
+  geminiPayloadIssue,
   useGeminiBusy,
 } from '@/features/import/gemini-operations'
 import {
@@ -62,6 +70,7 @@ import {
   maintenanceQueryOptions,
   startMaintenance,
 } from './gemini-maintenance'
+import { GeminiHostNotice } from './gemini-maintenance-link'
 
 const LOCAL_COMMAND = GEMINI_LOCAL_PREPARE_COMMAND
 const REMOTE_COMMAND = GEMINI_INSTALL_COMMAND
@@ -243,7 +252,13 @@ function HostBundleDriftNotice({
   )
 }
 
-function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
+function HostStatus({
+  snapshot,
+  runtimeConnected,
+}: {
+  snapshot: MaintenanceSnapshot
+  runtimeConnected: boolean
+}) {
   const { service, payload } = snapshot
   const bundleOutdated = isGeminiHostBundleOutdated(snapshot)
   const showBundleRow =
@@ -308,7 +323,9 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
           </div>
         ) : null}
       </dl>
-      {bundleOutdated ? <HostBundleDriftNotice snapshot={snapshot} /> : null}
+      {bundleOutdated && runtimeConnected ? (
+        <HostBundleDriftNotice snapshot={snapshot} />
+      ) : null}
       {payload.activation_required ? (
         <Alert>
           <AlertTitle>当前版本需要兑换</AlertTitle>
@@ -460,18 +477,20 @@ export function GeminiTestPanelFallback() {
 }
 
 function InferenceValidation({
+  inventory,
+  runtimeConnected: available,
   maintenanceBusy,
   geminiBusy,
 }: {
+  inventory: UseQueryResult<GeminiInventory>
+  runtimeConnected: boolean
   maintenanceBusy: boolean
   geminiBusy: boolean
 }) {
   const id = useId()
-  const inventory = useQuery(geminiInventoryOptions())
   const [environmentId, setEnvironmentId] = useState('')
   const environments = inventory.data?.environments ?? []
   const environment = environments.find((item) => item.id === environmentId)
-  const available = inventory.data?.available === true && !inventory.isError
   const disabled = maintenanceBusy || !available
 
   return (
@@ -484,9 +503,11 @@ function InferenceValidation({
           <h3 id={`${id}-title`} className='text-base font-medium'>
             测试 Google 账号
           </h3>
-          <p className='max-w-prose text-sm text-muted-foreground'>
-            选一个账号，发一条真实消息看能否正常回复，会用掉少量额度。
-          </p>
+          {available && environments.length ? (
+            <p className='max-w-prose text-sm text-muted-foreground'>
+              选一个账号，发一条真实消息看能否正常回复，会用掉少量额度。
+            </p>
+          ) : null}
         </div>
         <Button asChild size='sm' variant='outline'>
           <Link to='/import' search={{ tab: 'gemini' }}>
@@ -499,19 +520,16 @@ function InferenceValidation({
           正在读取 Gemini 环境…
         </p>
       ) : null}
-      {inventory.isError || inventory.data?.available === false ? (
+      {!inventory.isPending && !available ? (
         <div className='space-y-2'>
-          <Alert variant={inventory.isError ? 'destructive' : 'default'}>
-            <AlertTitle>
-              {inventory.isError ? '读取环境失败' : 'Gemini 宿主不可用'}
-            </AlertTitle>
-            <AlertDescription className='[overflow-wrap:anywhere]'>
-              {inventory.isError
-                ? '请刷新环境后再测试。'
-                : inventory.data?.host_message ||
-                  '请先恢复 Gemini 服务，然后刷新环境。'}
-            </AlertDescription>
-          </Alert>
+          {inventory.isError || !inventory.data ? (
+            <Alert variant='destructive'>
+              <AlertTitle>读取环境失败</AlertTitle>
+              <AlertDescription>请刷新环境后再测试。</AlertDescription>
+            </Alert>
+          ) : (
+            <GeminiHostNotice inventory={inventory.data} />
+          )}
           <Button
             type='button'
             variant='outline'
@@ -525,7 +543,8 @@ function InferenceValidation({
       ) : null}
       {available && !environments.length ? (
         <p className='text-sm text-muted-foreground'>
-          暂无 Gemini 环境。请先导入或新建环境并完成授权。
+          {geminiPayloadIssue(inventory.data) ||
+            '暂无 Gemini 环境。请先导入或新建环境并完成授权。'}
         </p>
       ) : null}
       {environments.length ? (
@@ -588,6 +607,14 @@ export function GeminiInstallPane() {
   const returnFocus = useRef<HTMLButtonElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const status = useQuery(maintenanceQueryOptions)
+  const inventory = useQuery(geminiInventoryOptions())
+  const runtimeConnected =
+    inventory.data?.available === true &&
+    !inventory.data.stale &&
+    !inventory.isError
+  // The legacy bootstrap targets machine-wide systemd units. The download
+  // card has a second copy of the same installer when maintenance is offline.
+  const legacyBootstrap = runtimeConnected && !linuxTerminals
   const geminiBusy = useGeminiBusy()
   const access = useArtifactAccess()
   const downloadAllowed =
@@ -711,12 +738,14 @@ export function GeminiInstallPane() {
           <RefreshCw aria-hidden='true' /> 刷新状态
         </Button>
       </div>
-      <ArtifactDownload
-        product='craggemini'
-        variant='card'
-        showVersionPicker
-        tag={release?.id}
-      />
+      {snapshot || legacyBootstrap ? (
+        <ArtifactDownload
+          product='craggemini'
+          variant='card'
+          showVersionPicker
+          tag={release?.id}
+        />
+      ) : null}
 
       {status.isPending ? (
         <div
@@ -764,7 +793,16 @@ export function GeminiInstallPane() {
         </p>
       ) : null}
       {!status.isError && unavailable ? (
-        unavailable.bootstrap_required ? (
+        unavailable.bootstrap_required && !legacyBootstrap ? (
+          <Alert>
+            <AlertTitle>维护服务没有连接</AlertTitle>
+            <AlertDescription>
+              {unavailable.code === 'maintenance_endpoint_missing'
+                ? '当前版本不支持在这里维护宿主，请先升级 Orbit。'
+                : '请检查本实例的 Gemini 维护服务和控制接口挂载，恢复后点击「刷新状态」。'}
+            </AlertDescription>
+          </Alert>
+        ) : unavailable.bootstrap_required ? (
           <BootstrapNotice
             endpointMissing={
               unavailable.code === 'maintenance_endpoint_missing'
@@ -788,7 +826,10 @@ export function GeminiInstallPane() {
             </CardTitle>
           </CardHeader>
           <CardContent className='min-w-0 space-y-4 px-4 sm:px-6'>
-            <HostStatus snapshot={snapshot} />
+            <HostStatus
+              snapshot={snapshot}
+              runtimeConnected={runtimeConnected}
+            />
             <div className='flex flex-wrap gap-2'>
               <Button
                 type='button'
@@ -934,6 +975,8 @@ export function GeminiInstallPane() {
       ) : null}
 
       <InferenceValidation
+        inventory={inventory}
+        runtimeConnected={runtimeConnected}
         maintenanceBusy={maintenanceBusy}
         geminiBusy={geminiBusy}
       />

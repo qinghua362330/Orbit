@@ -37,6 +37,10 @@ import { terminalVm } from './terminal-vm'
 import { slotQuota, windowLeft } from './vm-brief-model'
 import { vmWindows } from './vm-rack-model'
 
+const { linux, panelUrl } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const slot: TerminalSlot = {
   id: 'slot2',
   name: '松树',
@@ -154,7 +158,7 @@ describe('原生槽换号与手动终端', () => {
     })
     expect(client.getQueryData(quotaKey(docker))).toEqual(unchanged)
     expect(apiFetch.mock.calls.map(([url]) => url)).toEqual(
-      Array(4).fill(terminalPath(slot.id) + '/login')
+      Array(4).fill(panelUrl(terminalPath(slot.id) + '/login'))
     )
     expect(JSON.stringify(client.getQueriesData({}))).not.toContain(
       'example.invalid'
@@ -256,7 +260,7 @@ describe('原生槽订阅额度', () => {
     expect(values).toEqual([current, current])
     expect(client.getQueryData(quotaKey(slot))).toEqual(current)
     expect(apiFetch.mock.calls.map(([url]) => url)).toEqual(
-      Array(2).fill(terminalPath(slot.id) + '/quota')
+      Array(2).fill(panelUrl(terminalPath(slot.id) + '/quota'))
     )
     expect(apiFetch.mock.calls[1][1]).toMatchObject({
       method: 'POST',
@@ -394,11 +398,11 @@ describe('原生槽遥测', () => {
     expect(
       await savePolicies(client, [slot], submitted, edited.revision)
     ).toEqual({ verified: [slot.id], failed: [] })
-    const path = terminalPath(slot.id) + '/telemetry'
+    const path = panelUrl(terminalPath(slot.id) + '/telemetry')
     expect(
       apiFetch.mock.calls.map(([url, opts]) => [url, opts.method ?? 'GET'])
     ).toEqual([
-      [terminalRoot, 'GET'],
+      [panelUrl(terminalRoot), 'GET'],
       [path, 'POST'],
       [path, 'GET'],
     ])
@@ -466,7 +470,7 @@ describe('原生槽遥测', () => {
     expect(manual).toContain('允许产品遥测')
     expect(manual.match(/aria-checked="false"/g)).toHaveLength(3)
   })
-  it('设置页仅列原生槽并明确停机态，普通部署不显示管理控件', () => {
+  it('设置页仅列原生槽并明确停机态，只在受支持的同源面板显示管理控件', () => {
     client.setQueryData(['panel', 'me'], { role: 'admin', user: 'demo' })
     client.setQueryData(terminalListKey, [slot, stopped, demo])
     client.setQueryData(policyKey(slot), base)
@@ -484,6 +488,13 @@ describe('原生槽遥测', () => {
       hostname: 'other.example',
       origin: 'https://other.example',
     })
+    if (linux) {
+      expect(render(<TerminalTelemetry />)).toContain('选择 松树')
+      vi.stubGlobal('location', {
+        hostname: 'other.example',
+        origin: 'http://other.example',
+      })
+    }
     expect(render(<TerminalTelemetry />)).toBe('')
   })
 })

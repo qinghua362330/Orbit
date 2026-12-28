@@ -2,17 +2,18 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
-import { Check, RefreshCw } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
+import { linuxTerminals } from '@/lib/deployment'
 import { importErrorMessage } from '@/lib/import-errors'
-import { cn } from '@/lib/utils'
 import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -21,9 +22,11 @@ import {
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
-import { CreateVmBody } from '@/features/vm/create-vm-dialog'
+import { CreateVmBody, SlotPlatform } from '@/features/vm/create-vm-dialog'
 import {
-  SpecSheet,
+  CreateVmForm,
+  draftSpecRows,
+  useCreateVmDraft,
   machineLine,
   type SpecRow,
 } from '@/features/vm/create-vm-form'
@@ -41,17 +44,20 @@ import {
 } from '@/features/vm/official-cc-card'
 import { officialCcBootstrapQueryOptions } from '@/features/vm/queries'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
-import { useWriteBusy } from '@/features/vm/vm-write-guard'
+import {
+  useTerminalSlots,
+  type TerminalSlot,
+} from '@/features/vm/terminal-slots'
+import { VmWriteGuard, useWriteBusy } from '@/features/vm/vm-write-guard'
 import { ImportProxyStep } from './import-proxy-step'
+import { Step, OnboardSteps } from './onboard-steps'
+import {
+  NewTerminalSteps,
+  SelectedTerminalSteps,
+  ResumeTerminal,
+} from './onboard-terminal'
 
 type Bootstrap = { scheduled?: boolean; reason?: string } | null
-
-const STEPS = [
-  { n: 1, label: '槽位' },
-  { n: 2, label: '出口' },
-  { n: 3, label: '账号' },
-  { n: 4, label: '上线' },
-] as const
 
 /** 该槽能否换票：权威字段优先，回落看有没有绑代理。 */
 function canImportOauth(vm: Vm | null): boolean {
@@ -137,173 +143,6 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
   ]
 }
 
-/**
- * 步骤点。done = 已过，current = 正在做；能回去的步骤是按钮。
- * rail（桌面右栏）竖排带说明，inline（窄屏）横排只留名称。
- */
-function Stepper({
-  current,
-  natural,
-  captions,
-  onGo,
-  layout,
-}: {
-  current: number
-  natural: number
-  captions: Record<number, ReactNode>
-  onGo: (n: number) => void
-  layout: 'rail' | 'inline'
-}) {
-  return (
-    <ol
-      aria-label={`上线流程，共 ${STEPS.length} 步，当前第 ${current} 步`}
-      className={
-        layout === 'rail'
-          ? 'relative space-y-0'
-          : 'flex flex-wrap items-center gap-x-4 gap-y-1'
-      }
-    >
-      {STEPS.map((s, i) => {
-        const done = s.n < natural && s.n !== current
-        const active = s.n === current
-        const canGo = s.n < natural || (s.n === natural && current !== natural)
-        const mark = (
-          <span
-            aria-hidden='true'
-            className={cn(
-              'relative z-10 inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold tabular-nums transition-colors duration-150',
-              active &&
-                'border-select-solid bg-select-solid text-select-solid-fg max-md:border-select-fg max-md:bg-select-fg',
-              done && 'border-select-border bg-background text-select-fg',
-              !active && !done && 'bg-background text-muted-foreground'
-            )}
-          >
-            {done ? <Check className='size-3' strokeWidth={3} /> : s.n}
-          </span>
-        )
-        const text = (
-          <span className='min-w-0'>
-            <span
-              className={cn(
-                'block text-sm leading-5',
-                active
-                  ? 'font-semibold text-foreground'
-                  : 'text-muted-foreground',
-                done && 'text-foreground'
-              )}
-            >
-              {s.label}
-            </span>
-            {layout === 'rail' && captions[s.n] ? (
-              <span className='block truncate text-xs text-muted-foreground'>
-                {captions[s.n]}
-              </span>
-            ) : null}
-            <span className='sr-only'>
-              {done ? '（已完成）' : active ? '（当前步）' : '（未开始）'}
-            </span>
-          </span>
-        )
-        const body = (
-          <>
-            {mark}
-            {text}
-          </>
-        )
-        const cls = cn(
-          'relative flex min-h-6 min-w-0 items-start gap-2.5 rounded-md text-left pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
-          layout === 'rail' && 'w-full py-2',
-          canGo && 'hover:[&>span:last-child>span:first-child]:text-foreground'
-        )
-        return (
-          <li
-            key={s.n}
-            aria-current={active ? 'step' : undefined}
-            className='relative'
-          >
-            {layout === 'rail' && i < STEPS.length - 1 ? (
-              <span
-                aria-hidden='true'
-                className={cn(
-                  'absolute top-7 bottom-0 left-[9.5px] w-px',
-                  s.n < natural ? 'bg-select-border/70' : 'bg-border'
-                )}
-              />
-            ) : null}
-            {canGo ? (
-              <button type='button' className={cls} onClick={() => onGo(s.n)}>
-                {body}
-              </button>
-            ) : (
-              <span className={cls}>{body}</span>
-            )}
-          </li>
-        )
-      })}
-    </ol>
-  )
-}
-
-/**
- * 流程里的一节。过了的步骤不折叠成看不见：留一行回执，
- * 能回头改出口而不必倒退整个流程。
- */
-function Step({
-  n,
-  title,
-  lead,
-  step,
-  done,
-  children,
-}: {
-  n: number
-  title: string
-  lead?: ReactNode
-  step: number
-  done: boolean
-  children?: ReactNode
-}) {
-  const cur = step === n
-  return (
-    <section
-      aria-labelledby={`onboard-step-${n}`}
-      className='border-t py-6 first:border-t-0 first:pt-0 last:pb-0'
-    >
-      <div className='mb-1 flex items-center gap-2.5'>
-        <span
-          aria-hidden='true'
-          className={cn(
-            'inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold tabular-nums',
-            cur &&
-              'border-select-solid bg-select-solid text-select-solid-fg max-md:border-select-fg max-md:bg-select-fg',
-            done && !cur && 'border-select-border text-select-fg',
-            !cur && !done && 'text-muted-foreground'
-          )}
-        >
-          {done && !cur ? <Check className='size-3' strokeWidth={3} /> : n}
-        </span>
-        <h2
-          id={`onboard-step-${n}`}
-          className={cn(
-            'text-base',
-            cur || done
-              ? 'font-semibold text-foreground'
-              : 'font-medium text-muted-foreground'
-          )}
-        >
-          {title}
-        </h2>
-      </div>
-      {lead ? (
-        <p className='mb-4 ml-[30px] max-w-[60ch] text-xs leading-relaxed text-muted-foreground'>
-          {lead}
-        </p>
-      ) : null}
-      {children ? <div className='sm:ml-[30px]'>{children}</div> : null}
-    </section>
-  )
-}
-
 /** 选中的槽在第 1 步缩成的一行：是谁、什么形态、在哪。 */
 function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
   return (
@@ -341,6 +180,11 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
 }
 
 export function OnboardFlow() {
+  return linuxTerminals ? <LinuxOnboard /> : <LocalOnboard />
+}
+
+// 本机终端面板没有 Linux 原版控制面，不能把请求发往传统建槽入口。
+function LocalOnboard() {
   const busy = useWriteBusy()
   const navigate = useNavigate()
   const [existing, setExisting] = useState(false)
@@ -373,7 +217,95 @@ export function OnboardFlow() {
   )
 }
 
-function ExistingOnboardFlow({ onNew }: { onNew: () => void }) {
+function LinuxOnboard() {
+  const terminal = useTerminalSlots()
+  const busy = useWriteBusy()
+  const dash = useQuery(dashboardQueryOptions())
+  const [source, setSource] = useState<'new' | 'existing'>('new')
+  const [platform, setPlatform] = useState<'claude' | 'gpt'>('claude')
+  const [selected, select] = useState<TerminalSlot>()
+  const empty = (dash.data?.vms ?? []).filter((v) => !v.has_token)
+  const controls = (
+    <>
+      <Segmented
+        label='槽位来源'
+        value={source}
+        onChange={(value) => {
+          if (!busy('切换槽位来源')) setSource(value)
+        }}
+        options={[
+          { value: 'new', label: '新建' },
+          {
+            value: 'existing',
+            label: (
+              <span className='inline-flex items-center gap-1.5'>
+                已有空槽
+                <span className='text-xs text-muted-foreground tabular-nums'>
+                  {empty.length}
+                </span>
+              </span>
+            ),
+          },
+        ]}
+      />
+      {source === 'new' && (
+        <SlotPlatform
+          value={platform}
+          onChange={(p) => {
+            if (!busy('切换平台')) setPlatform(p)
+          }}
+        />
+      )}
+    </>
+  )
+  return (
+    <>
+      <VmWriteGuard />
+      {selected ? (
+        <SelectedTerminalSteps
+          initial={selected}
+          terminal={terminal}
+          onReset={() => {
+            if (!busy('更换槽位')) {
+              select(undefined)
+              setSource('new')
+            }
+          }}
+        />
+      ) : source === 'new' && platform === 'claude' ? (
+        <NewTerminalSteps
+          terminal={terminal}
+          controls={controls}
+          onCreated={select}
+        />
+      ) : (
+        <ExistingOnboardFlow
+          key={source}
+          onNew={() => setSource('new')}
+          controls={controls}
+          creating={source === 'new'}
+          resume={
+            source === 'existing' ? (
+              <ResumeTerminal terminal={terminal} onSelect={select} />
+            ) : null
+          }
+        />
+      )}
+    </>
+  )
+}
+
+function ExistingOnboardFlow({
+  onNew,
+  controls,
+  creating = false,
+  resume,
+}: {
+  onNew: () => void
+  controls?: ReactNode
+  creating?: boolean
+  resume?: ReactNode
+}) {
   const dash = useQuery(dashboardQueryOptions())
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
@@ -384,6 +316,14 @@ function ExistingOnboardFlow({ onNew }: { onNew: () => void }) {
   const [backTo, setBackTo] = useState<number | null>(null)
   const [pendingBootstrap, setPendingBootstrap] = useState('')
   const bootSeen = useRef('')
+  const draft = useCreateVmDraft({
+    pinnedAfter: 'idle',
+    codexOnly: true,
+    onCreated: (id) => {
+      setVmId(id)
+      setBackTo(null)
+    },
+  })
 
   const vms: Vm[] = dash.data?.vms || []
   const empty = vms.filter((v) => !v.has_token)
@@ -543,7 +483,11 @@ function ExistingOnboardFlow({ onNew }: { onNew: () => void }) {
       : { key: 'bootstrap', text: '初装进行中', cls: 'warn' }
 
   const captions: Record<number, ReactNode> = {
-    1: current ? current.name || current.id : '从空槽里选',
+    1: current
+      ? current.name || current.id
+      : creating
+        ? '新建一台'
+        : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
     3: pinned || current?.has_token ? current?.email || '已导入' : null,
     4: pinned
@@ -555,279 +499,286 @@ function ExistingOnboardFlow({ onNew }: { onNew: () => void }) {
       : null,
   }
 
-  const sheetRows = current ? slotSpecRows(current) : null
+  const sheetRows = current
+    ? slotSpecRows(current)
+    : creating
+      ? draftSpecRows(draft)
+      : null
 
   return (
-    <div className='grid items-start gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_17rem]'>
-      <div className='min-w-0'>
-        <div className='mb-6 lg:hidden'>
-          <Stepper
-            layout='inline'
-            current={step}
-            natural={natural}
-            captions={captions}
-            onGo={stepBack}
+    <OnboardSteps
+      step={step}
+      natural={natural}
+      captions={captions}
+      onGo={stepBack}
+      rows={sheetRows}
+      draft={!current}
+    >
+      <Step
+        n={1}
+        step={step}
+        done={!!current}
+        title='槽位'
+        lead={
+          current
+            ? undefined
+            : creating
+              ? '先选平台和形态，创建后再绑定出口。'
+              : '选择未导入账号的槽，或继续接入 Claude Code。'
+        }
+      >
+        {current ? (
+          <SlotReceipt
+            vm={current}
+            onChange={pinned ? undefined : () => stepBack(1)}
           />
-        </div>
-
-        <Step
-          n={1}
-          step={step}
-          done={!!current}
-          title='槽位'
-          lead={current ? undefined : '只列出还没有账号的槽。'}
-        >
-          {current ? (
-            <SlotReceipt
-              vm={current}
-              onChange={pinned ? undefined : () => stepBack(1)}
-            />
-          ) : (
-            <div className='space-y-5'>
-              {empty.length ? (
-                <ChoiceTiles
-                  label='待导入的空槽'
-                  layout='list'
-                  value={vmId}
-                  onChange={(id) => {
-                    setVmId(id)
-                    setBackTo(null)
-                  }}
-                  choices={empty.map((vm) => ({
-                    value: vm.id,
-                    title: (
-                      <span className='inline-flex items-center gap-2'>
-                        <span>{vm.name || vm.id}</span>
-                        <PlatformChip vm={vm} />
-                        <RuntimeChip vm={vm} />
-                        <NodeChip nodeId={vm.node_id} />
-                      </span>
-                    ),
-                    detail: [
-                      isHostRuntimeVm(vm)
-                        ? '宿主机服务（无容器 / KVM）'
-                        : kernelProfile(vm.kernel)?.name || vm.kernel,
-                      !isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel)
-                        ? '使用会占用 CRAG 槽位'
-                        : null,
-                      !isHostRuntimeVm(vm) && vm.machine
-                        ? machineLine(
-                            runtimeTypeOf(vm),
-                            vm.machine.memory,
-                            vm.machine.vcpus,
-                            vm.machine.disk_gb
-                          )
-                        : null,
-                      canImportOauth(vm) ? '已绑出口' : '未绑出口',
-                    ]
-                      .filter(Boolean)
-                      .join(' · '),
-                  }))}
+        ) : (
+          <div className='space-y-5'>
+            {controls}
+            {creating ? (
+              <>
+                <JumpBar
+                  items={[
+                    { id: 'jump-slot-platform', label: '平台' },
+                    ...(draft.runtimeType !== 'host'
+                      ? [
+                          { id: 'jump-slot-os', label: '系统' },
+                          { id: 'jump-slot-size', label: '规格' },
+                        ]
+                      : []),
+                    { id: 'jump-slot-env', label: '环境' },
+                    { id: 'jump-slot-name', label: '名称和创建' },
+                  ]}
                 />
-              ) : (
-                <div className='rounded-lg border border-dashed px-4 py-6 text-center'>
-                  <p className='text-sm'>没有空槽</p>
-                  <p className='mt-1 text-xs text-muted-foreground'>
-                    当前没有可导入的旧槽位。可直接新建 Claude Code 终端。
-                  </p>
+                <CreateVmForm draft={draft} variant='flow' hidePlatform />
+              </>
+            ) : empty.length ? (
+              <ChoiceTiles
+                label='待导入的空槽'
+                layout='list'
+                value={vmId}
+                onChange={(id) => {
+                  setVmId(id)
+                  setBackTo(null)
+                }}
+                choices={empty.map((vm) => ({
+                  value: vm.id,
+                  title: (
+                    <span className='inline-flex items-center gap-2'>
+                      <span>{vm.name || vm.id}</span>
+                      <PlatformChip vm={vm} />
+                      <RuntimeChip vm={vm} />
+                      <NodeChip nodeId={vm.node_id} />
+                    </span>
+                  ),
+                  detail: [
+                    isHostRuntimeVm(vm)
+                      ? '宿主机服务（无容器 / KVM）'
+                      : kernelProfile(vm.kernel)?.name || vm.kernel,
+                    !isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel)
+                      ? '使用会占用 CRAG 槽位'
+                      : null,
+                    !isHostRuntimeVm(vm) && vm.machine
+                      ? machineLine(
+                          runtimeTypeOf(vm),
+                          vm.machine.memory,
+                          vm.machine.vcpus,
+                          vm.machine.disk_gb
+                        )
+                      : null,
+                    canImportOauth(vm) ? '已绑出口' : '未绑出口',
+                  ]
+                    .filter(Boolean)
+                    .join(' · '),
+                }))}
+              />
+            ) : (
+              <div className='rounded-lg border border-dashed px-4 py-6 text-center'>
+                <p className='text-sm'>没有空槽</p>
+                <p className='mt-1 text-xs text-muted-foreground'>
+                  当前没有未导入账号的托管槽。
+                </p>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  className='mt-3'
+                  onClick={onNew}
+                >
+                  新建一台
+                </Button>
+              </div>
+            )}
+            {resume}
+          </div>
+        )}
+      </Step>
+
+      <Step
+        n={2}
+        step={step}
+        done={!!current && hasProxy}
+        title='出口'
+        lead={
+          !current
+            ? '槽位就绪后绑一条 SOCKS5，换票与转发都走它。'
+            : hasProxy
+              ? '已绑到本槽。改选或粘贴新行会盖掉这条。'
+              : '转发必须走槽上的出口。选一条现成的，或粘贴一行新的。'
+        }
+      >
+        {current && !pinned ? (
+          <ImportProxyStep vmId={current.id} nodeId={current.node_id} />
+        ) : null}
+      </Step>
+
+      <Step
+        n={3}
+        step={step}
+        done={!!pinned || !!current?.has_token}
+        title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
+        lead={
+          !current || !hasProxy
+            ? creating || isCodexVm(current ?? undefined)
+              ? '出口绑定后，在这里导入 Codex 账号。'
+              : '出口绑定后，在这里导入账号。'
+            : isCodexVm(current)
+              ? 'Codex OAuth 或账号文件（auth.json）。不要用 Setup Token / Console Key。'
+              : 'Cookie、授权链接或官方 Claude Code，都经刚绑的出口。成功后留在本页看初装。'
+        }
+      >
+        {current && hasProxy && !pinned ? (
+          <div className='space-y-3'>
+            <CredentialPanel
+              vm={current}
+              onCommitted={(data, target, what) =>
+                void afterCommit(data, target, what)
+              }
+            />
+            <Button size='sm' variant='ghost' onClick={finishWithoutImport}>
+              先到这里，稍后导入账号
+            </Button>
+          </div>
+        ) : null}
+      </Step>
+
+      <Step
+        n={4}
+        step={step}
+        done={false}
+        title='上线'
+        lead={
+          pinned
+            ? undefined
+            : creating || isCodexVm(current ?? undefined)
+              ? '导入后检查 Codex 内核的运行状态。'
+              : '导入后检查账号和开机状态。'
+        }
+      >
+        {pinned ? (
+          <div className='space-y-4'>
+            <div className='flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2.5'>
+              <StatusMark
+                variant='pill'
+                tone={
+                  running
+                    ? { key: 'run', text: '运行中', cls: 'ok' }
+                    : { key: 'run', text: '未开机', cls: 'none' }
+                }
+              />
+              <span className='min-w-0 text-sm break-all'>
+                {pinned.email ||
+                  (isCodexVm(pinned) ? 'GPT OAuth 已写入' : '凭证已写入')}
+              </span>
+              <div className='ms-auto flex items-center gap-2'>
+                {!running ? (
                   <Button
                     size='sm'
                     variant='outline'
-                    className='mt-3'
-                    onClick={onNew}
+                    onClick={() => start.mutate(pinned.id)}
+                    disabled={start.isPending}
+                    loading={start.isPending}
                   >
-                    新建一台
+                    开机
                   </Button>
-                </div>
-              )}
-            </div>
-          )}
-        </Step>
-
-        <Step
-          n={2}
-          step={step}
-          done={!!current && hasProxy}
-          title='出口'
-          lead={
-            !current
-              ? '槽位就绪后绑一条 SOCKS5，换票与转发都走它。'
-              : hasProxy
-                ? '已绑到本槽。改选或粘贴新行会盖掉这条。'
-                : '转发必须走槽上的出口。选一条现成的，或粘贴一行新的。'
-          }
-        >
-          {current && !pinned ? (
-            <ImportProxyStep vmId={current.id} nodeId={current.node_id} />
-          ) : null}
-        </Step>
-
-        <Step
-          n={3}
-          step={step}
-          done={!!pinned || !!current?.has_token}
-          title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
-          lead={
-            !current || !hasProxy
-              ? '出口绑好后在这里换票：Cookie、授权链接或官方 Claude Code。'
-              : isCodexVm(current)
-                ? 'Codex OAuth 或账号文件（auth.json）。不要用 Setup Token / Console Key。'
-                : 'Cookie、授权链接或官方 Claude Code，都经刚绑的出口。成功后留在本页看初装。'
-          }
-        >
-          {current && hasProxy && !pinned ? (
-            <div className='space-y-3'>
-              <CredentialPanel
-                vm={current}
-                onCommitted={(data, target, what) =>
-                  void afterCommit(data, target, what)
-                }
-              />
-              <Button size='sm' variant='ghost' onClick={finishWithoutImport}>
-                先到这里，稍后导入账号
-              </Button>
-            </div>
-          ) : null}
-        </Step>
-
-        <Step
-          n={4}
-          step={step}
-          done={false}
-          title='上线'
-          lead={
-            pinned
-              ? undefined
-              : '账号写入后：Claude OAuth 槽自动跑官方初装，完成即可调度。'
-          }
-        >
-          {pinned ? (
-            <div className='space-y-4'>
-              <div className='flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2.5'>
-                <StatusMark
-                  variant='pill'
-                  tone={
-                    running
-                      ? { key: 'run', text: '运行中', cls: 'ok' }
-                      : { key: 'run', text: '未开机', cls: 'none' }
-                  }
-                />
-                <span className='min-w-0 text-sm break-all'>
-                  {pinned.email ||
-                    (isCodexVm(pinned) ? 'GPT OAuth 已写入' : '凭证已写入')}
-                </span>
-                <div className='ms-auto flex items-center gap-2'>
-                  {!running ? (
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      onClick={() => start.mutate(pinned.id)}
-                      disabled={start.isPending}
-                      loading={start.isPending}
-                    >
-                      开机
-                    </Button>
-                  ) : null}
-                </div>
+                ) : null}
               </div>
+            </div>
 
-              {isCodexVm(pinned) ? (
-                <p className='text-xs text-muted-foreground'>
-                  {isHostRuntimeVm(pinned)
-                    ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'
-                    : 'GPT 槽不跑 Claude 官方初装。'}
-                </p>
-              ) : credType === 'oauth' ? (
-                <div className='space-y-2 rounded-lg border p-3'>
-                  {autoOff ? (
-                    <p className='text-xs text-muted-foreground'>
-                      设置里关闭了换票后自动初装，可在下面手动执行。
-                    </p>
+            {isCodexVm(pinned) ? (
+              <p className='text-xs text-muted-foreground'>
+                {isHostRuntimeVm(pinned)
+                  ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'
+                  : 'GPT 槽不跑 Claude 官方初装。'}
+              </p>
+            ) : credType === 'oauth' ? (
+              <div className='space-y-2 rounded-lg border p-3'>
+                {autoOff ? (
+                  <p className='text-xs text-muted-foreground'>
+                    设置里关闭了换票后自动初装，可在下面手动执行。
+                  </p>
+                ) : null}
+                <div className='flex items-center gap-2'>
+                  <StatusMark tone={bootTone} variant='pill' />
+                  {bootStatus?.step ? (
+                    <span className='text-xs text-muted-foreground'>
+                      {officialCcStepLabel(bootStatus.step)}
+                    </span>
                   ) : null}
-                  <div className='flex items-center gap-2'>
-                    <StatusMark tone={bootTone} variant='pill' />
-                    {bootStatus?.step ? (
-                      <span className='text-xs text-muted-foreground'>
-                        {officialCcStepLabel(bootStatus.step)}
-                      </span>
+                </div>
+                <OfficialCcTrack cc={bootStatus} />
+                <OfficialCcFacts cc={bootStatus} />
+                {bootStatus?.error ? (
+                  <div className='space-y-1 text-xs'>
+                    <p className='text-[color:var(--status-bad)]'>
+                      {bootStatus.error}
+                    </p>
+                    {officialCcErrorHint(bootStatus.error) ? (
+                      <p className='text-muted-foreground'>
+                        {officialCcErrorHint(bootStatus.error)}
+                      </p>
                     ) : null}
                   </div>
-                  <OfficialCcTrack cc={bootStatus} />
-                  <OfficialCcFacts cc={bootStatus} />
-                  {bootStatus?.error ? (
-                    <div className='space-y-1 text-xs'>
-                      <p className='text-[color:var(--status-bad)]'>
-                        {bootStatus.error}
-                      </p>
-                      {officialCcErrorHint(bootStatus.error) ? (
-                        <p className='text-muted-foreground'>
-                          {officialCcErrorHint(bootStatus.error)}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  {pendingBootstrap || bootStatus?.status === 'error' ? (
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      onClick={() =>
-                        bootstrap.mutate(pendingBootstrap || pinnedId)
-                      }
-                      disabled={bootstrap.isPending}
-                      loading={bootstrap.isPending}
-                    >
-                      重试官方初装
-                    </Button>
-                  ) : null}
-                  {boot.error ? (
-                    <p className='text-xs text-[color:var(--status-bad)]'>
-                      {importErrorMessage(boot.error)}
-                    </p>
-                  ) : null}
-                </div>
-              ) : (
-                <p className='text-xs text-muted-foreground'>
-                  {credType === 'apikey'
-                    ? 'Console Key 不跑官方初装。'
-                    : 'Setup Token 不跑官方初装。'}
-                </p>
-              )}
-
-              <div className='flex flex-wrap items-center gap-2 border-t pt-4'>
-                <Button size='sm' onClick={restart}>
-                  再上线一台
-                </Button>
-                <Button size='sm' variant='ghost' asChild>
-                  <Link to='/vm/$id' params={{ id: pinned.id }}>
-                    打开槽位详情
-                  </Link>
-                </Button>
+                ) : null}
+                {pendingBootstrap || bootStatus?.status === 'error' ? (
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    onClick={() =>
+                      bootstrap.mutate(pendingBootstrap || pinnedId)
+                    }
+                    disabled={bootstrap.isPending}
+                    loading={bootstrap.isPending}
+                  >
+                    重试官方初装
+                  </Button>
+                ) : null}
+                {boot.error ? (
+                  <p className='text-xs text-[color:var(--status-bad)]'>
+                    {importErrorMessage(boot.error)}
+                  </p>
+                ) : null}
               </div>
-            </div>
-          ) : null}
-        </Step>
-      </div>
+            ) : (
+              <p className='text-xs text-muted-foreground'>
+                {credType === 'apikey'
+                  ? 'Console Key 不跑官方初装。'
+                  : 'Setup Token 不跑官方初装。'}
+              </p>
+            )}
 
-      <aside
-        aria-label='进度与规格'
-        className='sticky top-20 hidden space-y-6 lg:block'
-      >
-        <Stepper
-          layout='rail'
-          current={step}
-          natural={natural}
-          captions={captions}
-          onGo={stepBack}
-        />
-        {sheetRows ? (
-          <div className='space-y-3 border-t pt-5'>
-            <h2 className='text-xs font-medium text-muted-foreground'>
-              {current ? '这台槽' : '将要创建'}
-            </h2>
-            <SpecSheet rows={sheetRows} />
+            <div className='flex flex-wrap items-center gap-2 border-t pt-4'>
+              <Button size='sm' onClick={restart}>
+                再上线一台
+              </Button>
+              <Button size='sm' variant='ghost' asChild>
+                <Link to='/vm/$id' params={{ id: pinned.id }}>
+                  打开槽位详情
+                </Link>
+              </Button>
+            </div>
           </div>
         ) : null}
-      </aside>
-    </div>
+      </Step>
+    </OnboardSteps>
   )
 }

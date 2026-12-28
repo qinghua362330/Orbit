@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { AboutPane } from './about-pane'
 import {
   geminiHostUpgradeHint,
@@ -18,6 +18,14 @@ import {
   versionQueryOptions,
   type ReleaseStatus,
 } from './queries'
+
+// These contracts cover the upstream updater. The deployment-specific
+// AboutPane is exercised with the actual build flags in settings-ops-audit.
+vi.hoisted(() => {
+  vi.stubEnv('VITE_TERMINAL_PLATFORM', undefined)
+  vi.stubEnv('VITE_TERMINAL_KVM', undefined)
+  vi.stubEnv('BASE_URL', '/')
+})
 
 function renderStatus(
   overrides: Partial<ReleaseStatus>,
@@ -61,6 +69,12 @@ function renderStatus(
 }
 
 describe('release check display', () => {
+  it('offers the upstream fallback when the server supplies no upgrade command', () => {
+    const html = renderStatus({ upgrade_command: '' })
+    expect(html).toContain('复制命令')
+    expect(html).toContain('sudo bash -s -- upgrade')
+  })
+
   it('never labels a failed check as up to date (including older API responses)', () => {
     const html = renderStatus({ source_error: 'github_http_503' })
     expect(html).not.toContain('已是最新')

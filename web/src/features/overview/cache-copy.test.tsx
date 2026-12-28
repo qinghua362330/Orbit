@@ -12,6 +12,10 @@ import { LS_TOKEN } from '@/lib/session'
 import { OverviewPage } from './index'
 import { OverviewSkeleton } from './overview-skeleton'
 
+const { mount, panelUrl } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
+
 const overviewState = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
   queryKeys: [] as Array<readonly unknown[]>,
@@ -100,7 +104,7 @@ describe('/overview route loader', () => {
 
   function stubSession(hasToken: boolean) {
     const store = new Map(hasToken ? [[LS_TOKEN, 'panel-token']] : [])
-    vi.stubGlobal('location', { hostname: 'console.example' })
+    vi.stubGlobal('location', new URL(`https://console.example${mount}/cc`))
     vi.stubGlobal('document', { cookie: '' })
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => store.get(key) ?? null,
@@ -158,8 +162,8 @@ describe('/overview route loader', () => {
     const loaderResult = runOverviewLoader(queryClient)
     expect(loaderResult).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      '/api/panel/dashboard'
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      panelUrl('/api/panel/dashboard')
     )
 
     // 仍在请求中时再次触发 loader，应复用在途请求而不重发。

@@ -21,6 +21,10 @@ import { terminalMenuGroups } from './vm-action-menu'
 import { partitionBatchTargets, runVmBatchOperation } from './vm-batch-model'
 import { sortVms } from './vm-table'
 
+const { panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 vi.mock('@tanstack/react-router', async (original) => ({
   ...(await original<typeof import('@tanstack/react-router')>()),
   Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
@@ -59,8 +63,7 @@ function local() {
     origin: 'http://127.0.0.1:8787',
   })
   vi.stubGlobal('localStorage', {
-    getItem: (name: string) =>
-      name === 'kin_console_token' ? 'test-admin' : null,
+    getItem: (name: string) => (name === tokenKey ? 'test-admin' : null),
   })
 }
 afterEach(() => vi.unstubAllGlobals())
@@ -208,7 +211,7 @@ describe('终端槽位列表', () => {
     }
     expect(fetch.mock.calls).toHaveLength(4)
     for (const [url, init] of fetch.mock.calls) {
-      expect(url).toBe('/api/panel/terminal-slots')
+      expect(url).toBe(panelUrl('/api/panel/terminal-slots'))
       expect(init?.method ?? 'GET').toBe('GET')
     }
   })
@@ -269,8 +272,10 @@ describe('终端槽位列表', () => {
     expect(await client.fetchQuery(live)).toEqual(report)
     expect(await client.fetchQuery(stopped)).toEqual(report)
     expect(fetch.mock.calls.map(([path]) => path)).toEqual([
-      '/api/panel/terminal-slots/slot2/v1/overview?limit=0&since_ms=123',
-      '/api/panel/terminal-slots/slot2/snapshot',
+      panelUrl(
+        '/api/panel/terminal-slots/slot2/v1/overview?limit=0&since_ms=123'
+      ),
+      panelUrl('/api/panel/terminal-slots/slot2/snapshot'),
     ])
   })
   it('原版列表和方格共用实际计数，保留原版菜单顺序，不向旧槽发送操作', () => {

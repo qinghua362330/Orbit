@@ -7,7 +7,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Segmented } from '@/components/choice-tiles'
+import { ChoiceTiles } from '@/components/choice-tiles'
+import { PlatformChip } from '@/components/platform-chip'
 import { useCloseGuard, useWriteBusy } from '@/features/vm/vm-write-guard'
 import { TerminalSlotForm } from './terminal-slot-form'
 import { useTerminalSlots } from './terminal-slots'
@@ -40,13 +41,48 @@ export function CreateVmDialog({
       >
         <DialogHeader>
           <DialogTitle>创建槽位</DialogTitle>
-          <DialogDescription>创建后可在槽位列表中管理。</DialogDescription>
+          <DialogDescription>
+            {linuxTerminals
+              ? '快速创建槽位。要逐步选择出口、导入账号并上线，请使用「导入」页。'
+              : '创建后可在槽位列表中管理。'}
+          </DialogDescription>
         </DialogHeader>
         {open ? (
           <CreateVmBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
         ) : null}
       </DialogContent>
     </Dialog>
+  )
+}
+
+export function SlotPlatform({
+  value,
+  onChange,
+}: {
+  value: 'claude' | 'gpt'
+  onChange: (platform: 'claude' | 'gpt') => void
+}) {
+  return (
+    <section className='space-y-2' id='jump-slot-platform'>
+      <h4 className='text-sm font-semibold'>平台</h4>
+      <ChoiceTiles
+        label='槽位平台'
+        value={value}
+        onChange={onChange}
+        choices={[
+          {
+            value: 'claude',
+            title: <PlatformChip kind='claude' />,
+            detail: '原版 Claude Code 和 Rust 终端，独立保存登录与会话。',
+          },
+          {
+            value: 'gpt',
+            title: <PlatformChip kind='codex' />,
+            detail: '默认使用宿主机 Codex 内核，也可选择容器或虚拟机。',
+          },
+        ]}
+      />
+    </section>
   )
 }
 
@@ -69,16 +105,11 @@ export function CreateVmBody({
   return (
     <div className='space-y-3'>
       {linuxTerminals && !nodeId && (
-        <Segmented
-          label='槽位平台'
+        <SlotPlatform
           value={platform}
           onChange={(next) => {
             if (!busy('切换平台')) setPlatform(next)
           }}
-          options={[
-            { value: 'claude', label: 'Claude Code' },
-            { value: 'gpt', label: 'Codex' },
-          ]}
         />
       )}
       {platform === 'gpt' ? (

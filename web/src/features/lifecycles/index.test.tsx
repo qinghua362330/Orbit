@@ -31,6 +31,10 @@ import {
   lifecycleStatusMeta,
 } from './labels'
 
+const { mount, panelUrl } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
+
 const queryState = vi.hoisted(() => ({
   role: 'user' as 'user' | 'admin' | 'super',
   policies: [] as Record<string, unknown>[],
@@ -365,10 +369,7 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
 
   beforeEach(() => {
     const store = new Map<string, string>()
-    vi.stubGlobal('location', {
-      hostname: 'console.example',
-      protocol: 'https:',
-    })
+    vi.stubGlobal('location', new URL(`https://console.example${mount}/cc`))
     vi.stubGlobal('document', { cookie: '' })
     vi.stubGlobal('localStorage', {
       getItem: (k: string) => store.get(k) ?? null,
@@ -458,17 +459,21 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
-      '/api/panel/credentials/lifecycles?provider=anthropic&status=revoked%2Cbanned&q=test%40example.com&sort=total_cost_desc&limit=20&offset=0&include_summary=1'
+      panelUrl(
+        '/api/panel/credentials/lifecycles?provider=anthropic&status=revoked%2Cbanned&q=test%40example.com&sort=total_cost_desc&limit=20&offset=0&include_summary=1'
+      )
     )
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
-      '/api/panel/credentials/lifecycles/events?provider=gemini&event_type=auto_close_scheduled%2Cauto_closed&limit=50'
+      panelUrl(
+        '/api/panel/credentials/lifecycles/events?provider=gemini&event_type=auto_close_scheduled%2Cauto_closed&limit=50'
+      )
     )
     expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
-      '/api/panel/vms/vm-09/auto-stop/cancel'
+      panelUrl('/api/panel/vms/vm-09/auto-stop/cancel')
     )
     expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('POST')
     expect(String(fetchMock.mock.calls[3]?.[0])).toBe(
-      '/api/panel/gemini/environments/gem-01/auto-stop/cancel'
+      panelUrl('/api/panel/gemini/environments/gem-01/auto-stop/cancel')
     )
     expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('POST')
   })

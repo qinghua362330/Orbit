@@ -13,6 +13,10 @@ import { SettingsPage } from './index'
 import { healthProbeQueryOptions, routingQueryOptions } from './queries'
 import { TerminalQuotaProbe } from './terminal-probe'
 
+const { linux, mount, tokenKey } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
+
 const ui = vi.hoisted(() => ({
   tab: 'anthropic-probe',
   buttons: new Map<string, { disabled?: boolean; click: () => void }>(),
@@ -272,14 +276,55 @@ describe('设置里的原生订阅额度探测', () => {
     expect(page).not.toContain('%')
     expect(page).not.toContain('已更新')
   })
-  it('停机和演示槽没有额度按钮，普通部署不显示原生区域', () => {
+  it('停机和演示槽没有额度按钮', () => {
     client.setQueryData(terminalListKey, [demo, stopped])
     expect(render()).toContain('暂无运行中的原生槽')
     expect(ui.buttons.has('刷新全部额度')).toBe(false)
-    vi.stubGlobal('location', {
-      hostname: 'remote.example',
-      origin: 'https://remote.example',
-    })
+  })
+  it('远端明文 HTTP 不显示原生额度和缓存', () => {
+    vi.stubGlobal('location', new URL(`http://remote.example${mount}/cc`))
     expect(render()).toBe('')
+    expect(api).not.toHaveBeenCalled()
+  })
+  it('远端 HTTPS 仅 Linux 启用原生额度，刷新固定使用面板同源挂载路径', async () => {
+    const base = 'https://remote.example' + mount
+    vi.stubGlobal('location', new URL(base + '/cc'))
+    if (!linux) {
+      expect(render()).toBe('')
+      expect(api).not.toHaveBeenCalled()
+      return
+    }
+    const storage = new Map([
+      ['kin_api_base', 'https://stale.example'],
+      [tokenKey, 'fixture-token'],
+    ])
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+    })
+    const fetch = vi.fn(async () => Response.json({ ok: true, data: sample() }))
+    vi.stubGlobal('fetch', fetch)
+    const original =
+      await vi.importActual<typeof import('@/lib/api')>('@/lib/api')
+    vi.mocked(api).mockImplementationOnce(original.api)
+    expect(render()).toContain('刷新额度 原生二')
+    expect(fetch).not.toHaveBeenCalled()
+    ui.buttons.get('刷新额度 原生二')!.click()
+    await vi.waitFor(() =>
+      expect(client.getQueryData(quotaKey(docker))).toMatchObject({
+        status: 'ok',
+      })
+    )
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      base + '/api/panel/terminal-slots/slot5852/quota',
+      expect.objectContaining({
+        mode: 'same-origin',
+        redirect: 'error',
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer fixture-token',
+        }),
+        body: JSON.stringify({ refresh: true }),
+      })
+    )
   })
 })

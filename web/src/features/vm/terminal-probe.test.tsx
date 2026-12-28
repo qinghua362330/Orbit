@@ -6,6 +6,10 @@ import { TerminalProbeCard } from './terminal-probe-card'
 import type { TerminalSlot } from './terminal-slots'
 import { TestChatResultCard } from './test-chat-result-card'
 
+const { linux, mount, panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const session = '00000000-0000-4000-8000-000000000001'
 const vm: TerminalSlot = {
   id: 'slot2',
@@ -21,8 +25,7 @@ const vm: TerminalSlot = {
 function local(origin = 'http://localhost:8787') {
   vi.stubGlobal('location', { hostname: new URL(origin).hostname, origin })
   vi.stubGlobal('localStorage', {
-    getItem: (name: string) =>
-      name === 'kin_console_token' ? 'fixture-admin' : null,
+    getItem: (name: string) => (name === tokenKey ? 'fixture-admin' : null),
   })
 }
 
@@ -181,8 +184,8 @@ describe('测试对话', () => {
       vi.fn()
     )
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-      '/api/panel/terminal-slots/slot2/key',
-      '/v1/messages',
+      panelUrl('/api/panel/terminal-slots/slot2/key'),
+      mount + '/v1/messages',
     ])
     const request = fetch.mock.calls[1][1]!
     expect(new Headers(request.headers).get('X-Session-ID')).toBe(session)
@@ -194,7 +197,7 @@ describe('测试对话', () => {
     })
   })
   it('同源取 Key 后调用用户接口，仅后续消息携带会话 ID，逐块解码中文', async () => {
-    local()
+    local(linux ? 'https://panel.example' : undefined)
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(fixture())
@@ -212,11 +215,23 @@ describe('测试对话', () => {
     const second = await probeTerminal(vm, '二', first.session, signal, update)
     expect(JSON.stringify(second)).not.toContain('offline-fixture')
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-      '/api/panel/terminal-slots/slot2/key',
-      '/v1/messages',
-      '/api/panel/terminal-slots/slot2/key',
-      '/v1/messages',
+      panelUrl('/api/panel/terminal-slots/slot2/key'),
+      mount + '/v1/messages',
+      panelUrl('/api/panel/terminal-slots/slot2/key'),
+      mount + '/v1/messages',
     ])
+    for (const index of [0, 2]) {
+      const request = fetch.mock.calls[index][1]!
+      expect(request).toMatchObject({
+        credentials: 'include',
+        mode: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+      })
+      const headers = new Headers(request.headers)
+      expect(headers.get('Authorization')).toBe('Bearer fixture-admin')
+      expect(headers.has('x-api-key')).toBe(false)
+    }
     for (const index of [1, 3]) {
       const request = fetch.mock.calls[index][1]!
       expect(request).toMatchObject({
@@ -238,7 +253,7 @@ describe('测试对话', () => {
       })
     }
   })
-  it('拒绝远端、串会话或不完整的响应，不自动重试', async () => {
+  it('拒绝不受支持的来源、串会话或不完整的响应，不自动重试', async () => {
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(fixture())
@@ -248,8 +263,10 @@ describe('测试对话', () => {
     vi.stubGlobal('fetch', fetch)
     const run = (sid = '') =>
       probeTerminal(vm, '一', sid, new AbortController().signal, vi.fn())
-    local('https://example.com')
-    await expect(run()).rejects.toThrow('仅支持本机同源测试')
+    local(linux ? 'http://example.com' : 'https://example.com')
+    await expect(run()).rejects.toThrow(
+      linux ? '请从同源 HTTPS 面板发起测试' : '仅支持本机同源测试'
+    )
     expect(fetch).not.toHaveBeenCalled()
     local()
     await expect(run(session.replace(/1$/, '2'))).rejects.toThrow(

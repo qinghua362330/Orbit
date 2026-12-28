@@ -7,6 +7,10 @@ import {
 } from './terminal-models'
 import type { TerminalSlot } from './terminal-slots'
 
+const { panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const vm: TerminalSlot = {
   id: 'slot7',
   name: '测试',
@@ -89,8 +93,7 @@ describe('原生终端模型', () => {
       origin: 'http://127.0.0.1:8787',
     })
     vi.stubGlobal('localStorage', {
-      getItem: (name: string) =>
-        name === 'kin_console_token' ? 'admin-fixture' : null,
+      getItem: (name: string) => (name === tokenKey ? 'admin-fixture' : null),
     })
     const fetch = vi
       .fn<typeof globalThis.fetch>()
@@ -118,14 +121,17 @@ describe('原生终端模型', () => {
     const second = terminalModelOptions({ ...vm, id: 'slot8' }, true)
     expect((await client.fetchQuery(second)).preferred).toBe('haiku')
     expect(fetch.mock.calls.map(([path]) => path)).toEqual([
-      '/api/panel/terminal-slots/slot7/v1/models',
-      '/api/panel/terminal-slots/slot8/v1/models',
+      panelUrl('/api/panel/terminal-slots/slot7/v1/models'),
+      panelUrl('/api/panel/terminal-slots/slot8/v1/models'),
     ])
     expect(fetch.mock.calls[0][1]).toMatchObject({
       cache: 'no-store',
       mode: 'same-origin',
       redirect: 'error',
     })
+    const headers = new Headers(fetch.mock.calls[0][1]?.headers)
+    expect(headers.get('Authorization')).toBe('Bearer admin-fixture')
+    expect(headers.has('x-api-key')).toBe(false)
     expect(JSON.stringify(client.getQueryData(live.queryKey))).not.toContain(
       'ignored'
     )

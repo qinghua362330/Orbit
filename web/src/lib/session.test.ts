@@ -4,14 +4,26 @@ import {
   LS_BASE,
   LS_TOKEN,
   LS_USER,
+  apiBase,
   hasSession,
   setApiBase,
   setSession,
 } from './session'
 
+const mount = vi.hoisted(() => {
+  const path = (import.meta.env.VITE_PANEL_BASE || '').replace(/\/$/, '')
+  if (path) vi.stubEnv('BASE_URL', path + '/')
+  return path
+})
+const fixed = !!mount || import.meta.env.VITE_TERMINAL_PLATFORM === 'linux'
+
 function installBrowser(hostname: string) {
   const values = new Map<string, string>()
-  vi.stubGlobal('location', { hostname, protocol: 'https:' })
+  vi.stubGlobal('location', {
+    hostname,
+    protocol: 'https:',
+    origin: 'https://' + hostname,
+  })
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
@@ -50,17 +62,23 @@ describe('panel session storage', () => {
     expect(hasSession()).toBe(false)
   })
 
-  it('keeps the bearer fallback for a separate API origin', () => {
+  it('only accepts a separate API origin on configurable deployments', () => {
     const values = installBrowser('localhost')
     setApiBase('http://127.0.0.1:8787')
 
     setSession('secret-token', 'admin')
 
-    expect(values.get(LS_BASE)).toBe('http://127.0.0.1:8787')
+    if (fixed) {
+      expect(values.has(LS_BASE)).toBe(false)
+      expect(apiBase()).toBe('https://localhost' + mount)
+    } else {
+      expect(values.get(LS_BASE)).toBe('http://127.0.0.1:8787')
+      expect(apiBase()).toBe('http://127.0.0.1:8787')
+    }
     expect(values.get(LS_TOKEN)).toBe('secret-token')
   })
 
-  it('calls the server logout endpoint without a readable bearer token', async () => {
+  it('calls the server logout endpoint on the current panel', async () => {
     installBrowser('console.example')
     const fetchMock = vi
       .fn()
@@ -71,7 +89,14 @@ describe('panel session storage', () => {
     logoutRequest()
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/panel/logout')
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      (fixed ? location.origin + mount : '') + '/api/panel/logout'
+    )
+    if (fixed)
+      expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+        mode: 'same-origin',
+        redirect: 'error',
+      })
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
       method: 'POST',
       credentials: 'include',

@@ -19,6 +19,10 @@ import {
   type RecoverReport,
 } from './vm-recovery-types'
 
+const { mount, panelUrl } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const captured = vi.hoisted(() => ({
   mutation: null as UseMutationOptions<RecoverReport, Error, string> | null,
   success: vi.fn(),
@@ -93,10 +97,7 @@ describe('recovery diagnosis rendering', () => {
     'refreshes full checks without caching compact recovery diagnostics (ok=%s)',
     async (ok) => {
       const values = new Map<string, string>()
-      vi.stubGlobal('location', {
-        hostname: 'console.example',
-        protocol: 'https:',
-      })
+      vi.stubGlobal('location', new URL(`https://console.example${mount}/cc`))
       vi.stubGlobal('document', { cookie: '' })
       vi.stubGlobal('localStorage', {
         getItem: (key: string) => values.get(key) ?? null,
@@ -172,8 +173,8 @@ describe('recovery diagnosis rendering', () => {
         const mutation = new MutationObserver(client, captured.mutation!)
         await mutation.mutate(vm.id)
         expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-          '/api/panel/vms/vm-a/recover',
-          '/api/panel/vms/vm-a/diagnose',
+          panelUrl('/api/panel/vms/vm-a/recover'),
+          panelUrl('/api/panel/vms/vm-a/diagnose'),
         ])
         expect(samples.length).toBeGreaterThan(0)
         expect(

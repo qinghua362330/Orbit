@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
 import {
   ARTIFACT_ACCESS_QUERY_KEY,
   artifactCatalogQueryKey,
@@ -45,13 +47,13 @@ function baseSnapshot(
   }
 }
 
-function renderStatus(status: MaintenanceStatus) {
+function renderStatus(
+  status: MaintenanceStatus,
+  inventory: GeminiInventory = { available: true, environments: [] }
+) {
   const client = new QueryClient()
   client.setQueryData(maintenanceQueryOptions.queryKey, status)
-  client.setQueryData(['panel', 'gemini-environments'], {
-    available: true,
-    environments: [],
-  })
+  client.setQueryData(['panel', 'gemini-environments'], inventory)
   try {
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
@@ -179,16 +181,55 @@ test('maps check ids, check codes, and failed job error codes to Chinese with se
   )
 })
 
-test('bootstrap notice offers both local prepare-gemini script and remote curl command', () => {
+test('bootstrap scripts stay limited to legacy deployments with a live runtime', () => {
   const html = renderStatus({
     available: false,
     bootstrap_required: true,
     code: 'gemini_maintenance_unavailable',
   })
-  expect(html).toContain(GEMINI_LOCAL_PREPARE_COMMAND)
-  expect(html).toContain(GEMINI_INSTALL_COMMAND)
-  expect(html).toContain('复制本地命令')
-  expect(html).toContain('复制远程命令')
+  if (linuxTerminals) {
+    expect(html).toContain('检查本实例的 Gemini 维护服务')
+    expect(html).not.toContain('sudo bash')
+  } else {
+    expect(html).toContain(GEMINI_LOCAL_PREPARE_COMMAND)
+    expect(html).toContain(GEMINI_INSTALL_COMMAND)
+    expect(html).toContain('复制本地命令')
+    expect(html).toContain('复制远程命令')
+  }
+})
+
+test('keeps maintenance checks when the runtime is unreachable or stale', () => {
+  const html = renderStatus(
+    baseSnapshot({
+      host_bundle_version: '1.5.094',
+      control_plane_version: '1.5.114',
+    }),
+    {
+      available: true,
+      stale: true,
+      host_error: 'gemini_host_timeout',
+      environments: [],
+    }
+  )
+  expect(html).toContain('响应超时')
+  expect(html).toContain('上次读取')
+  expect(html).toContain('刷新环境')
+  expect(html).toContain('刷新状态')
+  expect(html).not.toContain('暂无 Gemini 环境')
+  expect(html).not.toContain('prepare-gemini')
+})
+
+test('distinguishes an unconfigured runtime from a connected empty inventory', () => {
+  const render = (payload_state: GeminiInventory['payload_state']) =>
+    renderStatus(baseSnapshot(), {
+      available: true,
+      payload_state,
+      environments: [],
+    })
+  expect(render('not_configured')).toContain('缺少签名载荷安装源或发行公钥')
+  expect(render('not_configured')).not.toContain('暂无 Gemini 环境')
+  expect(render('installed')).toContain('暂无 Gemini 环境')
+  expect(render('installed')).not.toContain('运行服务未连接')
 })
 
 test('warns and displays version-pinned prepare-gemini command when host bundle lags behind control plane (#2925)', () => {
@@ -263,13 +304,13 @@ describe('classifyMaintenanceSubmitError', () => {
 })
 
 describe('CRAGGemini one-click download and system install UI', () => {
-  function renderWithCatalog(status: MaintenanceStatus) {
+  function renderWithCatalog(
+    status: MaintenanceStatus,
+    inventory: GeminiInventory = { available: true, environments: [] }
+  ) {
     const client = new QueryClient()
     client.setQueryData(maintenanceQueryOptions.queryKey, status)
-    client.setQueryData(['panel', 'gemini-environments'], {
-      available: true,
-      environments: [],
-    })
+    client.setQueryData(['panel', 'gemini-environments'], inventory)
     client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
       products: {
         crag: { download_available: false },
@@ -308,6 +349,30 @@ describe('CRAGGemini one-click download and system install UI', () => {
     }
   }
 
+  test('disconnected runtime never offers legacy installation via either card', () => {
+    const html = renderWithCatalog(
+      {
+        available: false,
+        bootstrap_required: true,
+        code: 'gemini_maintenance_unavailable',
+      },
+      {
+        available: false,
+        host_error: 'gemini_host_socket_missing',
+        environments: [],
+      }
+    )
+    expect(html).toContain('网关找不到 Gemini 控制接口')
+    expect(html).toContain('CRAGGemini 签名包')
+    expect(html).toContain('维护服务没有连接')
+    expect(html).toContain('刷新环境')
+    expect(html).toContain('刷新状态')
+    expect(html).not.toContain('暂无 Gemini 环境')
+    expect(html).not.toContain('sudo bash')
+    expect(html).not.toContain('复制一键安装命令')
+    expect(html).not.toContain('复制本地命令')
+  })
+
   test('omits manual file picker and shows one-click system install/update plus direct tar.gz package download', () => {
     const upgradeHtml = renderWithCatalog(baseSnapshot())
     expect(upgradeHtml).toContain('CRAGGemini 一键下载与安装')
@@ -335,9 +400,14 @@ describe('CRAGGemini one-click download and system install UI', () => {
       bootstrap_required: true,
       code: 'gemini_maintenance_unavailable',
     })
-    expect(bootstrapHtml).toContain('下载完整安装包 (.tar.gz)')
-    expect(bootstrapHtml).toContain('复制一键安装命令')
-    expect(bootstrapHtml).toContain('sudo bash install.sh')
+    if (linuxTerminals) {
+      expect(bootstrapHtml).not.toContain('复制一键安装命令')
+      expect(bootstrapHtml).not.toContain('sudo bash install.sh')
+    } else {
+      expect(bootstrapHtml).toContain('下载完整安装包 (.tar.gz)')
+      expect(bootstrapHtml).toContain('复制一键安装命令')
+      expect(bootstrapHtml).toContain('sudo bash install.sh')
+    }
   })
 
   test('GeminiTestPanelFallback renders form-section loading skeleton with status semantics', () => {
@@ -352,6 +422,11 @@ describe('CRAGGemini one-click download and system install UI', () => {
 
   test('renders accessible live status regions for bootstrap and host bundle drift notices', () => {
     const driftClient = new QueryClient()
+    driftClient.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      payload_state: 'installed',
+      environments: [],
+    })
     driftClient.setQueryData(
       maintenanceQueryOptions.queryKey,
       baseSnapshot({

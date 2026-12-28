@@ -1,6 +1,7 @@
 import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import { canOpenPath } from '@/config/nav'
 import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
 import {
   CheckCircle2,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { isApiError } from '@/lib/api'
+import { linuxTerminals } from '@/lib/deployment'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
@@ -50,11 +52,13 @@ import {
   cragHostStatusQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
+import { isTerminalPanel, terminalListKey } from '@/features/vm/terminal-slots'
 import { ArtifactDownload } from './artifact-download'
 import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
 import {
+  codexStatusKey,
   installKernelTargets,
   cancelKernelInstall,
   kernelCatalogQueryOptions,
@@ -66,6 +70,7 @@ import {
   type KernelInstallItem,
   type KernelTarget,
 } from './queries'
+import { TerminalInstallations } from './terminal-installations'
 
 const LazyKernelLicenseBody = lazy(() =>
   import('./license-dialog').then((m) => ({ default: m.KernelLicenseBody }))
@@ -129,6 +134,13 @@ export function WrapSamplePage() {
   const dashboard = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const canEdit = me.data?.role === 'admin'
+  const showTerminals =
+    canEdit &&
+    !me.isError &&
+    canOpenPath(me.data?.views, '/vm') &&
+    (linuxTerminals || isTerminalPanel())
+  const loading = catalog.isLoading || dashboard.isLoading
+  const error = catalog.error || dashboard.error
   const cragHost = useQuery({
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
@@ -604,6 +616,15 @@ export function WrapSamplePage() {
               if (canEdit) {
                 void cragHost.refetch()
                 void qc.refetchQueries?.({
+                  queryKey: codexStatusKey,
+                  type: 'active',
+                })
+                if (showTerminals)
+                  void qc.refetchQueries?.({
+                    queryKey: terminalListKey,
+                    type: 'active',
+                  })
+                void qc.refetchQueries?.({
                   queryKey: maintenanceQueryOptions.queryKey,
                 })
                 void qc.refetchQueries?.({
@@ -618,17 +639,17 @@ export function WrapSamplePage() {
         </div>
       }
     >
-      <QueryGate
-        loading={catalog.isLoading || dashboard.isLoading}
-        error={catalog.error || dashboard.error}
-        skeleton={
-          <div className='space-y-6'>
-            <Skeleton className='h-48 rounded-xl' />
-            <Skeleton className='h-80 rounded-xl' />
-          </div>
-        }
-      >
-        <div className='space-y-7 motion-reduce:[&_svg]:animate-none'>
+      <div className='space-y-7 motion-reduce:[&_svg]:animate-none'>
+        <QueryGate
+          loading={loading}
+          error={error}
+          skeleton={
+            <div className='space-y-6'>
+              <Skeleton className='h-48 rounded-xl' />
+              <Skeleton className='h-80 rounded-xl' />
+            </div>
+          }
+        >
           <JumpBar
             items={[
               ...(catalog.data?.kernels.map((product) => ({
@@ -904,16 +925,22 @@ export function WrapSamplePage() {
               />
             </div>
           </section>
-
+        </QueryGate>
+        {showTerminals && (
+          <TerminalInstallations
+            canImport={canOpenPath(me.data?.views, '/import')}
+          />
+        )}
+        {!loading && !error && (!showTerminals || rows.length > 0 || job) && (
           <section
-            id='jump-kernel-vms'
+            id={showTerminals ? 'jump-kernel-managed' : 'jump-kernel-vms'}
             aria-labelledby='kernel-vms-heading'
             className='space-y-3'
           >
             <div className='flex flex-wrap items-end justify-between gap-3'>
               <div>
                 <h3 id='kernel-vms-heading' className='text-lg font-semibold'>
-                  VM 安装
+                  {showTerminals ? '传统 Claude VM' : 'VM 安装'}
                 </h3>
                 <p className='mt-1 text-base text-muted-foreground sm:text-sm'>
                   按所选内核重装并重启，完成后恢复调度状态。
@@ -1298,8 +1325,8 @@ export function WrapSamplePage() {
               </p>
             ) : null}
           </section>
-        </div>
-      </QueryGate>
+        )}
+      </div>
       <ConfirmDialog
         open={confirm != null}
         onOpenChange={(open) => {

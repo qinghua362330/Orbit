@@ -1,8 +1,12 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiDemo } from './api-demo'
 import { WelcomeClientSnippets } from './client-snippets'
 import { WelcomeModuleGuide } from './module-guide'
+
+const { linux, mount } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ to, children }: { to: string; children: string }) => (
@@ -11,6 +15,10 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 describe('API module guide', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('points API to upstream channels and keeps client keys separate', () => {
     const html = renderToStaticMarkup(<WelcomeModuleGuide views={null} />)
 
@@ -22,6 +30,8 @@ describe('API module guide', () => {
   })
 
   it('renders accessible Radix Tabs with tabpanel and external copy button in ApiDemo and WelcomeClientSnippets', () => {
+    const panel = new URL(`https://console.example${mount}/cc`)
+    vi.stubGlobal('location', panel)
     const demoHtml = renderToStaticMarkup(
       <ApiDemo baseUrl='https://gateway.example.com' />
     )
@@ -34,6 +44,9 @@ describe('API module guide', () => {
     const snippetsHtml = renderToStaticMarkup(
       <WelcomeClientSnippets baseUrl='https://gateway.example.com' />
     )
+    const base =
+      linux || mount ? panel.origin + mount : 'https://gateway.example.com'
+    expect(snippetsHtml).toContain(`ANTHROPIC_BASE_URL=${base}`)
     expect(snippetsHtml).toContain('role="tablist"')
     expect(snippetsHtml).toContain('role="tabpanel"')
     expect(snippetsHtml).toContain('role="region"')

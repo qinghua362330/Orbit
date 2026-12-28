@@ -27,6 +27,14 @@ import { OverviewPage } from './index'
 import { dashboardQueryOptions } from './queries'
 import { refreshOverviewGemini } from './refresh'
 
+const mount = vi.hoisted(() => {
+  const path = (import.meta.env.VITE_PANEL_BASE || '').replace(/\/$/, '')
+  if (path) vi.stubEnv('BASE_URL', path + '/')
+  return path
+})
+const panelOrigin = 'https://console.example'
+const linux = import.meta.env.VITE_TERMINAL_PLATFORM === 'linux'
+
 vi.mock('@tanstack/react-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-router')>()
   return {
@@ -261,12 +269,10 @@ describe('Overview manual refresh with FleetActions', () => {
 
   function stubSession() {
     const store = new Map([[LS_TOKEN, 'panel-token']])
+    const location = new URL(panelOrigin + mount + '/cc')
     vi.stubGlobal('self', globalThis)
-    vi.stubGlobal('window', {
-      origin: 'https://console.example',
-      location: { hostname: 'console.example' },
-    })
-    vi.stubGlobal('location', { hostname: 'console.example' })
+    vi.stubGlobal('window', { origin: location.origin, location })
+    vi.stubGlobal('location', location)
     vi.stubGlobal('document', { cookie: '' })
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => store.get(key) ?? null,
@@ -750,8 +756,13 @@ describe('Overview manual refresh with FleetActions', () => {
     let dashCount = 0
     let geminiCount = 0
     let probeCount = 0
+    const inventories: string[] = []
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input)
+      if (url.includes('/api/panel/terminal-slots')) {
+        inventories.push(url)
+        return Promise.resolve(jsonResponse([]))
+      }
       if (url.includes('/api/panel/dashboard')) {
         dashCount += 1
         return Promise.resolve(
@@ -806,6 +817,10 @@ describe('Overview manual refresh with FleetActions', () => {
     await vi.waitFor(() => {
       expect(dashCount).toBe(1)
       expect(geminiCount).toBe(1)
+      // 计数在 fetch 发起时增加。探测按已入缓存的清单选择托管槽。
+      expect(client.getQueryData(GEMINI_INVENTORY_KEY)).toMatchObject({
+        environments: [{ id: sampleGeminiEnv.id }],
+      })
     })
 
     expect(mockQueryState.probeClick).toBeTypeOf('function')
@@ -816,6 +831,9 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(dashCount).toBe(2)
       expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('探测完成 1/1')
     })
+    expect(inventories).toEqual(
+      linux ? [panelOrigin + mount + '/api/panel/terminal-slots'] : []
+    )
     expect(geminiCount).toBe(1)
 
     dashSub()

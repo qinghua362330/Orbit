@@ -255,7 +255,7 @@ export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
 
 export function useTerminalWrite(
   request: () => Promise<TerminalSlot>,
-  onDone: () => void,
+  onDone: (slot: TerminalSlot) => void,
   creating = false
 ) {
   const client = useQueryClient()
@@ -278,7 +278,7 @@ export function useTerminalWrite(
         })
         toast.success('已创建终端槽位 ' + vm.name)
       }
-      onDone()
+      onDone(vm)
     },
     onError: (error) => toast.error(error.message),
   })

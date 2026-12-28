@@ -17,6 +17,10 @@ import {
 } from './terminal-probe-protocol'
 import type { TerminalSlot } from './terminal-slots'
 
+const { mount, panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const session = '00000000-0000-4000-8000-000000000014'
 const vm: TerminalSlot = {
   id: 'slot3',
@@ -81,8 +85,7 @@ beforeEach(() => {
     origin: 'http://127.0.0.1:8787',
   })
   vi.stubGlobal('localStorage', {
-    getItem: (key: string) =>
-      key === 'kin_console_token' ? 'admin-fixture' : null,
+    getItem: (key: string) => (key === tokenKey ? 'admin-fixture' : null),
     setItem: vi.fn(),
   })
   vi.stubGlobal('fetch', vi.fn())
@@ -160,8 +163,8 @@ describe('测试对话附件', () => {
       expect(JSON.stringify(reply)).not.toContain(png)
       const calls = vi.mocked(fetch).mock.calls
       expect(calls.map(([url]) => url)).toEqual([
-        '/api/panel/terminal-slots/slot3/key',
-        '/v1/' + protocol,
+        panelUrl('/api/panel/terminal-slots/slot3/key'),
+        mount + '/v1/' + protocol,
       ])
       expect(new Headers(calls[1][1]?.headers).get('X-Session-ID')).toBe(
         session

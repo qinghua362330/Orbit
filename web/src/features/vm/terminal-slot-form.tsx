@@ -1,12 +1,12 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { api } from '@/lib/api'
 import { linuxTerminals, terminalKvm } from '@/lib/deployment'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { PasswordInput } from '@/components/password-input'
-import { TerminalPlacementFields } from './terminal-placement'
 import { CreateExitField, useCreateExit } from './create-exit-field'
+import { TerminalPlacementFields } from './terminal-placement'
 import {
   terminalModes,
   terminalPath,
@@ -37,7 +37,22 @@ function nextSlotName(slots: TerminalSlot[]) {
   return name
 }
 
+export type TerminalWizard = {
+  step: 1 | 2
+  next: () => void
+  render: (fields: {
+    slot: ReactNode
+    exit: ReactNode
+    submit: ReactNode
+    mode: TerminalSlot['mode']
+    name: string
+    target?: TerminalPlacement
+  }) => ReactNode
+}
+
 type SlotFormProps = {
+  wizard?: TerminalWizard
+  onCreated?: (slot: TerminalSlot) => void
   slots: TerminalSlot[]
   vm?: TerminalSlot
   nodeId?: string
@@ -59,12 +74,14 @@ function SlotForm({
   slots,
   vm,
   target,
+  wizard,
+  onCreated,
   onDone,
   onCancel = onDone,
 }: SlotFormProps & { target?: TerminalPlacement }) {
   const [mode, setMode] = useState<TerminalSlot['mode']>(vm?.mode ?? 'native')
   const exit = useCreateExit(target?.placement.nodeId ?? '')
-  const name = useRef<HTMLInputElement>(null)
+  const [name, setName] = useState(() => vm?.name ?? nextSlotName(slots))
   const secret = useRef<HTMLInputElement>(null)
   const write = useTerminalWrite(
     async () => {
@@ -74,7 +91,7 @@ function SlotForm({
       const body = vm
         ? { upstream_key }
         : {
-            name: name.current?.value.trim(),
+            name: name.trim(),
             mode,
             upstream_key,
             ...(exit.proxyId ? { proxy_id: exit.proxyId } : {}),
@@ -88,68 +105,68 @@ function SlotForm({
         }
       )
     },
-    onDone,
+    (slot) => {
+      if (!vm && onCreated) onCreated(slot)
+      else onDone()
+    },
     !vm
   )
-  return (
-    <form
-      autoComplete='off'
-      className={target ? 'space-y-3' : 'space-y-4 pt-2'}
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (!write.isPending && !target?.placement.blocked) write.mutate()
-      }}
-    >
-      {vm ? null : (
-        <>
-          <div className='space-y-2'>
-            <h3 className='text-base font-semibold'>Claude Code 终端</h3>
-            <Label htmlFor='terminal-name'>槽位名称</Label>
-            <Input
-              id='terminal-name'
-              ref={name}
-              required
-              maxLength={36}
-              disabled={write.isPending}
-              defaultValue={nextSlotName(slots)}
-              onFocus={(e) => e.target.select()}
-            />
-          </div>
-          {target && (
-            <TerminalPlacementFields
-              draft={target}
-              disabled={write.isPending}
-            />
-          )}
-          <fieldset className='space-y-2' disabled={write.isPending}>
-            <legend className='text-sm font-medium'>模型来源</legend>
-            {(['native', 'deepseek', 'demo'] as const).map((value) => (
-              <label
-                key={value}
-                className='flex cursor-pointer items-start gap-3 rounded-lg border p-3 has-checked:border-primary has-checked:bg-muted/40'
-              >
-                <input
-                  type='radio'
-                  name='terminal-mode'
-                  value={value}
-                  checked={mode === value}
-                  onChange={() => setMode(value)}
-                  className='mt-1 accent-primary'
-                />
-                <span className='text-sm font-medium'>
-                  {terminalModes[value]}
-                  <span className='mt-0.5 block text-xs font-normal text-muted-foreground'>
-                    {descriptions[value]}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </fieldset>
-          {exit.visible ? (
-            <CreateExitField exit={exit} remote={Boolean(target?.placement.nodeId)} />
-          ) : null}
-        </>
+  const slot = vm ? null : (
+    <>
+      <div className='space-y-2'>
+        {!wizard && (
+          <h3 className='text-base font-semibold'>Claude Code 终端</h3>
+        )}
+        <Label htmlFor='terminal-name'>槽位名称</Label>
+        <Input
+          id='terminal-name'
+          required
+          maxLength={36}
+          disabled={write.isPending}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          onFocus={(e) => e.target.select()}
+        />
+      </div>
+      {target && (
+        <TerminalPlacementFields draft={target} disabled={write.isPending} />
       )}
+      <fieldset className='space-y-2' disabled={write.isPending}>
+        <legend className='text-sm font-medium'>模型来源</legend>
+        {(['native', 'deepseek', 'demo'] as const).map((value) => (
+          <label
+            key={value}
+            className='flex cursor-pointer items-start gap-3 rounded-lg border p-3 has-checked:border-primary has-checked:bg-muted/40'
+          >
+            <input
+              type='radio'
+              name='terminal-mode'
+              value={value}
+              checked={mode === value}
+              onChange={() => setMode(value)}
+              className='mt-1 accent-primary'
+            />
+            <span className='text-sm font-medium'>
+              {terminalModes[value]}
+              <span className='mt-0.5 block text-xs font-normal text-muted-foreground'>
+                {wizard && value === 'native'
+                  ? '创建后在账号步骤完成官方登录，API 使用独立会话。'
+                  : descriptions[value]}
+              </span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+    </>
+  )
+  const exitFields = (
+    <>
+      {!vm && exit.visible ? (
+        <CreateExitField
+          exit={exit}
+          remote={Boolean(target?.placement.nodeId)}
+        />
+      ) : null}
       {mode === 'deepseek' ? (
         <div className='space-y-2'>
           <Label htmlFor='terminal-upstream'>DeepSeek API Key</Label>
@@ -166,35 +183,64 @@ function SlotForm({
           </p>
         </div>
       ) : null}
-      {!vm ? (
-        <p className='text-xs text-muted-foreground'>
-          {linuxTerminals
-            ? '创建后自动启动。每个槽独立保存登录状态和会话，在「接口」中复制本槽的 API Key。'
-            : '创建后自动启动独立虚拟机，并由 Orbit 分配本槽的 API Key。'}
-        </p>
-      ) : null}
-      <div
-        className={
-          target
-            ? 'sticky bottom-0 z-10 flex justify-end gap-2 border-t bg-background py-2'
-            : 'flex justify-end gap-2'
-        }
-      >
-        <Button
-          type='button'
-          variant='outline'
-          disabled={write.isPending}
-          onClick={onCancel}
-        >
-          取消
-        </Button>
-        <Button
-          type='submit'
-          disabled={write.isPending || target?.placement.blocked}
-        >
-          {write.isPending ? '提交中…' : vm ? '启动' : '创建并启动'}
-        </Button>
-      </div>
+    </>
+  )
+  const blocked =
+    write.isPending || target?.placement.blocked || (!vm && !name.trim())
+  const submit = (
+    <Button type='submit' disabled={blocked}>
+      {write.isPending
+        ? '提交中…'
+        : vm
+          ? '启动'
+          : wizard?.step === 1
+            ? '下一步，选择出口'
+            : '创建并启动'}
+    </Button>
+  )
+  return (
+    <form
+      autoComplete='off'
+      className={wizard ? undefined : target ? 'space-y-3' : 'space-y-4 pt-2'}
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (blocked) return
+        if (wizard?.step === 1) wizard.next()
+        else write.mutate()
+      }}
+    >
+      {wizard ? (
+        wizard.render({ slot, exit: exitFields, submit, mode, name, target })
+      ) : (
+        <>
+          {slot}
+          {exitFields}
+          {!vm ? (
+            <p className='text-xs text-muted-foreground'>
+              {linuxTerminals
+                ? '创建后自动启动。每个槽独立保存登录状态和会话，在「接口」中复制本槽的 API Key。'
+                : '创建后自动启动独立虚拟机，并由 Orbit 分配本槽的 API Key。'}
+            </p>
+          ) : null}
+          <div
+            className={
+              target
+                ? 'sticky bottom-0 z-10 flex justify-end gap-2 border-t bg-background py-2'
+                : 'flex justify-end gap-2'
+            }
+          >
+            <Button
+              type='button'
+              variant='outline'
+              disabled={write.isPending}
+              onClick={onCancel}
+            >
+              取消
+            </Button>
+            {submit}
+          </div>
+        </>
+      )}
     </form>
   )
 }

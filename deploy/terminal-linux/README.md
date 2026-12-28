@@ -68,6 +68,21 @@ PY
 install -o 32271 -g 32271 -m 500 "$CLAUDE_LINUX_X64" "$ROOT/release/bin/claude"
 ```
 
+### Codex 宿主内核和 Gemini 依赖
+
+本部署直接启动 `kin-gateway`，会跳过基础镜像入口脚本的文件复制步骤。Codex 宿主槽由原版网关监督进程管理，需单独准备 `kin-codex-kernel`。在可信环境使用本版本的 [内核清单](../payload.json) 和 [准备脚本](prepare_codex.py)。从仓库根目录执行以下命令。
+
+```sh
+python3 -IB "$DEPLOY/prepare_codex.py" --release-root "$ROOT/release" --download
+python3 -IB "$DEPLOY/prepare_codex.py" --release-root "$ROOT/release" --check
+```
+
+离线部署时把第一行的 `--download` 换成 `--source /absolute/path/kin-codex-kernel`。脚本核对清单、长度、SHA-256 和 Linux amd64 可执行文件格式。它只写入缺失的程序，遇到版本不符会停止。升级时请在新发行目录准备文件并保留原目录回滚。脚本不启动服务，不读取账号。Compose 只读挂载该文件，缺少时启动会报错，避免 Docker 自动创建同名目录。`KIN_CODEX_KERNEL_BIN` 留空，让原生版本管理先检查已选版本，再回退到此文件。
+
+从「导入」选择新建槽位，Claude 走终端的 Docker 或 KVM，Codex 使用原版创建、出口、账号和上线流程。「内核 → VM 安装」可核对原生槽和 CLI 状态。原生槽不参与传统内核的批量重装。「内核 → Codex」中有内核文件只表示依赖已备好，首个宿主槽启动后再核对运行状态和调度状态。
+
+Gemini 另需 [CRAGGemini 签名包和独立的宿主服务](../../docs/gemini-host.md)。缺少运行服务时，「导入 → Gemini」会说明原因，并链接至管理员的依赖检查。请勿把其他实例的控制套接字或账号目录挂到 Orbit。
+
 ### 三种镜像用途不同
 
 | 构建文件 | 用途 | 镜像标记 |

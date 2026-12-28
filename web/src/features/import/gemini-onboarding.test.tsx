@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, test, vi } from 'vitest'
+import { fixedPanel, panelPrefix } from '@/lib/deployment'
 import {
   geminiAccountStatus,
   geminiAuthorizationLabel,
@@ -261,7 +262,12 @@ test('retry posts from_failed to the onboarding retry route', async () => {
       )
   )
   const storage = new Map<string, string>()
-  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  const origin = 'https://console.example'
+  vi.stubGlobal('location', {
+    hostname: 'console.example',
+    protocol: 'https:',
+    origin,
+  })
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -276,7 +282,8 @@ test('retry posts from_failed to the onboarding retry route', async () => {
     string,
     RequestInit,
   ]
-  expect(url).toBe('/api/panel/gemini/environments/g-1/onboarding/retry')
+  const base = fixedPanel ? origin + panelPrefix : ''
+  expect(url).toBe(base + '/api/panel/gemini/environments/g-1/onboarding/retry')
   expect(init.method).toBe('POST')
   expect(JSON.parse(String(init.body))).toEqual({ from_failed: true })
   const controller = new AbortController()

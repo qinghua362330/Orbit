@@ -8,10 +8,15 @@ import { TerminalSessionList } from './terminal-session-list'
 import { TerminalSlotUsage } from './terminal-slot-usage'
 import {
   localTerminalPanel,
+  terminalPanelAllowed,
   terminalPath,
   type TerminalSlot,
 } from './terminal-slots'
 import type { TerminalHistory } from './terminal-summary'
+
+const { linux, mount } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
 
 const origin = 'http://127.0.0.1:8787'
 const vm: TerminalSlot = {
@@ -28,9 +33,12 @@ const vm: TerminalSlot = {
 function renderCreate(
   rows: TerminalSlot[] | null | undefined,
   role = 'admin',
-  hostname = '127.0.0.1'
+  pageOrigin = origin
 ) {
-  vi.stubGlobal('location', { origin, hostname })
+  vi.stubGlobal('location', {
+    origin: pageOrigin,
+    hostname: new URL(pageOrigin).hostname,
+  })
   vi.stubGlobal('localStorage', { getItem: () => null })
   const client = new QueryClient()
   client.setQueryData(['panel', 'me'], { user: 'test', role })
@@ -117,6 +125,22 @@ describe('本机终端槽', () => {
     expect(terminalPath('a/b')).toBe('/api/panel/terminal-slots/a%2Fb')
   })
 
+  it('远程面板只接受 Linux 同源 HTTPS 和准确的挂载路径', () => {
+    const host = 'remote.example'
+    const https = 'https://' + host
+    const http = 'http://' + host
+    expect(terminalPanelAllowed(host, https, https + mount)).toBe(linux)
+    expect(terminalPanelAllowed(host, http, http + mount)).toBe(false)
+    for (const base of [
+      'https://other.example' + mount,
+      https + mount + '/other',
+      '',
+    ]) {
+      expect(terminalPanelAllowed(host, https, base)).toBe(false)
+    }
+    if (mount) expect(terminalPanelAllowed(host, https, https)).toBe(false)
+  })
+
   it('启用但尚无槽位时也直接用原生 CLI 表单', () => {
     const html = renderCreate([])
     expect(html).toContain('Claude Code 终端')
@@ -132,9 +156,23 @@ describe('本机终端槽', () => {
     expect(renderCreate(undefined)).toContain('正在获取槽位配置')
     expect(renderCreate(null)).toContain('无法获取槽位配置')
     expect(renderCreate([vm], 'user')).not.toContain('<form')
-    const remote = renderCreate([vm], 'admin', 'remote.example')
-    expect(remote).toContain('只能在本机创建')
+    const remote = renderCreate(
+      [vm],
+      'admin',
+      linux ? 'http://remote.example' : 'https://remote.example'
+    )
+    expect(remote).toContain(
+      linux ? '请在同源 HTTPS 管理面板创建' : '只能在本机创建'
+    )
     expect(remote).not.toContain('<form')
+    if (linux) {
+      expect(renderCreate([vm], 'admin', 'https://remote.example')).toContain(
+        '创建并启动'
+      )
+      expect(
+        renderCreate([vm], 'user', 'https://remote.example')
+      ).not.toContain('<form')
+    }
   })
 
   const stats = {

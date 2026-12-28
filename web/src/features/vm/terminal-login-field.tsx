@@ -226,9 +226,19 @@ type LoginPanelProps = {
   vm: TerminalSlot
   initialOpen?: boolean
   onShowTerminal: () => void
+  /** 仅向上线步骤报告就绪状态。账号、授权链接和回调不离开当前面板。 */
+  onReadyChange?: (ready: boolean) => void
+  /** 终端可更换登录账号。返回向导时只重新读取状态，保留现有登录流程。 */
+  detailsOpen?: boolean
 }
 
-function LoginPanel({ vm, initialOpen, onShowTerminal }: LoginPanelProps) {
+function LoginPanel({
+  vm,
+  initialOpen,
+  onShowTerminal,
+  onReadyChange,
+  detailsOpen,
+}: LoginPanelProps) {
   const client = useQueryClient()
   const [session] = useState(
     () =>
@@ -242,6 +252,12 @@ function LoginPanel({ vm, initialOpen, onShowTerminal }: LoginPanelProps) {
   useEffect(() => {
     if (ready) return session.watch(setView)
   }, [ready, session])
+
+  const wasOpen = useRef(detailsOpen)
+  useEffect(() => {
+    if (wasOpen.current && !detailsOpen && ready) void session.read()
+    wasOpen.current = detailsOpen
+  }, [detailsOpen, ready, session])
 
   const openOnce = useRef(initialOpen)
   useEffect(() => {
@@ -267,6 +283,9 @@ function LoginPanel({ vm, initialOpen, onShowTerminal }: LoginPanelProps) {
     !review &&
     current.state !== 'error' &&
     !unavailable
+  useEffect(() => {
+    onReadyChange?.(!!canShowTerminal && !pending)
+  }, [canShowTerminal, onReadyChange, pending])
   const summary = !ready
     ? '请先启动槽位。'
     : unavailable
@@ -471,6 +490,8 @@ export function TerminalLoginField({
   vm,
   initialOpen,
   onShowTerminal,
+  onReadyChange,
+  detailsOpen,
 }: LoginPanelProps) {
   if (
     vm.mode !== 'native' ||
@@ -483,6 +504,8 @@ export function TerminalLoginField({
       vm={vm}
       initialOpen={initialOpen}
       onShowTerminal={onShowTerminal}
+      onReadyChange={onReadyChange}
+      detailsOpen={detailsOpen}
     />
   )
 }

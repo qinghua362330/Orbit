@@ -17,9 +17,18 @@ import {
   setSession,
 } from './session'
 
+// Vitest serves tests at / even when the production panel has a mount path.
+const mount = vi.hoisted(() => {
+  const path = (import.meta.env.VITE_PANEL_BASE || '').replace(/\/$/, '')
+  if (path) vi.stubEnv('BASE_URL', path + '/')
+  return path
+})
+const panelOrigin = 'https://console.example'
+const mounted = !!mount || import.meta.env.VITE_TERMINAL_PLATFORM === 'linux'
+
 function installBrowser() {
   const values = new Map<string, string>()
-  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('location', new URL(panelOrigin + mount + '/cc'))
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
@@ -259,7 +268,16 @@ describe('two-step sign-in', () => {
       token: 'kin-panel-second',
       user: 'admin',
     })
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/panel/login/totp')
+    const base = mounted ? panelOrigin + mount : ''
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(base + '/api/panel/login/totp')
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: 'POST',
+      credentials: 'include',
+      ...(mounted && { mode: 'same-origin', redirect: 'error' }),
+    })
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      'Content-Type': 'application/json',
+    })
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
     expect(body).toEqual({ challenge: 'payload.signature', code: '123456' })
   })
@@ -372,7 +390,7 @@ describe('CRAG device checkout', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
     for (const call of fetchMock.mock.calls) {
       expect(call).toEqual([
-        '/api/panel/crag-shop/device/orders',
+        mount + '/api/panel/crag-shop/device/orders',
         {
           credentials: 'same-origin',
           cache: 'no-store',
@@ -394,7 +412,7 @@ describe('CRAG device checkout', () => {
     })
 
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/panel/crag-shop/device/orders',
+      mount + '/api/panel/crag-shop/device/orders',
       expect.objectContaining({
         method: 'POST',
         headers: {

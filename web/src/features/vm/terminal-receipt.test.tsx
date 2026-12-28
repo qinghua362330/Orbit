@@ -11,6 +11,10 @@ import {
 import { TerminalRequestList } from './terminal-slot-usage'
 import { terminalPath } from './terminal-slots'
 
+const { panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 const root = terminalPath('slot2')
 const since = new Date(2026, 11, 25).getTime()
 const receipt = 'req_' + 'ab'.repeat(16)
@@ -59,8 +63,7 @@ function stubUsage(body: object) {
     origin: 'http://127.0.0.1:8787',
   })
   vi.stubGlobal('localStorage', {
-    getItem: (name: string) =>
-      name === 'kin_console_token' ? 'test-admin' : null,
+    getItem: (name: string) => (name === tokenKey ? 'test-admin' : null),
   })
   const fetch = vi
     .fn<typeof globalThis.fetch>()
@@ -122,7 +125,7 @@ describe('按请求 ID 查终端用量', () => {
     expect(await client.fetchQuery(options)).toMatchObject({ row })
     await client.fetchQuery(options)
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-      root + '/v1/usage?request_id=' + receipt + '&limit=1',
+      panelUrl(root + '/v1/usage?request_id=' + receipt + '&limit=1'),
     ])
     const html = render(client)
     expect(html).toContain('单笔用量')

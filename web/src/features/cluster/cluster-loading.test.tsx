@@ -13,6 +13,15 @@ import {
   clusterNodesRefetchInterval,
 } from './queries'
 
+const { linux, mount } = await vi.hoisted(
+  () => import('../vm/terminal-panel.fixture')
+)
+const kvm = linux && import.meta.env.VITE_TERMINAL_KVM === '1'
+const controlName = linux ? '网关服务器' : '本机 VPS'
+const panel = linux
+  ? `https://panel.example.test${mount}/cc`
+  : 'http://127.0.0.1:8787'
+
 type MockQueryResult = {
   data?: unknown
   error?: unknown
@@ -207,7 +216,7 @@ describe('集群中的本机终端槽', () => {
     selected = 'local',
     legacy = false
   ) {
-    vi.stubGlobal('location', new URL('http://127.0.0.1:8787'))
+    vi.stubGlobal('location', new URL(panel))
     vi.stubGlobal('localStorage', {
       getItem: (key: string) =>
         key === 'vm2api.cluster.machine' ? selected : null,
@@ -240,33 +249,50 @@ describe('集群中的本机终端槽', () => {
       { ...first, id: 'slot2', name: '第二台', state: 'booting' },
     ])
     expect(text).toContain('槽位 2')
-    expect(text).toContain('本机终端运行中 1 / 2')
-    expect(text).toContain('本机 VPS 2')
+    const label = linux ? 'Claude Code 终端运行中' : '本机终端运行中'
+    const hint = !linux
+      ? '每台 3 GiB 内存 · 仅本机可创建'
+      : kvm
+        ? '原版 Claude Code + Rust 终端'
+        : '独立容器 · 原版 Claude Code + Rust 终端'
+    expect(text).toContain(`${label} 1 / 2 ${hint}`)
+    expect(text).toContain(`${controlName} 2`)
     expect(text).toContain('第二台')
     expect(html).toContain('aria-label="启动中"')
     expect(html).toContain('href="/vm"')
     expect(text).toContain('在这台机器上新建槽')
-    expect(text).toContain('每台 3 GiB 内存')
     expect(html).not.toMatch(/这台机器上还没有槽|还能放|2G 槽|迁移或扩容/)
   })
 
   it('只把旧槽送入旧列表、详情和迁移入口', () => {
     const { html, text } = render([first], 'local', true)
     expect(text).toContain('槽位 2 终端 1 · 其他 1')
-    expect(text).toContain('本机 VPS 2')
+    expect(text).toContain(`${controlName} 2`)
     expect(html.match(/href="\/vm\/\$id"/g)).toHaveLength(1)
     expect(html).toContain('迁移或扩容 旧槽')
     expect(html).not.toContain('迁移或扩容 本地验证')
   })
 
-  it('扩展已启用但列表为空时，本机可创建，节点不可创建', () => {
+  it('空列表时本机可创建终端槽，仅启用 Linux KVM 时允许远端节点创建', () => {
     const local = render([])
     expect(local.text).toContain('尚未创建终端槽位')
     expect(local.text).toContain('在这台机器上新建槽')
     expect(local.html).not.toContain('2G 槽')
     const remote = render([first], 'remote')
-    expect(remote.text).toContain('终端槽位仅可在本机创建')
-    expect(remote.html).not.toMatch(/在这台机器上新建槽|本地验证|2G 槽/)
+    expect(remote.html).not.toMatch(/本地验证|2G 槽/)
+    if (kvm) {
+      expect(remote.text).toContain('尚未创建终端槽位')
+      expect(remote.text).toContain('在这台机器上新建槽')
+      expect(remote.html).toContain('href="/vm"')
+      expect(remote.text).not.toMatch(/终端槽位仅可在本机创建|该节点没有槽位/)
+    } else {
+      expect(remote.text).toContain(
+        linux
+          ? '请在运行管理面板的服务器上创建 Claude Code 终端'
+          : '终端槽位仅可在本机创建'
+      )
+      expect(remote.html).not.toContain('在这台机器上新建槽')
+    }
   })
 
   it('没有安装扩展时保留原来的 KVM 容量和空态', () => {

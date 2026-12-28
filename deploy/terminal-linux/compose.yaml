@@ -36,9 +36,18 @@ services:
     env_file:
       - path: ./config/gateway.env
         format: raw
+    # Use the installed selection if present, then the pinned bundled kernel.
+    environment:
+      KIN_CODEX_KERNEL_BIN: ""
     volumes:
       - ./config/worker:/run/cc-private:ro
       - ./release/bin/kin-gateway:/opt/vm2api/bin/kin-gateway:ro
+      - type: bind
+        source: ./release/bin/kin-codex-kernel
+        target: /opt/vm2api/bin/kin-codex-kernel
+        read_only: true
+        bind:
+          create_host_path: false
       - ./release/VERSION:/opt/vm2api/VERSION:ro
       - ./release/migrations:/opt/vm2api/migrations:ro
       - ./release/web/dist:/opt/vm2api/web/dist:ro

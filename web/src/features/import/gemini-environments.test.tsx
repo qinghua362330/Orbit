@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
+import { fixedPanel, linuxTerminals, panelPrefix } from '@/lib/deployment'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
@@ -51,6 +52,13 @@ import {
   unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
+
+const panelLocation = {
+  hostname: 'console.example',
+  protocol: 'https:',
+  origin: 'https://console.example',
+}
+const panelBase = fixedPanel ? panelLocation.origin + panelPrefix : ''
 
 const geminiHarness = vi.hoisted(() => ({
   hooks: null as null | { values: unknown[]; cursor: number },
@@ -389,6 +397,25 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asUser).not.toContain('创建 Gemini 环境')
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
+
+test.each([
+  ['gemini_host_socket_missing', '网关找不到 Gemini 控制接口'],
+  ['gemini_host_socket_refused', 'Gemini 控制接口拒绝连接'],
+  ['gemini_host_socket_denied', '网关无权连接 Gemini 控制接口'],
+])(
+  'Gemini import explains %s and keeps the maintenance route',
+  (host_error, reason) => {
+    const html = showGemini(false, 'import', 'oauth', { host_error }, 'admin')
+    expect(html).toContain(reason)
+    expect(html).toContain('暂时无法确认环境数量')
+    expect(html).toContain('CRAGGemini 签名包')
+    expect(html).toContain('设置 › Google › 宿主')
+    expect(html).toContain('刷新环境')
+    expect(html).toContain('设置 › Google › 官方转发')
+    expect(html).not.toContain('创建 Gemini 环境')
+    expect(html).not.toContain('sudo bash')
+  }
+)
 
 test('VM details distinguish missing Antigravity files from OAuth host prerequisites', async () => {
   const html = showGemini(true, 'vm', 'oauth', {
@@ -1155,7 +1182,7 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
 
 test('Gemini config and usage API helpers match frozen backend routes and payloads', async () => {
   const storage = new Map<string, string>()
-  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('location', panelLocation)
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -1174,7 +1201,7 @@ test('Gemini config and usage API helpers match frozen backend routes and payloa
   try {
     await patchGeminiConfig(false)
     expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/config',
+      panelBase + '/api/panel/gemini/config',
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({ telemetry_enabled: false }),
@@ -1183,7 +1210,7 @@ test('Gemini config and usage API helpers match frozen backend routes and payloa
 
     await probeGeminiEnvironmentUsage('gemini-1')
     expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/environments/gemini-1/usage',
+      panelBase + '/api/panel/gemini/environments/gemini-1/usage',
       expect.objectContaining({
         method: 'POST',
       })
@@ -1376,7 +1403,7 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
   })
 
   const storage = new Map<string, string>()
-  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('location', panelLocation)
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -1407,7 +1434,9 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
   }
   let duplicateMode = false
 
-  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (target: string, init?: RequestInit) => {
+    expect(target.startsWith(panelBase + '/api/panel/')).toBe(true)
+    const url = target.slice(panelBase.length)
     const method = init?.method || 'GET'
     const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined
     calls.push({ url, method, body: parsedBody })
@@ -1810,7 +1839,7 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
 
   // 4. API helpers target exact backend routes with no-store & mode=refresh_token
   const storage = new Map<string, string>()
-  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('location', panelLocation)
   vi.stubGlobal('document', { cookie: '' })
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -1845,11 +1874,11 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
     })
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
-      '/api/panel/gemini/environments/gemini-one/credential-json'
+      panelBase + '/api/panel/gemini/environments/gemini-one/credential-json'
     )
     expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store')
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
-      '/api/panel/gemini/environments/gemini-one/authorization'
+      panelBase + '/api/panel/gemini/environments/gemini-one/authorization'
     )
     expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('PUT')
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
@@ -2093,6 +2122,9 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
 
 test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mount OnboardFlow', async () => {
   const { ImportPage } = await import('./index')
+  const onboardHint = linuxTerminals
+    ? '请在同源 HTTPS 管理面板创建 Claude Code 终端'
+    : 'Claude Code 终端只能在本机创建'
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -2133,7 +2165,7 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       </QueryClientProvider>
     )
     expect(geminiHtml).toContain('Gemini 宿主环境')
-    expect(geminiHtml).not.toContain('Claude Code 终端只能在本机创建')
+    expect(geminiHtml).not.toContain(onboardHint)
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
@@ -2176,14 +2208,26 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       )
     }
     const firstOnboardHtml = renderSticky()
-    expect(firstOnboardHtml).toContain('Claude Code 终端只能在本机创建')
+    expect(firstOnboardHtml).toContain(onboardHint)
+    if (linuxTerminals) {
+      expect(firstOnboardHtml).toContain('上线流程，共 4 步，当前第 1 步')
+      expect(firstOnboardHtml).toContain('已有空槽')
+      expect(firstOnboardHtml).toContain('Claude Code')
+      expect(firstOnboardHtml).toContain('Codex')
+      expect(firstOnboardHtml).toMatch(
+        /<button(?=[^>]*value="claude")(?=[^>]*aria-checked="true")/
+      )
+      expect(firstOnboardHtml).toMatch(
+        /<button(?=[^>]*value="gpt")(?=[^>]*aria-checked="false")/
+      )
+    }
     // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
     geminiHarness.hooks.values[0] = { requested: undefined, tab: 'gemini' }
     geminiHarness.queries = []
     const switchedToGeminiHtml = renderSticky()
     // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders
     expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
-    expect(switchedToGeminiHtml).toContain('Claude Code 终端只能在本机创建')
+    expect(switchedToGeminiHtml).toContain(onboardHint)
     expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
     expect(dashboardQueries()[0]?.enabled).toBe(true)
   } finally {
@@ -2194,7 +2238,7 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
   }
 })
 
-test('本机导入页始终新建终端槽，旧标签链接不能创建其他类型的槽', async () => {
+test('本机导入页只建终端槽，Linux 面板保留 Gemini 与 JSON 导入入口', async () => {
   const { ImportPage } = await import('./index')
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -2207,6 +2251,12 @@ test('本机导入页始终新建终端槽，旧标签链接不能创建其他�
     vi.stubGlobal('localStorage', { getItem: () => null })
     client.setQueryData(['panel', 'me'], { role: 'admin' })
     client.setQueryData(['panel', 'terminal-slots'], [])
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: false,
+      host_error: 'gemini_host_socket_missing',
+      environments: [],
+    })
     const draw = () =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
@@ -2217,10 +2267,28 @@ test('本机导入页始终新建终端槽，旧标签链接不能创建其他�
     await vi.dynamicImportSettled()
     for (const tab of ['gemini', 'package', undefined]) {
       routerSearch.tab = tab
+      draw()
+      await vi.dynamicImportSettled()
       const html = draw()
-      expect(html).toContain('新建终端槽位')
-      expect(html).toContain('创建并启动')
-      expect(html).not.toContain('导入 JSON 包')
+      if (linuxTerminals && tab) {
+        expect(html).toContain(
+          tab === 'gemini'
+            ? 'Gemini 运行服务未连接'
+            : '上传 Codex 或 Gemini 的 JSON 包'
+        )
+        expect(html).not.toContain('上线流程，共 4 步')
+        continue
+      }
+      if (linuxTerminals) {
+        expect(html).toContain('上线流程，共 4 步，当前第 1 步')
+        expect(html).toContain('下一步，选择出口')
+        expect(html).toContain('导入 JSON 包')
+        expect(html).toContain('已有空槽')
+      } else {
+        expect(html).toContain('新建终端槽位')
+        expect(html).toContain('创建并启动')
+        expect(html).not.toContain('导入 JSON 包')
+      }
       expect(html).not.toContain('Gemini 宿主环境')
     }
   } finally {

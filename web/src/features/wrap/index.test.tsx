@@ -69,7 +69,11 @@ vi.mock('react', async (importOriginal) => ({
 }))
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
-  useQueryClient: () => ({ invalidateQueries: state.invalidateQueries }),
+  useQueryClient: () => ({
+    invalidateQueries: state.invalidateQueries,
+    getQueryState: () => undefined,
+  }),
+  useIsFetching: () => 0,
   useMutation: () => ({ isPending: false }),
   useQuery: ({
     queryKey,

@@ -17,6 +17,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { codexStatusKey } from './queries'
 
 const endpoint = '/api/panel/kernels/codex'
 type Status = {
@@ -151,7 +152,7 @@ export function VersionSelectNotices({
 export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
   const [choice, setChoice] = useState<Choice>()
   const status = useQuery({
-    queryKey: ['panel', 'codex-kernel'],
+    queryKey: codexStatusKey,
     queryFn: () => api<Status>(endpoint),
     refetchInterval: 15000,
   })
@@ -181,9 +182,16 @@ export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
       void status.refetch()
     },
   })
-  const disabled =
-    parentBusy || data?.busy || change.isPending || versions.isFetching
   const active = data?.active
+  // 网关先读取 VERSION，再校验随包文件。两者任一不可读都会使 bundle 为空。
+  // running 仅在共享进程存活且已上报摘要时有值，不能据此推断安装状态。
+  const canUpdate = data?.supported && data.bundle && active && !status.isError
+  const disabled =
+    !canUpdate ||
+    parentBusy ||
+    data.busy ||
+    change.isPending ||
+    versions.isFetching
   const label = (id: string) =>
     (id === data?.bundle ? '随包版 ' : '') +
     (data?.versions[id] ?? id.slice(0, 10))
@@ -204,24 +212,37 @@ export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
         <p className='text-sm text-muted-foreground'>
           {status.isPending ? (
             '正在读取内核信息…'
-          ) : status.isError ? (
-            '读取内核信息失败'
-          ) : !data?.supported || !active ? (
-            '独立更新需要 Linux x64、共享模式和默认内核路径。'
+          ) : status.isError || !data ? (
+            '读取内核信息失败，请刷新重试。'
           ) : (
             <>
-              已选择 {label(active)} ·{' '}
-              {data.running ? `运行中 ${label(data.running)}` : '等待按需启动'}
-              {data.running && data.running !== active && ' · 等待空闲切换'}
+              {!data.supported
+                ? '独立更新需要 Linux x64、共享模式和默认内核路径。'
+                : !data.bundle || !active
+                  ? '无法确认随包内核，请检查网关的 VERSION 和 bin/kin-codex-kernel 是否完整、可读，再刷新。'
+                  : `已选择 ${label(active)}`}
+              {data.running
+                ? ` · 运行中 ${label(data.running)}`
+                : data.abi != null
+                  ? ' · 运行中，版本未上报'
+                  : canUpdate
+                    ? ' · 等待按需启动'
+                    : null}
+              {canUpdate &&
+                data.running &&
+                data.running !== active &&
+                ' · 等待空闲切换'}
             </>
           )}
         </p>
-        {versions.isError && <p role='alert'>{versions.error.message}</p>}
-        {versions.isSuccess && !versions.data.releases.length && (
+        {canUpdate && versions.isError && (
+          <p role='alert'>{versions.error.message}</p>
+        )}
+        {canUpdate && versions.isSuccess && !versions.data.releases.length && (
           <p className='text-sm'>当前应用暂无其他兼容版本。</p>
         )}
       </div>
-      {active && data.supported && (
+      {canUpdate && (
         <div className='flex flex-wrap gap-2'>
           <Button
             size='sm'

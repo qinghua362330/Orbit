@@ -13,6 +13,10 @@ import {
 import { TerminalApi } from './terminal-slot-details'
 import type { TerminalSlot } from './terminal-slots'
 
+const { mount, panelUrl, tokenKey } = await vi.hoisted(
+  () => import('./terminal-panel.fixture')
+)
+
 vi.mock('@tanstack/react-router', async (original) => ({
   ...(await original<typeof import('@tanstack/react-router')>()),
   Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
@@ -153,8 +157,7 @@ beforeEach(() => {
     origin: 'http://127.0.0.1:8787',
   })
   vi.stubGlobal('localStorage', {
-    getItem: (name: string) =>
-      name === 'kin_console_token' ? 'admin-fixture' : null,
+    getItem: (name: string) => (name === tokenKey ? 'admin-fixture' : null),
   })
 })
 afterEach(() => vi.unstubAllGlobals())
@@ -308,7 +311,7 @@ describe('三种终端协议的手动测试', () => {
       expect(
         html.match(/<button[^>]*role="tab"[^>]*disabled=""/g)
       ).toHaveLength(3)
-      expect(html).toContain('/v1/' + route)
+      expect(html).toContain(location.origin + mount + '/v1/' + route)
       expect(html.replace(/&quot;/g, '"')).toContain(
         JSON.stringify(probeBody(route, vm.model, '你好'))
       )
@@ -337,7 +340,7 @@ describe('三种终端协议的手动测试', () => {
       const reply = await runWithId(session)
       expect(reply.session).toBe(session)
       const [path, request] = fetch.mock.calls[1]
-      expect(path).toBe('/v1/' + protocol)
+      expect(path).toBe(mount + '/v1/' + protocol)
       expect(new Headers(request?.headers).get('X-Session-ID')).toBe(session)
       expect(JSON.parse(String(request?.body))).toMatchObject({
         model: 'haiku',
@@ -378,10 +381,10 @@ describe('三种终端协议的手动测试', () => {
       ).toBe('单笔用量已核对')
       await run(protocol, first.session)
       expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-        '/api/panel/terminal-slots/slot7/key',
-        '/v1/' + protocol,
-        '/api/panel/terminal-slots/slot7/key',
-        '/v1/' + protocol,
+        panelUrl('/api/panel/terminal-slots/slot7/key'),
+        mount + '/v1/' + protocol,
+        panelUrl('/api/panel/terminal-slots/slot7/key'),
+        mount + '/v1/' + protocol,
       ])
       for (const index of [1, 3]) {
         const request = fetch.mock.calls[index][1]!

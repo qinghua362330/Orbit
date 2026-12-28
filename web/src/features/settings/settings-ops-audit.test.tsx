@@ -39,6 +39,7 @@ import {
   notifyEfficiencyQueryOptions,
   notifyQueryOptions,
   routingQueryOptions,
+  versionQueryOptions,
 } from './queries'
 import { TelemetryInstances } from './telemetry-instances'
 
@@ -995,7 +996,7 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
     expect(html).toContain('<th scope="col"')
   })
 
-  it('renders BackupRecords destructive-outline triggers with aria-labels and AboutPane fallback command', () => {
+  it('renders BackupRecords destructive-outline triggers with aria-labels', () => {
     const backupHtml = renderWithClient(<BackupRecords />, (client) => {
       client.setQueryData(backupConfigQueryOptions().queryKey, {
         config: { enabled: true, interval_hours: 24, retention: 7 },
@@ -1027,9 +1028,43 @@ describe('Settings UX accessibility & destructive-outline conformance', () => {
     expect(backupHtml).toContain('aria-label="恢复备份 bak-1"')
     expect(backupHtml).toContain('aria-label="删除备份 bak-1"')
     expect(backupHtml).toContain('border-destructive/45')
+  })
 
+  it('keeps upstream upgrade commands and actions out of Orbit even with an advertised update', () => {
     const aboutHtml = renderWithClient(<AboutPane />)
-    expect(aboutHtml).toContain('复制命令')
-    expect(aboutHtml).toContain('sudo bash -s -- upgrade')
+    if (import.meta.env.VITE_TERMINAL_PLATFORM !== 'linux') {
+      expect(aboutHtml).toContain('复制命令')
+      expect(aboutHtml).toContain('sudo bash -s -- upgrade')
+      return
+    }
+    const advertised = renderWithClient(<AboutPane />, (client) => {
+      client.setQueryData(versionQueryOptions().queryKey, {
+        current: '1.3.179',
+        current_tag: 'v1.3.179',
+        latest: '1.3.180',
+        latest_tag: 'v1.3.180',
+        check_status: 'ok',
+        update_available: true,
+        html_url: '',
+        published_at: null,
+        name: null,
+        notes: '',
+        changelog: [],
+        repo: 'dofastted/vm2api',
+        check_command: '',
+        upgrade_command: 'upstream-install-test',
+        needs_wrap_cli_sync: true,
+      })
+    })
+    expect(advertised).toContain('网关版本 1.3.179')
+    for (const html of [aboutHtml, advertised]) {
+      expect(html).toContain('查看 Orbit 源码与部署说明')
+      expect(html).toContain('href="https://github.com/qinghua362330/Orbit"')
+      expect(html).not.toMatch(
+        /复制命令|从面板发起|sudo bash|upstream-install-test|wrap-cli\/sync/
+      )
+    }
+    expect(recordedMutations).toHaveLength(0)
+    expect(confirmDialogCalls).toHaveLength(0)
   })
 })
