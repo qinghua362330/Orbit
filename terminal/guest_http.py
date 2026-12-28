@@ -48,6 +48,8 @@ class GuestPool:
         self._lock = threading.Lock()
         self._available = threading.Condition(self._lock)
         self.short_get_wait = 0
+        self._preparing = 0
+        self._abandon_prewarm = False
         self._hot_reads = 0
         self._waiting = False
         self._idle = deque()
@@ -87,22 +89,28 @@ class GuestPool:
 
     def _trim(self, retired, *, parking=False):
         now = time.monotonic()
-        while self._idle:
-            end, conn, last_end = self._idle[0]
-            if end > now:
-                return end
-            # Only the newest idle connection gets extra time. A new return
-            # supersedes it immediately, without extending the other leases.
+        deadline = None
+        # A short or failed response can be newer than a negotiated KVM
+        # lease. Check all four in return order, keeping the newest at the end.
+        for left in range(len(self._idle) - 1, -1, -1):
+            lease = self._idle.popleft()
+            end, conn, last_end = lease
+            due = end
             if (
-                not parking
-                and len(self._idle) == 1
+                end <= now
+                and not parking
+                and left == 0
+                and not self._idle
                 and last_end > now
                 and _healthy(conn)
             ):
-                return last_end
-            self._idle.popleft()
-            retired.append(conn)
-        return None
+                due = last_end
+            if due <= now:
+                retired.append(conn)
+            else:
+                self._idle.append(lease)
+                deadline = due if deadline is None else min(deadline, due)
+        return deadline
 
     def _schedule(self, deadline):
         if deadline is None:
@@ -119,6 +127,19 @@ class GuestPool:
         self._timer = threading.Timer(delay, self._expire, (self._timer_id,))
         self._timer.daemon = True
         self._timer.start()
+
+    def _shed_spares(self):
+        with self._edit_idle() as retired:
+            self._trim(retired)
+            while len(self._idle) > 1:
+                retired.append(self._idle.popleft()[1])
+            if self._idle:
+                # A return can supersede this lease while a stream is still
+                # active. Keep its single-channel allowance, not a spare's.
+                end, conn, last_end = self._idle[0]
+                end = min(end, time.monotonic() + IDLE_SECONDS)
+                self._idle[0] = end, conn, last_end
+                self._schedule(end)
 
     def _expire(self, timer_id):
         with self._edit_idle() as retired:
@@ -151,6 +172,21 @@ class GuestPool:
             if self._closed:
                 raise http.client.NotConnected()
             self._trim(retired)
+            # A caller which would otherwise dial can take the next startup
+            # spare as soon as it arrives. Never wait behind an active POST.
+            if not self._idle and self._preparing and not self._abandon_prewarm:
+                if not self._available.wait_for(
+                    lambda: self._idle
+                    or not self._preparing
+                    or self._closed
+                    or self._abandon_prewarm,
+                    timeout=4,
+                ):
+                    self._abandon_prewarm = True
+                    self._available.notify_all()
+                if self._closed:
+                    raise http.client.NotConnected()
+                self._trim(retired)
             while self._idle:
                 _, conn, last_end = self._idle.pop()
                 if _healthy(conn):
@@ -179,9 +215,12 @@ class GuestPool:
     def _last_idle_seconds(self, conn, response):
         return IDLE_SECONDS
 
+    def _shared_idle_seconds(self, last_idle_seconds):
+        return IDLE_SECONDS
+
     def _park(self, conn, response):
         with self._edit_idle() as retired:
-            self._trim(retired, parking=True)
+            earliest = self._trim(retired, parking=True)
             if self._closed or len(self._idle) >= MAX_IDLE:
                 return False
             if self._idle:
@@ -191,23 +230,53 @@ class GuestPool:
                 self._idle[-1] = (end, previous, end)
             # Reserve a longer lease only for a socket we will actually park.
             last_idle_seconds = self._last_idle_seconds(conn, response)
+            shared = self._shared_idle_seconds(last_idle_seconds)
             now = time.monotonic()
-            self._idle.append((now + IDLE_SECONDS, conn, now + last_idle_seconds))
-            self._schedule(self._idle[0][0])
+            end = now + min(shared, last_idle_seconds)
+            self._idle.append((end, conn, now + last_idle_seconds))
+            self._schedule(end if earliest is None else min(earliest, end))
             if self._waiting:
                 self._available.notify()
             return True
 
-    @contextlib.contextmanager
     def response(
         self, method, target, body, headers, *, control_timeout=CONTROL_SECONDS
     ):
+        return self._exchange(method, target, body, headers, control_timeout)
+
+    @contextlib.contextmanager
+    def _exchange(
+        self,
+        method,
+        target,
+        body,
+        headers,
+        control_timeout,
+        *,
+        prewarm=None,
+    ):
         inference = method == "POST" and target.partition("?")[0] in INFERENCE
-        conn = self._borrow(inference=inference)
+        if prewarm is not None:
+            # Only the verified cluster startup path may create a spare.
+            if (
+                self._closed
+                or not prewarm()
+                or method != "GET"
+                or target != "/v1/models"
+                or body is not None
+            ):
+                raise http.client.NotConnected()
+            conn = self._connection()
+            conn.auto_open = False
+        else:
+            conn = self._borrow(inference=inference)
         short_read = False
         try:
             if conn.sock is None:
-                conn.connect()
+                if prewarm is not None:
+                    conn.connect(prewarm=prewarm)
+                else:
+                    conn.connect()
             elif (
                 self.short_get_wait and method == "GET" and SHORT_GET.fullmatch(target)
             ):
@@ -216,7 +285,11 @@ class GuestPool:
                     short_read = True
             # Recheck the original generation after connecting or retiring
             # stale peers, before sending the guest key on any lease.
-            if self._closed or self._exited(self.process):
+            if (
+                self._closed
+                or self._exited(self.process)
+                or (prewarm is not None and not prewarm())
+            ):
                 raise http.client.NotConnected()
             # A pooled connection can alternate between inference and admin
             # traffic. Set the bound on every lease, not just at connect time.

@@ -575,7 +575,7 @@ class RelayHTTP(http.client.HTTPConnection):
         self.cid, self.engine = self.target[:2]
         self.proc = None
 
-    def connect(self):
+    def connect(self, *, prewarm=None):
         ensure(self.cid and CONTAINER.fullmatch(self.cid))
         self.guest.check_relay_host(self.target)
         cmd = self.engine.cmd("exec", "-i", self.cid, BINARY, "relay")
@@ -583,6 +583,8 @@ class RelayHTTP(http.client.HTTPConnection):
         try:
             with child:
                 ensure(self.guest.relay_target() == self.target)
+                if prewarm is not None:
+                    ensure(prewarm())
                 self.proc = subprocess.Popen(
                     cmd,
                     env=ENV,
@@ -618,8 +620,9 @@ class RelayPool(guest_http.GuestPool):
     # Allow at most one open relay per remote node to exceed the old window.
     _extended = weakref.WeakValueDictionary()
     _extended_lock = threading.Lock()
+    _parallel = weakref.WeakSet()
 
-    def __init__(self, guest, process, since):
+    def __init__(self, guest, process, since, *, parallel=False):
         target = self.target = guest.relay_target()
         super().__init__(
             8787,
@@ -628,8 +631,106 @@ class RelayPool(guest_http.GuestPool):
             lambda p: guest.relay_target() != target or fleet.exited(p),
         )
         self.guest = guest
+        self._parallel_enabled = parallel
+        self._primed = False
         if guest.runtime == "kvm":
             self.short_get_wait = 0.2
+        if self._parallel_enabled:
+            # Do not multiply idle docker exec sessions by the number of
+            # guests on a node. A second pool sheds its sibling's spares.
+            with self._extended_lock:
+                siblings = self._siblings()
+                self._parallel.add(self)
+            for sibling in siblings:
+                if sibling.guest.runtime == "kvm":
+                    sibling._shed_spares()
+
+    def _siblings(self):
+        return [
+            pool
+            for pool in self._parallel
+            if pool is not self and pool.guest.node == self.guest.node
+        ]
+
+    def _single_pool(self):
+        if not self._parallel_enabled or self.guest.runtime != "kvm" or self._closed:
+            return False
+        with self._extended_lock:
+            return not self._siblings()
+
+    def close(self):
+        super().close()
+        if self._parallel_enabled:
+            with self._extended_lock:
+                self._parallel.discard(self)
+
+    def _shared_idle_seconds(self, last_idle_seconds):
+        # The 615s acknowledgement grants a 600s single lease. Its siblings
+        # get at most 120s and only on a node with one opted-in KVM pool.
+        if last_idle_seconds == 600 and self._single_pool():
+            return 120
+        return super()._shared_idle_seconds(last_idle_seconds)
+
+    def prime(self, reply, key, stopping):
+        # Called before the pool is exposed. Only a fully consumed, verified
+        # startup GET can authorize the optional burst, once per generation.
+        with self._lock:
+            if self._primed or not self._single_pool() or len(self._idle) != 1:
+                return
+            if reply.status != 200 or reply.headers.get_all("Keep-Alive") != [
+                "timeout=615"
+            ]:
+                return
+            self._primed = True
+
+        def enabled():
+            return (
+                not (stopping.is_set() or self._abandon_prewarm) and self._single_pool()
+            )
+
+        def finished():
+            with self._available:
+                self._preparing -= 1
+                self._available.notify_all()
+
+        def open_spare():
+            try:
+                probe()
+            finally:
+                finished()
+
+        def probe():
+            with contextlib.suppress(
+                OSError,
+                ValueError,
+                http.client.HTTPException,
+                subprocess.SubprocessError,
+                RecursionError,
+            ):
+                with self._exchange(
+                    "GET", "/v1/models", None, {"x-api-key": key}, 3, prewarm=enabled
+                ) as r:
+                    ensure(
+                        r.status == 200
+                        and r.headers.get_all("Keep-Alive") == ["timeout=615"]
+                    )
+                    data = json.loads(r.read(16384))
+                    ensure(isinstance(data, dict) and data.get("data"))
+                    ensure(enabled())
+
+        # The catalogue is local. No inference, periodic probe or retry.
+        # Never hold readiness or shutdown hostage to an optional host check.
+        for _ in range(guest_http.MAX_IDLE - 1):
+            if not enabled():
+                break
+            with self._available:
+                self._preparing += 1
+            try:
+                threading.Thread(target=open_spare, daemon=True).start()
+            except RuntimeError:
+                # A worker at its thread limit still has a usable relay.
+                finished()
+                break
 
     def _request_headers(self, headers):
         if self.guest.runtime == "kvm":

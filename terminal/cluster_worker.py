@@ -89,7 +89,12 @@ class ClusterMachine(fleet.Machine):
             return details
 
     def _new_pool(self):
-        return ce.RelayPool(self.container, self.process, self.since)
+        return ce.RelayPool(
+            self.container,
+            self.process,
+            self.since,
+            parallel=os.environ.get("ORBIT_KVM_PARALLEL_RELAYS") == "1",
+        )
 
     def start(self, upstream=None):
         with self.lock:
@@ -159,6 +164,7 @@ class ClusterMachine(fleet.Machine):
                     control_timeout=35,
                 ) as r:
                     ce.ensure(r.status == 200 and json.loads(r.read(16384)).get("data"))
+                pool.prime(r, self.spec["key"], self.stopping)
             except BaseException:
                 pool.close()
                 raise

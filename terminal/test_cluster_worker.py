@@ -1,5 +1,6 @@
 """Orbit node/worker contract without Docker, a listening port or an account."""
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -935,11 +936,13 @@ class RelayReuse(Case):
             )
         )
 
-    def pool(self, runtime="kvm"):
+    def pool(self, runtime="kvm", *, parallel=False):
         name = f"{runtime}-{len(self.registry.machines)}"
         guest = self.saved(name=name, runtime_type=runtime).container
         guest.cid = CID
-        pool = ce.RelayPool(guest, SimpleNamespace(poll=lambda: None), 1)
+        pool = ce.RelayPool(
+            guest, SimpleNamespace(poll=lambda: None), 1, parallel=parallel
+        )
         self.addCleanup(pool.close)
         return pool
 
@@ -999,6 +1002,241 @@ class RelayReuse(Case):
     def read_control(self, reply, path):
         expected = b'{"data":[{"id":"sonnet"}]}' if path == "/v1/models" else b"{}"
         self.assertEqual(reply.read(), expected)
+
+    def startup(self, pool, *, ack=None):
+        self.reply_headers = self.LONG_ACK if ack is None else ack
+        with pool.response("GET", "/v1/models", None, {}) as reply:
+            self.read_control(reply, "/v1/models")
+        return reply
+
+    def prime(self, pool, reply):
+        workers = []
+        thread = threading.Thread
+
+        def capture(**kwargs):
+            item = thread(**kwargs)
+            workers.append(item)
+            return item
+
+        with patch.object(ce.threading, "Thread", side_effect=capture):
+            pool.prime(reply, ADMIN, threading.Event())
+        for item in workers:
+            item.join(timeout=3)
+            self.assertFalse(item.is_alive())
+        return len(workers)
+
+    def burst(self, pool):
+        with contextlib.ExitStack() as group:
+            replies = [
+                group.enter_context(pool.response("POST", "/v1/messages", b"{}", {}))
+                for _ in range(4)
+            ]
+            self.assertEqual(len({id(r) for r in replies}), 4)
+            for r in replies:
+                self.assertEqual(r.read(), b"{}")
+
+    def test_four_verified_relays_span_idle_intervals_without_heartbeats(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        self.assertEqual(self.prime(pool, reply), 3)
+        self.assertEqual(self.methods, [b"GET"] * 4)
+        self.assertEqual(len({id(c) for _, c, _ in pool._idle}), 4)
+        for delay in (0, 11, 60, 119):
+            self.advance(pool, delay)
+            self.burst(pool)
+            self.assertEqual(self.spawn.call_count, 4)
+        self.advance(pool, 121)
+        self.assertEqual(len(pool._idle), 1)
+        self.assertEqual(self.prime(pool, reply), 0)
+        self.advance(pool, 480)
+        self.assertFalse(pool._idle)
+        self.assertEqual(self.methods, [b"GET"] * 4 + [b"POST"] * 16)
+
+    def test_prime_requires_opt_in_kvm_and_unambiguous_offer(self):
+        for runtime, enabled, ack in (
+            ("kvm", False, self.LONG_ACK),
+            ("docker", True, self.LONG_ACK),
+            ("kvm", True, self.ACK),
+            ("kvm", True, self.LONG_ACK * 2),
+            ("kvm", True, b""),
+        ):
+            with self.subTest(runtime=runtime, flag=enabled, ack=ack):
+                pool = self.pool(runtime, parallel=enabled)
+                reply = self.startup(pool, ack=ack)
+                self.assertEqual(self.prime(pool, reply), 0)
+                self.burst(pool)
+                self.advance(pool, 11)
+                self.assertLessEqual(len(pool._idle), 1)
+                pool.close()
+
+    def test_sibling_sheds_spares_even_with_a_borrower(self):
+        for kind in ("docker", "kvm"):
+            pool = self.pool(parallel=True)
+            self.assertEqual(self.prime(pool, self.startup(pool)), 3)
+            with pool.response("POST", "/v1/messages", b"{}", {}) as r:
+                other = self.pool(kind, parallel=True)
+                self.assertEqual(len(pool._idle), 1)
+                self.assertEqual(self.prime(other, self.startup(other)), 0)
+                self.assertEqual(r.read(), b"{}")
+            self.advance(pool, 11)
+            self.assertEqual(len(pool._idle), 1)
+            self.burst(pool)
+            self.advance(pool, 11)
+            self.assertEqual(len(pool._idle), 1)
+            other.close()
+            self.burst(pool)
+            self.advance(pool, 11)
+            self.assertEqual(len(pool._idle), 4)
+            pool.close()
+
+    def test_new_short_error_expires_before_an_older_confirmed_spare(self):
+        pool = self.pool(parallel=True)
+        self.assertEqual(self.prime(pool, self.startup(pool)), 3)
+        self.status = 400
+        self.request(pool)
+        self.advance(pool, 11)
+        self.assertEqual(len(pool._idle), 3)
+        self.advance(pool, 110)
+        self.assertFalse(pool._idle)
+
+    def test_spare_failure_never_retries_or_discards_the_startup_relay(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        self.status = None
+        self.assertEqual(self.prime(pool, reply), 3)
+        self.assertEqual(len(pool._idle), 1)
+        self.assertEqual(self.methods, [b"GET"] * 4)
+        self.status = 200
+        self.request(pool)
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertEqual(self.methods.count(b"POST"), 1)
+
+    def test_first_burst_claims_connecting_spares_without_a_second_cold_dial(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        starting, release, waiting = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        wait_for = pool._available.wait_for
+
+        def blocked():
+            starting.set()
+            if not release.wait(4):
+                raise TimeoutError
+            return ENGINE
+
+        callers = set()
+
+        def blocked_call(predicate, timeout):
+            callers.add(threading.get_ident())
+            if len(callers) == 3:
+                waiting.set()
+            return wait_for(predicate, timeout=timeout)
+
+        self.host.side_effect = blocked
+        with (
+            ThreadPoolExecutor(4) as jobs,
+            patch.object(pool._available, "wait_for", blocked_call),
+        ):
+            pool.prime(reply, ADMIN, threading.Event())
+            self.assertTrue(starting.wait(2))
+            with pool.response("POST", "/v1/messages", b"{}", {}) as current:
+                requests = [jobs.submit(self.request, pool) for _ in range(3)]
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    self.assertEqual(self.spawn.call_count, 1)
+                finally:
+                    release.set()
+                for job in requests:
+                    job.result(timeout=3)
+                self.assertEqual(current.read(), b"{}")
+            with pool._available:
+                self.assertTrue(wait_for(lambda: not pool._preparing, timeout=3))
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertEqual(self.methods.count(b"GET"), 4)
+        self.assertEqual(self.methods.count(b"POST"), 4)
+
+    def test_abandoned_warmup_cannot_start_exec_after_slow_host_check(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        starting, release = threading.Event(), threading.Event()
+
+        def blocked():
+            starting.set()
+            if not release.wait(4):
+                raise TimeoutError
+            return ENGINE
+
+        self.host.side_effect = blocked
+        pool.prime(reply, ADMIN, threading.Event())
+        try:
+            self.assertTrue(starting.wait(2))
+            with pool.response("POST", "/v1/messages", b"{}", {}) as current:
+                with patch.object(pool._available, "wait_for", return_value=False):
+                    cold = pool._borrow(inference=True)
+                self.assertIsNone(cold.sock)
+                cold.close()
+                self.assertEqual(current.read(), b"{}")
+        finally:
+            release.set()
+        with pool._available:
+            self.assertTrue(
+                pool._available.wait_for(lambda: not pool._preparing, timeout=3)
+            )
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertEqual(self.methods, [b"GET", b"POST"])
+
+    def test_thread_creation_failure_preserves_verified_channel(self):
+        pool = self.pool(parallel=True)
+        reply = self.startup(pool)
+        with patch.object(ce.threading.Thread, "start", side_effect=RuntimeError):
+            pool.prime(reply, ADMIN, threading.Event())
+        self.assertFalse(pool._preparing)
+        self.request(pool)
+        self.assertEqual(self.spawn.call_count, 1)
+
+    def test_spare_launch_cannot_hold_ready_or_use_a_retired_generation(self):
+        for action in ("stop", "close", "replace"):
+            with self.subTest(action=action):
+                pool = self.pool(parallel=True)
+                reply = self.startup(pool)
+                count = len(self.methods)
+                stopping, release = threading.Event(), threading.Event()
+                threads = []
+                real = threading.Thread
+
+                def launch(**kw):
+                    thread = real(**kw)
+                    threads.append(thread)
+                    return thread
+
+                def wait():
+                    if not release.wait(4):
+                        raise TimeoutError
+                    return ENGINE
+
+                self.host.side_effect = wait
+                try:
+                    with patch.object(ce.threading, "Thread", side_effect=launch):
+                        pool.prime(reply, ADMIN, stopping)
+                    self.assertEqual(len(threads), 3)
+                    self.assertTrue(all(t.is_alive() for t in threads))
+                    if action == "stop":
+                        stopping.set()
+                    elif action == "close":
+                        pool.close()
+                    else:
+                        pool.guest._set_cid("a" * 64)
+                finally:
+                    release.set()
+                    for thread in threads:
+                        thread.join(timeout=3)
+                        self.assertFalse(thread.is_alive())
+                    self.host.side_effect = self.identify
+                    pool.close()
+                self.assertEqual(len(self.methods), count)
 
     def test_hot_receipt_can_give_its_relay_back_to_a_tool_result(self):
         for target, action in (
