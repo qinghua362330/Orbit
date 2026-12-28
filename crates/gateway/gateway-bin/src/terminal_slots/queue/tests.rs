@@ -316,9 +316,20 @@ async fn original_deadline_bounds_wait_and_slow_refresh_without_losing_a_permit(
     ));
     assert!(poll!(&mut slow).is_pending());
     drop(active);
-    let error = slow.await.err().unwrap();
+    let mut error = slow.await.err().unwrap();
     assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(Instant::now(), deadline);
+    let ingress = super::super::timing::Ingress {
+        started: start - Duration::from_millis(15),
+        body_read: start - Duration::from_millis(3),
+        request_bytes: 49,
+    };
+    ingress.queue_rejection(&mut error, "server-assigned");
+    assert_eq!(error.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        error.headers()["server-timing"],
+        "orbit-queue;dur=75, orbit-body;dur=12, orbit-admission;dur=3, orbit-ingress;dur=90"
+    );
     assert_eq!(snapshot(id, 1, None).await["timed_out"], 1);
     assert_eq!(snapshot(id, 1, None).await["running"], 0);
     drop(turn(id, 1, None).await.unwrap());
@@ -475,6 +486,10 @@ async fn zero_wait_admits_free_turns_but_never_enqueues_and_honors_prior_deadlin
     let active = native_turn(id, configured).await.unwrap();
     let busy = native_turn(id, configured).await.err().unwrap();
     assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        busy.extensions().get::<Rejected>().unwrap().0,
+        Duration::ZERO
+    );
     let stats = snapshot(id, 1, configured).await;
     assert_eq!(stats["waiting"], 0);
     assert_eq!(stats["timeout_ms"], 0);

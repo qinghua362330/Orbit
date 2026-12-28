@@ -151,6 +151,46 @@ class WorkerTest(unittest.TestCase):
     def listing(self):
         return self.expect(200, "GET")["data"]
 
+    def test_ready_inventory_is_a_private_projection_without_management_io(self):
+        path = ROOT + "?view=ready"
+        self.assertEqual(self.expect(200, "GET", path), {"data": []})
+        self.registry.add(
+            "native",
+            "native",
+            proxy_id="px-1",
+            proxy_url="socks5h://example.invalid:1080",
+            proxy_expect="192.0.2.7",
+        )
+        self.registry.add("direct", "demo")
+        self.registry.add("offline", "native", start=False)
+        self.registry.add("boot", "demo", start=False).state = "starting"
+        self.reserve("pending")
+        saved = self.expect(200, "POST", MANAGEMENT, NOTES)
+        full = self.listing()
+        self.assertEqual(len(full), 4)
+        self.assertEqual(full[0]["management"], saved)
+        with (
+            patch.object(self.registry, "admin_slots") as admin,
+            patch.object(fleet, "_management_lock") as lock,
+            patch.object(fleet, "_read_management") as read,
+        ):
+            inventory = self.expect(200, "GET", path)
+            admin.assert_not_called()
+            lock.assert_not_called()
+            read.assert_not_called()
+        self.assertEqual(
+            inventory,
+            {
+                "data": [
+                    {"id": "slot", "state": "ready", "proxy_id": "px-1", "since": 1},
+                    {"id": "slot2", "state": "ready", "proxy_id": None, "since": 2},
+                ]
+            },
+        )
+        self.assertEqual(self.listing(), full)
+        self.assertEqual(self.expect(200, "GET", ROOT + "?view=other")["data"], full)
+        self.assertEqual(self.guest.calls, [])
+
     def test_management_is_native_admin_only_and_works_offline(self):
         machine = self.registry.add("one", "native", start=False)
         self.registry.add("two", "demo", start=False)
@@ -526,6 +566,7 @@ class WorkerTest(unittest.TestCase):
             (401, {"headers": [("X-Slot-Admin", self.server.token)]}),
         ):
             self.expect(code, "GET", **options)
+            self.expect(code, "GET", ROOT + "?view=ready", **options)
             self.expect(
                 code, "POST", ROOT, {"name": "invalid", "mode": "demo"}, **options
             )

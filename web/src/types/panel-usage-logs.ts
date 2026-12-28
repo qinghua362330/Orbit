@@ -24,9 +24,44 @@ export type InterceptVerdict = {
   route?: { kind: string; target: string; score?: number }
 }
 
+/** 原生终端槽的实测数据。未观测到的字段省略，0 代表实测。 */
+export type OrbitTiming = {
+  /** 网关入口到读完请求体，含凭证初检。 */
+  bodyMs?: number
+  admissionMs?: number
+  queueMs?: number
+  policyMs?: number
+  /** 当前请求实际等待的出口检查时间。 */
+  egressMs?: number
+  /** 最近一次后台出口检查的耗时，独立于本次请求。 */
+  egressBindingMs?: number
+  egressProxyMs?: number
+  egressHostMs?: number
+  /** 1 表示直接使用已就绪的结果，0 表示等待后台首次就绪。 */
+  egressCached?: 0 | 1
+  reserveMs?: number
+  /** 从网关转发到槽返回响应头，包含此期间的槽内处理。 */
+  workerMs?: number
+  /** 以下四项均从网关收到请求头起算。 */
+  headersMs?: number
+  firstEventMs?: number
+  firstTextMs?: number
+  completeMs?: number
+  slotIntakeMs?: number
+  /** 以下槽内时间均从槽分配完成起算，不含 slotIntakeMs。 */
+  slotDispatchMs?: number
+  slotCliInitMs?: number
+  slotStartMs?: number
+  slotBlockMs?: number
+  slotFirstMs?: number
+  /** 网关解压后的请求体字节数。 */
+  requestBytes?: number
+}
+
 /** 单次上游尝试，`request_attempts` 直出，按 `attemptNumber` 升序构成供应商链。 */
 export type ProviderChainItem = {
   attemptNumber: number
+  orbitTiming?: OrbitTiming
   vmId: string | null
   /** 槽位展示名（`vms.name`），缺失回落 vmId。 */
   vmName: string | null
@@ -242,7 +277,7 @@ export type UsageLogRow = {
    * 历史行或未观测到上游协议事件为 `null`，不用别的时间估。
    */
   firstByteMs: number | null
-  /** 首个生成内容/进度（`first_token_ms`），包括 thinking、工具名称和参数。 */
+  /** 通用链路含思考和工具进度。新版原生槽流式请求以网关收到首段正文为准。 */
   ttftMs: number | null
   /**
    * 上游输出窗口（`generation_ms`）：首个协议事件到终止生成事件

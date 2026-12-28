@@ -300,6 +300,16 @@ class Handler(BaseHTTPRequestHandler):
             and match[2] in INFERENCE_PATHS,
         )
         if path == "/control/slots" and self.command == "GET":
+            if query == "view=ready":
+                # The gateway's periodic scan needs only a generation and
+                # binding ID. Keep management sidecars off this hot path.
+                fields = ("id", "state", "proxy_id", "since")
+                rows = [
+                    {key: row[key] for key in fields}
+                    for row in fleet.public()
+                    if row["state"] == "ready"
+                ]
+                return self.reply({"data": rows})
             return self.reply({"data": fleet.admin_slots()})
         if path == "/control/slots" and self.command == "POST":
             data = json.loads(self.body(4096))

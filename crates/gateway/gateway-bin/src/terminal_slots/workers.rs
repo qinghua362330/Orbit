@@ -1,6 +1,7 @@
 //! Two independent loopback workers. Slot numbers, never caller-supplied
 //! headers or host names, select the authority for an existing slot.
 use super::*;
+use std::collections::{BTreeMap, HashSet};
 use tokio::sync::RwLock;
 
 const FIRST_CLUSTER: u16 = 5000;
@@ -43,6 +44,16 @@ pub(super) fn ordinal(id: &str) -> Option<u16> {
 pub(super) enum Worker {
     Local,
     Cluster,
+}
+
+/// A short-lived identity from the controller's local registry. Never
+/// retain administrative notes, account metadata, URLs or credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReadySlot {
+    pub worker: Worker,
+    pub id: String,
+    pub proxy_id: Option<String>,
+    pub since: Option<u64>,
 }
 
 impl Worker {
@@ -120,6 +131,71 @@ impl Worker {
             .await?;
         let mut value = checked_json(response).await?;
         self.inventory(value.get_mut("data").ok_or_else(unavailable)?.take())
+    }
+
+    /// Fixed loopback-only selector, never forwarded from an HTTP request.
+    /// Older controllers ignore the query and return the complete inventory.
+    fn ready_request(backend: &Backend) -> reqwest::RequestBuilder {
+        backend
+            .client
+            .get(format!(
+                "http://127.0.0.1:{}/control/slots?view=ready",
+                backend.port
+            ))
+            .header("X-Slot-Admin", backend.token.clone())
+            .timeout(INVENTORY_TIMEOUT)
+    }
+
+    pub(super) async fn ready(self) -> Option<BTreeMap<String, ReadySlot>> {
+        let response = Self::ready_request(self.backend().ok()?)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut value = response.json::<Value>().await.ok()?;
+        self.ready_from(value.get_mut("data")?.take(), enabled())
+    }
+
+    fn ready_from(self, data: Value, split: bool) -> Option<BTreeMap<String, ReadySlot>> {
+        let mut ready = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for row in data.as_array()? {
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            if !ordinal(id).is_some_and(|n| Self::owner(n, split) == self) {
+                continue;
+            }
+            if !seen.insert(id) {
+                ready.remove(id);
+                continue;
+            }
+            if row["state"] != "ready" {
+                continue;
+            }
+            let proxy_id = match &row["proxy_id"] {
+                Value::Null => None,
+                Value::String(value) if valid_proxy_id(value) => Some(value.clone()),
+                _ => continue,
+            };
+            let since = match &row["since"] {
+                Value::Null => None,
+                value if value.is_u64() => value.as_u64(),
+                _ => continue,
+            };
+            ready.insert(
+                id.to_owned(),
+                ReadySlot {
+                    worker: self,
+                    id: id.to_owned(),
+                    proxy_id,
+                    since,
+                },
+            );
+        }
+        Some(ready)
     }
 }
 
@@ -251,5 +327,48 @@ mod tests {
                 .inventory(json!([{"id":"slot0500"}]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ready_inventory_is_an_internal_authenticated_get_and_is_not_a_client_query() {
+        let worker = Backend {
+            port: 26003,
+            token: HeaderValue::from_static("fixture"),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let request = Worker::ready_request(&worker).build().unwrap();
+        assert_eq!(request.method(), &Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "http://127.0.0.1:26003/control/slots?view=ready"
+        );
+        assert_eq!(request.headers()["x-slot-admin"], "fixture");
+        for sessions in [false, true] {
+            assert!(query_string("view=ready", sessions).is_err());
+        }
+    }
+
+    #[test]
+    fn background_inventory_requires_one_ready_canonical_slot_on_the_correct_authority() {
+        let rows = json!([
+            {"id":"slot","state":"ready","proxy_id":"px-local","since":123},
+            {"id":"slot2","state":"starting"},
+            {"id":"slot3","state":"ready","proxy_id":"bad/id"},
+            {"id":"slot4","state":"ready"},
+            {"id":"slot4","state":"stopped"},
+            {"id":"slot05","state":"ready"},
+            {"id":"slot6","state":"ready","since":"unknown"},
+            {"id":"slot5401","state":"ready","proxy_id":"px-1"}
+        ]);
+        let local = Worker::Local.ready_from(rows.clone(), true).unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local["slot"].since, Some(123));
+        let cluster = Worker::Cluster.ready_from(rows.clone(), true).unwrap();
+        assert_eq!(cluster.len(), 1);
+        assert_eq!(cluster["slot5401"].proxy_id.as_deref(), Some("px-1"));
+        // A standalone Mac controller retains its entire slot range.
+        let standalone = Worker::Local.ready_from(rows, false).unwrap();
+        assert_eq!(standalone.len(), 2);
+        assert!(standalone.contains_key("slot5401"));
     }
 }

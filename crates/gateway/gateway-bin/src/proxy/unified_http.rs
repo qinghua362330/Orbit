@@ -459,6 +459,7 @@ async fn handle_unified_http_inner(
         }
     };
 
+    let body_read = tokio::time::Instant::now();
     tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
@@ -490,6 +491,11 @@ async fn handle_unified_http_inner(
         };
 
     payload.retain(&mut parts, plain_bytes.len());
+    let terminal_clock = crate::terminal_slots::timing::Ingress {
+        started: ingress_started_tokio,
+        body_read,
+        request_bytes: plain_bytes.len(),
+    };
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
@@ -514,7 +520,10 @@ async fn handle_unified_http_inner(
     .await
     {
         Ok(v) => v,
-        Err(resp) => {
+        Err(mut resp) => {
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                terminal_clock.queue_rejection(&mut resp, req_id.as_str());
+            }
             if resp.status() == StatusCode::GATEWAY_TIMEOUT {
                 failure_log.emit("auth", "gateway_timeout");
             }
@@ -664,7 +673,7 @@ async fn handle_unified_http_inner(
             plain_bytes,
             (inflight, conc_permit, permits.terminal),
             proto,
-            req_deadline,
+            (req_deadline, terminal_clock),
         )
         .await;
     }

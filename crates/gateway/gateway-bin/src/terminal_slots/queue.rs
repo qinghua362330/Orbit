@@ -330,13 +330,17 @@ impl Drop for Pending {
     }
 }
 
-fn busy(proto: WireProtocol, timed_out: bool) -> Response {
+#[derive(Clone, Copy)]
+pub(super) struct Rejected(pub(super) Duration);
+
+fn busy(proto: WireProtocol, timed_out: bool, waited: Duration) -> Response {
     let (kind, message) = if timed_out {
         ("terminal_queue_timeout", "终端槽排队超时，请稍后重试。")
     } else {
         ("terminal_queue_full", "终端槽队列已满，请稍后重试。")
     };
     let mut response = localized_error_response(proto, 429, kind, message);
+    response.extensions_mut().insert(Rejected(waited));
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -368,14 +372,14 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
         state.update_limit(key.max_concurrency.unwrap_or(0), &queue.changed);
         if deadline.is_some_and(|d| Instant::now() >= d) {
             state.timed_out += 1;
-            return Err(busy(proto, true));
+            return Err(busy(proto, true, Duration::ZERO));
         }
         if state.available(session) && state.first_ready().is_none() {
             return Ok((key, state.claim(&queue, session)));
         }
         if settings.timeout.is_zero() || state.waiting.len() >= settings.capacity {
             state.rejected += 1;
-            return Err(busy(proto, false));
+            return Err(busy(proto, false, Duration::ZERO));
         }
         state.next = state.next.wrapping_add(1);
         let ticket = state.next;
@@ -437,7 +441,7 @@ pub(crate) async fn admit<F: Future<Output = Reply<ApiKeyAuthRecord>>>(
         return result;
     }
     pending.outcome = Outcome::TimedOut;
-    Err(busy(proto, true))
+    Err(busy(proto, true, started.elapsed()))
 }
 
 pub(super) async fn snapshot(slot: &str, key_limit: u32, configured: Option<Settings>) -> Value {

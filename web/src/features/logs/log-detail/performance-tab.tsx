@@ -10,6 +10,7 @@ import { Badge } from '@/components/ui/badge'
 import { CircularProgress } from '@/components/ui/circular-progress'
 import { chainTimings, latencySegments } from '../log-display'
 import { LatencyBreakdownBar } from './latency-breakdown-bar'
+import { OrbitTimingDetails } from './orbit-timing-details'
 
 type Assessment = { label: string; color: string; bg: string }
 
@@ -92,24 +93,41 @@ function PerformanceGauge({
 }
 
 export function PerformanceTab({ row }: { row: UsageLogRow }) {
-  const { ttftMs, durationMs, outputTokens, firstByteMs, generationMs } = row
+  const { durationMs, outputTokens, firstByteMs, generationMs } = row
+  const attempts = row.providerChain.flatMap((attempt) =>
+    attempt.orbitTiming ? [{ ...attempt, timing: attempt.orbitTiming }] : []
+  )
+  const hasOrbit = attempts.length > 0
+  const finalAttempt =
+    attempts.find((attempt) => attempt.downstreamCommitted) ??
+    attempts[attempts.length - 1]
+  // 非流式历史的 TTFT 可能来自槽内。只用网关实际观测到的首字做评估。
+  const firstText = finalAttempt?.timing.firstTextMs
+  const ttftMs = !hasOrbit
+    ? row.ttftMs
+    : firstText != null && Number.isFinite(firstText) && firstText >= 0
+      ? firstText
+      : null
   const rate = calculateOutputRate(outputTokens, generationMs)
   const {
     waitMs: wait,
     queueWaitMs: queued,
     schedulingMs: scheduling,
   } = chainTimings(row.providerChain)
-  const breakdown = latencySegments({
-    waitMs: wait,
-    queueWaitMs: queued,
-    schedulingMs: scheduling,
-    firstByteMs,
-    ttftMs,
-    generationMs,
-    durationMs,
-  })
+  const breakdown = hasOrbit
+    ? null
+    : latencySegments({
+        waitMs: wait,
+        queueWaitMs: queued,
+        schedulingMs: scheduling,
+        firstByteMs,
+        ttftMs,
+        generationMs,
+        durationMs,
+      })
 
   if (
+    !hasOrbit &&
     ttftMs == null &&
     durationMs == null &&
     firstByteMs == null &&
@@ -152,19 +170,22 @@ export function PerformanceTab({ row }: { row: UsageLogRow }) {
     breakdown?.find((s) => s.key === 'finalization')?.ms ?? 0
 
   const rows: [string, string][] = []
-  if (scheduling != null)
-    rows.push(['调度与容量等待', formatDuration(scheduling)])
-  if (queued != null) rows.push(['排队等待', formatDuration(queued)])
-  if (scheduling == null && wait != null)
-    rows.push(['调度与排队（未拆分）', formatDuration(wait)])
-  if (firstByteMs != null)
-    rows.push(['首字节时间（TTFB）', formatDuration(firstByteMs)])
-  if (ttftMs != null)
-    rows.push(['首 Token 时间（TTFT）', formatDuration(ttftMs)])
+  if (!hasOrbit) {
+    if (scheduling != null)
+      rows.push(['调度与容量等待', formatDuration(scheduling)])
+    if (queued != null) rows.push(['排队等待', formatDuration(queued)])
+    if (scheduling == null && wait != null)
+      rows.push(['调度与排队（未拆分）', formatDuration(wait)])
+    if (firstByteMs != null)
+      rows.push(['首字节时间（TTFB）', formatDuration(firstByteMs)])
+    if (ttftMs != null)
+      rows.push(['首 Token 时间（TTFT）', formatDuration(ttftMs)])
+  }
   if (generationMs != null && generationMs > 0)
     rows.push(['上游输出时间（含推理）', formatDuration(generationMs)])
   if (finalizationMs > 0) rows.push(['收尾', formatDuration(finalizationMs)])
-  if (durationMs != null) rows.push(['总耗时', formatDuration(durationMs)])
+  if (!hasOrbit && durationMs != null)
+    rows.push(['总耗时', formatDuration(durationMs)])
   rows.push(['输出 Tokens', formatTokenAmount(outputTokens)])
   if (rate != null) rows.push(['输出速率', `${rate.toFixed(1)} tok/s`])
 
@@ -177,7 +198,7 @@ export function PerformanceTab({ row }: { row: UsageLogRow }) {
               value={ttftMs}
               max={3000}
               icon={Clock}
-              label='首 Token 时间'
+              label={hasOrbit ? '网关收到首字' : '首 Token 时间'}
               display={formatDuration(ttftMs)}
               assessment={ttftAssessment}
             />
@@ -194,6 +215,18 @@ export function PerformanceTab({ row }: { row: UsageLogRow }) {
           ) : null}
         </div>
       ) : null}
+      {attempts.map(({ attemptNumber, timing }) => (
+        <OrbitTimingDetails
+          key={attemptNumber}
+          timing={timing}
+          messagesStream={
+            row.stream === true &&
+            row.protocol === 'anthropic.messages' &&
+            row.endpoint === '/v1/messages'
+          }
+          attempt={row.providerChain.length > 1 ? attemptNumber : undefined}
+        />
+      ))}
       {breakdown ? (
         <div className='space-y-2'>
           <h4 className='flex items-center gap-2 text-sm font-semibold'>

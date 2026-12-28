@@ -1361,6 +1361,9 @@ impl ControlPlaneRuntime {
         for h in handles.drain(..) {
             h.abort();
         }
+        if crate::terminal_slots::backend_configured() {
+            handles.push(tokio::spawn(crate::terminal_slots::monitor::activate()));
+        }
 
         let boot_store = self.vm2_store.clone();
         let boot_state = self.panel_state.clone();
@@ -1494,6 +1497,7 @@ impl ControlPlaneRuntime {
         self.cluster.set_leader(false);
         self.panel_state.lifecycle.set_role(HandoverRole::Draining);
         self.role.stop_leader_jobs();
+        crate::terminal_slots::monitor::stop();
         for h in self.activation_tasks.lock().drain(..) {
             h.abort();
         }
@@ -1658,6 +1662,7 @@ impl ControlPlaneRuntime {
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
+        crate::terminal_slots::monitor::stop();
         for h in self.activation_tasks.lock().drain(..) {
             h.abort();
         }

@@ -4,9 +4,11 @@ mod accounting;
 mod catalog;
 mod controls;
 pub(crate) mod linux;
+pub(crate) mod monitor;
 pub(crate) mod payload;
 mod proxy_guard;
 pub(crate) mod queue;
+pub(crate) mod timing;
 mod workers;
 
 use workers::Worker;
@@ -928,7 +930,7 @@ async fn measure_egress(proxy: Option<&str>) -> Result<String, String> {
         return Err(format!("出口检查返回 {}。", res.status().as_u16()));
     }
     // The probe returns just one IP address. Bound allocations even on a
-    // misconfigured streaming endpoint, including during catalog prewarming.
+    // misconfigured streaming endpoint during a background check.
     let mut stream = res.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -961,19 +963,26 @@ const BAD_BINDING: &str = "终端槽的出口代理配置无效，已拒绝请�
 /// interpreted as an unbound slot and cannot prime a successful verdict.
 async fn slot_binding(
     worker: &Backend,
-    id: &str,
+    slot: &workers::ReadySlot,
 ) -> Result<Option<(String, String)>, &'static str> {
     let res = worker
-        .send(Method::GET, &format!("/{id}/proxy"), "", None, Bytes::new())
+        .send(
+            Method::GET,
+            &format!("/{}/proxy", slot.id),
+            "",
+            None,
+            Bytes::new(),
+        )
         .await
         .map_err(|_| UNKNOWN_BINDING)?;
-    binding_response(res).await
+    binding_response(res, slot.proxy_id.as_deref()).await
 }
 
 async fn binding_response(
     res: reqwest::Response,
+    expected_id: Option<&str>,
 ) -> Result<Option<(String, String)>, &'static str> {
-    if res.status() == StatusCode::NOT_FOUND {
+    if res.status() == StatusCode::NOT_FOUND && expected_id.is_none() {
         // Legacy controllers without a binding route cannot hold a binding.
         return Ok(None);
     }
@@ -986,7 +995,8 @@ async fn binding_response(
         Some(Value::String(ip)) => ip.as_str(),
         _ => return Err(BAD_BINDING),
     };
-    if value.get("proxy_id") == Some(&Value::Null)
+    if expected_id.is_none()
+        && value.get("proxy_id") == Some(&Value::Null)
         && value["proxy_url"].is_null()
         && expect.is_empty()
     {
@@ -994,11 +1004,15 @@ async fn binding_response(
     }
     let proxy_id = value["proxy_id"]
         .as_str()
-        .filter(|id| valid_proxy_id(id))
+        .filter(|id| valid_proxy_id(id) && Some(*id) == expected_id)
         .ok_or(BAD_BINDING)?;
     let url = value["proxy_url"].as_str().ok_or(BAD_BINDING)?;
-    if vm2_slot::naming::is_local_egress_id(proxy_id) && url.is_empty() {
-        return Ok(None);
+    if vm2_slot::naming::is_local_egress_id(proxy_id) {
+        return if url.is_empty() {
+            Ok(None)
+        } else {
+            Err(BAD_BINDING)
+        };
     }
     if url.is_empty() || url.len() > 2040 {
         return Err(BAD_BINDING);
@@ -1006,70 +1020,54 @@ async fn binding_response(
     Ok(Some((url.to_owned(), expect.to_owned())))
 }
 
-/// Probes contain no client input or API keys. Only a confirmed non-local
-/// binding can start an external request. The binding timeout covers its body.
-async fn probe_binding(worker: &Backend, id: &str) -> proxy_guard::Entry {
-    use proxy_guard::Entry;
-    let guard = proxy_guard::shared();
-    let now = Instant::now();
-    let (url, expect) = match tokio::time::timeout(BINDING_TIMEOUT, slot_binding(worker, id)).await
-    {
-        Ok(Ok(Some(binding))) => binding,
-        Ok(Ok(None)) => return Entry::unbound(now),
-        Ok(Err(error)) => return Entry::reject(error, now),
-        Err(_) => return Entry::reject(UNKNOWN_BINDING, now),
+/// Only the leader's periodic monitor can call this. Check the controller's
+/// binding against the same slot generation before making an external probe.
+async fn probe_binding(slot: &workers::ReadySlot, host: &monitor::HostCache) -> proxy_guard::Entry {
+    let checked_at = Instant::now();
+    let binding = async {
+        let worker = slot.worker.backend().map_err(|_| UNKNOWN_BINDING)?;
+        slot_binding(worker, slot).await
     };
-    let outcome = match measure_egress(Some(&url)).await {
-        Ok(egress) => {
-            // A pool entry that was never geo-probed has no expected address.
-            // Then the only proof is that traffic no longer leaves as the host.
-            let host = if expect.trim().is_empty() {
-                match guard.host_addr(now) {
-                    Some(cached) => Some(cached),
-                    None => match measure_egress(None).await {
-                        Ok(direct) => {
-                            guard.remember_host(direct.clone(), now);
-                            Some(direct)
-                        }
-                        Err(_) => None,
-                    },
-                }
-            } else {
-                None
-            };
-            proxy_guard::decide(&egress, &expect, host.as_deref()).map(|()| egress)
+    let binding = tokio::time::timeout(BINDING_TIMEOUT, binding).await;
+    let binding_ms = monitor::elapsed_ms(checked_at);
+    let (ok, proxy_ms, host_ms) = match binding {
+        Ok(Ok(None)) => (true, None, None),
+        Ok(Ok(Some((url, expect)))) => {
+            host.verify(&expect, measure_egress(Some(&url)), measure_egress(None))
+                .await
         }
-        Err(error) => Err(error),
+        Ok(Err(_)) | Err(_) => (false, None, None),
     };
-    match outcome {
-        Ok(egress) => Entry::allow(egress, now),
-        Err(error) => Entry::reject(error, now),
+    proxy_guard::Entry {
+        ok,
+        checked_at,
+        binding_ms,
+        proxy_ms,
+        host_ms,
     }
 }
 
-async fn proxy_gate(id: &str, worker: &Backend) -> Reply<proxy_guard::Decision> {
+async fn proxy_gate(id: &str, deadline: Instant) -> Reply<proxy_guard::Decision> {
     let guard = proxy_guard::shared();
-    let decision = guard
-        .check(id, probe_binding(worker, id))
-        .await
-        .ok_or_else(|| proxy_unavailable(UNKNOWN_BINDING))?;
+    let decision = guard.read(id, deadline).await.map_err(|reason| {
+        let message = match reason {
+            proxy_guard::Unready::Pending => {
+                "后台尚未确认终端槽出口，请稍后重试。请求未发送到模型。"
+            }
+            proxy_guard::Unready::Changed => {
+                "终端槽或出口配置正在切换，请稍后重试。请求未发送到模型。"
+            }
+        };
+        let mut response = proxy_unavailable(message);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        response
+    })?;
     if !guard.permits(id, &decision) {
-        // A verdict can include the measured and expected IPs. Never put
-        // network identifiers in an inference reply.
         return Err(proxy_unavailable("出口代理检查未通过，已拒绝请求。"));
     }
     Ok(decision)
-}
-
-fn warm_catalog_binding(path: &str, status: StatusCode) -> bool {
-    path == "/v1/models" && status.is_success()
-}
-
-fn prewarm_binding(worker: &'static Backend, id: &str, path: &str, status: StatusCode) {
-    if warm_catalog_binding(path, status) {
-        let slot = id.to_owned();
-        proxy_guard::shared().prewarm(id, async move { probe_binding(worker, &slot).await });
-    }
 }
 
 pub(crate) async fn panel(
@@ -1243,7 +1241,7 @@ pub(crate) async fn panel(
     let _change = suffix
         .strip_prefix('/')
         .and_then(|path| path.split_once('/'))
-        .filter(|(_, action)| matches!(*action, "proxy" | "delete"))
+        .filter(|(_, action)| matches!(*action, "proxy" | "delete" | "start" | "stop"))
         .map(|(slot, _)| proxy_guard::shared().changing(slot));
     let request = target.backend()?.send(
         parts.method,
@@ -1561,9 +1559,7 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
             let Ok(raw) = res.json::<Value>().await else {
                 return unavailable();
             };
-            let response = catalog::response(dp, raw, &key, detail).await;
-            prewarm_binding(worker, id, path, response.status());
-            response
+            catalog::response(dp, raw, &key, detail).await
         }
         Ok(res) if res.status().is_success() && includes_queue(parts.uri.path()) => {
             let status = res.status();
@@ -1580,28 +1576,6 @@ pub(crate) async fn aux(state: &GatewayHttpState, req: Request) -> Response {
         }
         Ok(res) => raw(res),
         Err(e) => e,
-    }
-}
-
-/// Only local, monotonic durations. Worker time ends at the HTTP headers,
-/// which can precede the first model text. No client/guest headers are reused.
-fn server_timing(
-    policy: Duration,
-    egress: Duration,
-    reserve: Duration,
-    worker: Duration,
-    waited: Option<Duration>,
-) -> String {
-    let timing = format!(
-        "orbit-policy;dur={}, orbit-egress;dur={}, orbit-reserve;dur={}, orbit-worker;dur={}",
-        policy.as_millis(),
-        egress.as_millis(),
-        reserve.as_millis(),
-        worker.as_millis(),
-    );
-    match waited {
-        Some(time) => format!("{timing}, orbit-queue;dur={}", time.as_millis()),
-        None => timing,
     }
 }
 
@@ -1697,7 +1671,7 @@ pub(crate) async fn inference(
         Option<queue::Permit>,
     ),
     proto: WireProtocol,
-    deadline: tokio::time::Instant,
+    (deadline, clock): (tokio::time::Instant, timing::Ingress),
 ) -> Response {
     if !local_client(&parts) {
         return private();
@@ -1731,7 +1705,7 @@ pub(crate) async fn inference(
         return reason;
     }
     let egress_start = Instant::now();
-    let decision = match proxy_gate(id, worker).await {
+    let decision = match proxy_gate(id, deadline).await {
         Ok(decision) => decision,
         Err(response) => return response,
     };
@@ -1772,12 +1746,18 @@ pub(crate) async fn inference(
                 return;
             }
         };
-        let timing = server_timing(
-            egress_start.duration_since(policy_start),
-            reserve_start.duration_since(egress_start),
-            worker_start.duration_since(reserve_start),
-            worker_start.elapsed(),
+        let mut timings = clock.headers(
+            policy_start,
+            egress_start,
+            reserve_start,
+            worker_start,
             terminal.waited,
+        );
+        timings.egress_probe(
+            decision.cached,
+            Some(decision.entry.binding_ms),
+            decision.entry.proxy_ms,
+            decision.entry.host_ms,
         );
         terminal.bind_response(res.headers());
         // Even an error or missing receipt must hold the session and both
@@ -1787,17 +1767,25 @@ pub(crate) async fn inference(
         drop(parts);
         let (tx, body) = relay_body();
         let response = inference_headers(&res)
-            .header("server-timing", timing)
+            .header("server-timing", timings.server_timing())
             .body(body)
             .unwrap_or_else(|_| unavailable());
         // Dropping an undelivered response closes rx, exactly as if a
         // streaming client disconnected after it received the headers.
-        drop(reply.send(response));
-        let delivery = relay_response(res.bytes_stream(), tx, (permit, terminal)).await;
+        let committed = reply.send(response).is_ok();
+        // Inspect only bytes the normal relay actually reads. No additional
+        // poll, task, send, or wait is introduced ahead of the HTTP body.
+        let mut tap = timing::StreamTap::new(path, &res);
+        let incoming = res.bytes_stream().inspect(|part| {
+            if let Ok(bytes) = part {
+                tap.observe(bytes, &mut timings);
+            }
+        });
+        let delivery = relay_response(incoming, tx, (permit, terminal)).await;
         // Keep the shutdown guard until this request's receipt is settled,
         // including when its client has already disconnected.
         if let Some(receipt) = receipt {
-            receipt.settle(worker, delivery).await;
+            receipt.settle(worker, delivery, committed, timings).await;
         }
         drop(inflight);
     });
@@ -2254,39 +2242,27 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_shared_guard_starts_empty_and_forgets_one_slot_at_a_time() {
-        let guard = proxy_guard::shared();
-        let decision = guard
-            .check("slotX", async {
-                proxy_guard::Entry::unbound(Instant::now())
-            })
-            .await
-            .unwrap();
-        assert!(guard.permits("slotX", &decision));
-        drop(guard.changing("slotX"));
-        assert!(!guard.permits("slotX", &decision));
-    }
-
-    #[test]
-    fn only_successful_full_catalog_requests_can_prewarm() {
-        assert!(warm_catalog_binding("/v1/models", StatusCode::OK));
-        for path in [
-            "/models",
-            "/v1/models/opus",
-            "/v1/usage",
-            "/v1/sessions",
-            "/v1/runtime",
-        ] {
-            assert!(!warm_catalog_binding(path, StatusCode::OK));
-        }
-        for status in [
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::BAD_GATEWAY,
-        ] {
-            assert!(!warm_catalog_binding("/v1/models", status));
-        }
+    #[tokio::test(start_paused = true)]
+    async fn an_absent_monitor_never_falls_back_to_a_request_probe() {
+        let guard = proxy_guard::ProxyGuard::default();
+        let start = Instant::now();
+        assert!(matches!(
+            guard.read("slot", start + Duration::from_secs(10)).await,
+            Err(proxy_guard::Unready::Changed)
+        ));
+        assert_eq!(Instant::now(), start);
+        let leader = guard.activate();
+        assert!(matches!(
+            guard.read("slot", start + Duration::from_millis(25)).await,
+            Err(proxy_guard::Unready::Pending)
+        ));
+        assert_eq!(Instant::now(), start + Duration::from_millis(25));
+        assert!(leader.claim().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), guard.wake.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2300,21 +2276,35 @@ mod tests {
         }
         let unbound = json!({"proxy_id":null,"proxy_url":null,"proxy_expect":""});
         assert_eq!(
-            binding_response(reply(200, unbound.clone())).await,
+            binding_response(reply(200, unbound.clone()), None).await,
             Ok(None)
         );
-        assert_eq!(binding_response(reply(404, json!({}))).await, Ok(None));
         assert_eq!(
-            binding_response(reply(503, unbound)).await,
+            binding_response(reply(404, json!({})), None).await,
+            Ok(None)
+        );
+        assert_eq!(
+            binding_response(reply(404, json!({})), Some("px-1")).await,
+            Err(UNKNOWN_BINDING)
+        );
+        assert_eq!(
+            binding_response(reply(503, unbound), None).await,
             Err(UNKNOWN_BINDING)
         );
         let local = json!({"proxy_id":"px-local","proxy_url":"","proxy_expect":""});
-        assert_eq!(binding_response(reply(200, local)).await, Ok(None));
+        assert_eq!(
+            binding_response(reply(200, local), Some("px-local")).await,
+            Ok(None)
+        );
         let proxy = "socks5h://example.invalid:1080";
         let bound = json!({"proxy_id":"px-1","proxy_url":proxy,"proxy_expect":"203.0.113.9"});
         assert_eq!(
-            binding_response(reply(200, bound)).await,
+            binding_response(reply(200, bound.clone()), Some("px-1")).await,
             Ok(Some((proxy.to_owned(), "203.0.113.9".to_owned())))
+        );
+        assert_eq!(
+            binding_response(reply(200, bound), Some("px-2")).await,
+            Err(BAD_BINDING)
         );
         for value in [
             json!({}),
@@ -2324,12 +2314,15 @@ mod tests {
             json!({"proxy_id":"px-1","proxy_url":proxy,"proxy_expect":true}),
             json!({"proxy_id":"bad/id","proxy_url":proxy}),
         ] {
-            assert_eq!(binding_response(reply(200, value)).await, Err(BAD_BINDING));
+            assert_eq!(
+                binding_response(reply(200, value), Some("px-1")).await,
+                Err(BAD_BINDING)
+            );
         }
     }
 
-    #[test]
-    fn inference_timings_only_expose_local_millisecond_durations() {
+    #[tokio::test(start_paused = true)]
+    async fn inference_timings_only_expose_local_millisecond_durations() {
         let response: reqwest::Response = http::Response::builder()
             .status(200)
             .header("server-timing", "untrusted;desc=private")
@@ -2343,13 +2336,22 @@ mod tests {
                 .headers()
                 .contains_key("server-timing")
         );
-        let timing = server_timing(
-            Duration::from_micros(901),
-            Duration::from_millis(2),
-            Duration::from_millis(15),
-            Duration::from_millis(1456),
-            None,
-        );
+        let start = Instant::now();
+        let clock = timing::Ingress {
+            started: start,
+            body_read: start,
+            request_bytes: 32,
+        };
+        tokio::time::advance(Duration::from_millis(1473)).await;
+        let timing = clock
+            .headers(
+                start,
+                start + Duration::from_micros(901),
+                start + Duration::from_millis(2),
+                start + Duration::from_millis(17),
+                None,
+            )
+            .server_timing();
         let out = inference_headers(&response)
             .header("server-timing", timing)
             .body(())
@@ -2357,17 +2359,14 @@ mod tests {
         assert_eq!(out.headers().get_all("server-timing").iter().count(), 1);
         assert_eq!(
             out.headers()["server-timing"],
-            "orbit-policy;dur=0, orbit-egress;dur=2, orbit-reserve;dur=15, orbit-worker;dur=1456"
+            "orbit-policy;dur=0, orbit-egress;dur=2, orbit-reserve;dur=15, orbit-worker;dur=1456, orbit-queue;dur=0, orbit-body;dur=0, orbit-admission;dur=0, orbit-ingress;dur=1473"
         );
+        let now = Instant::now();
         assert_eq!(
-            server_timing(
-                Duration::ZERO,
-                Duration::ZERO,
-                Duration::ZERO,
-                Duration::ZERO,
-                Some(Duration::from_micros(19499)),
-            ),
-            "orbit-policy;dur=0, orbit-egress;dur=0, orbit-reserve;dur=0, orbit-worker;dur=0, orbit-queue;dur=19"
+            clock
+                .headers(now, now, now, now, Some(Duration::from_micros(19499)))
+                .server_timing(),
+            "orbit-policy;dur=0, orbit-egress;dur=0, orbit-reserve;dur=0, orbit-worker;dur=0, orbit-queue;dur=19, orbit-body;dur=0, orbit-admission;dur=1454, orbit-ingress;dur=1473"
         );
     }
 

@@ -1,8 +1,10 @@
 //! Use a request-specific receipt, never differences of cumulative totals.
 //! A usage failure must not trigger a repeat inference.
-use super::{ApiKeyAuthRecord, Backend, Bytes, Delivery, GatewayDataPlane, Method, Value};
+use super::{
+    ApiKeyAuthRecord, Backend, Bytes, Delivery, GatewayDataPlane, Method, Value, timing::Timings,
+};
 use crate::proxy::current_time_ms;
-use gateway_store::{BillingDelta, UsageLogRow};
+use gateway_store::{BillingDelta, RequestAttemptRow, UsageLogRow};
 use gateway_upstream::{api_key_kind_for_log, format_utc_rfc3339_ms, group_id_for_log};
 use std::time::Duration;
 
@@ -85,7 +87,6 @@ impl Receipt {
         let row = UsageLogRow {
             id: rid.to_owned(),
             request_id: rid.to_owned(),
-            created_at: format_utc_rfc3339_ms(current_time_ms()),
             log_mode: Some("standard".into()),
             method: Some("POST".into()),
             path: Some(path.to_owned()),
@@ -93,6 +94,7 @@ impl Receipt {
             requested_model: input.model.clone(),
             stream: Some(i32::from(input.stream.unwrap_or_default())),
             status: Some(i32::from(res.status().as_u16())),
+            upstream_status: Some(i32::from(res.status().as_u16())),
             api_key_id: Some(key.id.to_string()),
             api_key_kind: Some(api_key_kind_for_log(key).to_owned()),
             user_id: key.owner_id.as_ref().map(ToString::to_string),
@@ -160,7 +162,17 @@ impl Receipt {
             .find(|entry| entry["request_id"].as_str() == Some(req))?;
         (item["route"].as_str() == self.row.path.as_deref()).then(|| item.take())
     }
-    pub(super) async fn settle(mut self, worker: &Backend, delivery: Delivery) {
+    pub(super) async fn settle(
+        mut self,
+        worker: &Backend,
+        delivery: Delivery,
+        committed: bool,
+        timings: Timings,
+    ) {
+        // The client is already done. Do not count the asynchronous receipt
+        // GET, its backoff, or a slow billing write as response latency.
+        let complete_ms = timings.elapsed_ms();
+        let finished_at = current_time_ms();
         let item = collect_receipt(delivery != Delivery::Complete, || self.fetch(worker)).await;
         if item.is_none() {
             tracing::warn!(request_id=%self.row.request_id,"terminal usage receipt unavailable");
@@ -180,7 +192,62 @@ impl Receipt {
                 .error_code
                 .get_or_insert_with(|| "terminal_counter_write_failed".into());
         }
+        let attempt = delivery_attempt(
+            &mut self.row,
+            &timings,
+            item.as_ref(),
+            committed,
+            complete_ms,
+            finished_at,
+        );
+        // Both queues share a bound. Give the last place to the usage row,
+        // not to optional diagnostics. The panel also hydrates late attempts.
         self.dp.log_sink.enqueue_usage(self.row);
+        self.dp.log_sink.enqueue_attempt(attempt);
+    }
+}
+
+fn delivery_attempt(
+    row: &mut UsageLogRow,
+    timings: &Timings,
+    detail: Option<&Value>,
+    committed: bool,
+    complete_ms: i64,
+    finished_at: u64,
+) -> RequestAttemptRow {
+    row.created_at = format_utc_rfc3339_ms(finished_at);
+    row.duration_ms = Some(complete_ms);
+    row.first_byte_ms = timings.first_event_ms;
+    if row.stream == Some(1) {
+        // Never substitute a guest offset, a ping or tool arguments for a
+        // missing gateway observation. JSON replies retain the guest TTFT.
+        row.first_token_ms = timings.first_text_ms;
+    }
+    let stopped = matches!(row.final_state.as_deref(), Some("failed" | "cancelled"));
+    RequestAttemptRow {
+        request_id: row.request_id.clone(),
+        attempt_no: 1,
+        vm_id: row.vm_id.clone(),
+        model: row.model.clone().or_else(|| row.requested_model.clone()),
+        selection_reason: Some("terminal".into()),
+        selection_notes_json: Some(timings.notes(complete_ms, detail)),
+        // Derive both timestamps from the same wall-clock sample. The panel
+        // validates that started_at belongs to this exact usage interval.
+        started_at: Some(format_utc_rfc3339_ms(
+            finished_at.saturating_sub(complete_ms as u64),
+        )),
+        completed_at: Some(row.created_at.clone()),
+        upstream_status: row.upstream_status,
+        downstream_committed: Some(i32::from(committed)),
+        terminal_state: row.final_state.clone(),
+        action: Some(if stopped { "stop" } else { "complete" }.into()),
+        error_code: row.error_code.clone(),
+        queue_wait_ms: Some(timings.queue_ms),
+        scheduling_ms: Some(timings.admission_ms),
+        wait_ms: Some(timings.queue_ms + timings.admission_ms),
+        ttft_ms: timings.first_text_ms,
+        latency_ms: row.duration_ms,
+        ..Default::default()
     }
 }
 
@@ -222,7 +289,6 @@ fn apply_receipt(
         return None;
     };
     let count = |name: &str| detail[name].as_i64().unwrap_or_default().max(0);
-    let ms = |name: &str| detail[name].as_f64().map(|v| v.round() as i64);
     row.input_tokens = count("input_tokens");
     row.output_tokens = count("output_tokens");
     row.cache_read_tokens = count("cache_read_input_tokens");
@@ -233,8 +299,10 @@ fn apply_receipt(
         .as_str()
         .filter(|id| super::session(id))
         .map(str::to_owned);
-    row.first_token_ms = ms("first_ms");
-    row.duration_ms = ms("elapsed_ms");
+    row.first_token_ms = detail["first_ms"]
+        .as_f64()
+        .filter(|v| (0.0..i64::MAX as f64).contains(v))
+        .map(|v| v.round() as i64);
     if ok
         || row.input_tokens > 0
         || row.output_tokens > 0
@@ -260,11 +328,124 @@ fn apply_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_slots::timing::Ingress;
+    use tokio::time::{Instant, advance};
 
     fn row(status: i32) -> UsageLogRow {
         UsageLogRow {
             status: Some(status),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_attempt_uses_receipt_id_and_remains_visible_after_slow_accounting() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let ingress = Ingress {
+            started: start,
+            body_read: at(13),
+            request_bytes: 173_853,
+        };
+        advance(Duration::from_millis(624)).await;
+        let mut timings = ingress.headers(
+            at(90),
+            at(96),
+            at(223),
+            at(224),
+            Some(Duration::from_millis(45)),
+        );
+        timings.first_event_ms = Some(628);
+        timings.first_text_ms = Some(8400);
+        advance(Duration::from_millis(8376)).await;
+        let complete = timings.elapsed_ms();
+        assert_eq!(complete, 9000);
+        let finished = 1_800_000_009_000;
+        advance(Duration::from_secs(8)).await;
+
+        let mut log = UsageLogRow {
+            via: Some("terminal".into()),
+            request_id: "req_0123456789abcdef0123456789abcdef".into(),
+            vm_id: Some("slot9991".into()),
+            stream: Some(1),
+            upstream_status: Some(200),
+            ..row(200)
+        };
+        let detail = serde_json::json!({
+            "status":"ok","unknown_usage":false,"intake_ms":8.1,
+            "message_start_ms":350.2,"first_ms":8010.7,"elapsed_ms":8725,
+            "private":"not for display"
+        });
+        apply_receipt(&mut log, Some(&detail), Delivery::Complete, "test").unwrap();
+        let attempt = delivery_attempt(&mut log, &timings, Some(&detail), true, complete, finished);
+        assert_eq!(
+            (log.first_byte_ms, log.first_token_ms, log.duration_ms),
+            (Some(628), Some(8400), Some(9000))
+        );
+        assert_eq!(attempt.ttft_ms, Some(8400));
+        assert_eq!(attempt.request_id, log.request_id);
+        assert_eq!(attempt.attempt_no, 1);
+        assert_eq!(
+            attempt.started_at,
+            Some(format_utc_rfc3339_ms(finished - 9000))
+        );
+        assert_eq!(attempt.completed_at.as_ref(), Some(&log.created_at));
+        assert_eq!(attempt.wait_ms, Some(77));
+        assert_eq!(attempt.queue_wait_ms, Some(45));
+        assert_eq!(attempt.scheduling_ms, Some(32));
+        assert!(
+            !attempt
+                .selection_notes_json
+                .as_ref()
+                .unwrap()
+                .contains("not for display")
+        );
+
+        // Exercise the panel's real attempt time-window guard and field projection.
+        let panel = vm2_panel::logview::hydrate_with_names(
+            &[serde_json::to_value(&log).unwrap()],
+            &[serde_json::to_value(&attempt).unwrap()],
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            panel[0]["providerChain"][0]["orbitTiming"],
+            serde_json::json!({
+                "bodyMs":13, "admissionMs":32, "queueMs":45, "policyMs":6,
+                "egressMs":127, "reserveMs":1, "workerMs":400, "headersMs":624,
+                "firstEventMs":628, "firstTextMs":8400, "completeMs":9000,
+                "slotIntakeMs":8, "slotStartMs":350, "slotFirstMs":8011,
+                "requestBytes":173853
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_stream_observations_do_not_fall_back_to_guest_or_http_header_times() {
+        let start = Instant::now();
+        let clock = Ingress {
+            started: start,
+            body_read: start,
+            request_bytes: 9,
+        };
+        let timings = clock.headers(start, start, start, start, None);
+        for stream in [0, 1] {
+            let mut log = UsageLogRow {
+                stream: Some(stream),
+                upstream_status: Some(200),
+                ..row(200)
+            };
+            let detail = serde_json::json!({"status":"ok","first_ms":100});
+            apply_receipt(&mut log, Some(&detail), Delivery::ClientGone, "test").unwrap();
+            let attempt = delivery_attempt(&mut log, &timings, Some(&detail), false, 800, 1000);
+            assert_eq!(log.first_token_ms, (stream == 0).then_some(100));
+            assert_eq!(log.first_byte_ms, None);
+            assert_eq!(attempt.ttft_ms, None);
+            assert_eq!(attempt.upstream_status, Some(200));
+            assert_eq!(log.status, Some(499));
+            assert_eq!(attempt.action.as_deref(), Some("stop"));
+            assert_eq!(attempt.downstream_committed, Some(0));
+            assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
         }
     }
 

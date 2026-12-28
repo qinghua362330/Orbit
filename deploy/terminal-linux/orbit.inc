@@ -45,4 +45,15 @@ location ^~ /orbit/ {
     add_header Referrer-Policy no-referrer always;
     add_header X-Frame-Options SAMEORIGIN always;
     add_header X-Orbit-Panel isolated-v1 always;
+    # Only the dedicated API prefix streams uploads. Keep panel and WebSocket
+    # routing, the accepted host and every forwarded header unchanged.
+    location ^~ /orbit/v1/ {
+        if ($host != panel.example.org) { return 404; }
+        proxy_pass http://127.0.0.1:25776/v1/;
+        proxy_request_buffering off;
+    }
+    # Sample when the first response headers leave this edge. Nginx clocks
+    # are seconds. The upstream interval already includes streamed upload.
+    proxy_hide_header X-Orbit-Edge-Timing;
+    add_header X-Orbit-Edge-Timing "request_s=$request_time, upstream_s=$upstream_header_time, connect_s=$upstream_connect_time" always;
 }

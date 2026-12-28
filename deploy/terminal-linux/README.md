@@ -247,6 +247,8 @@ map $http_upgrade $connection_upgrade {
 
 入口需透传 Host、Origin 和 WebSocket Upgrade，允许长连接并关闭响应缓冲。HTTPS 在前置入口终止时，确保外部请求无法绕过入口直接访问明文监听器。`nginx -t` 通过后再平滑加载。
 
+[orbit.inc](orbit.inc) 在 `/orbit/v1/` 下边收边转发请求体。面板和终端 WebSocket 沿用原配置。响应头 `X-Orbit-Edge-Timing` 在入口发出响应头时采样，单位为秒。`request_s` 从入口收到请求开始计时，`upstream_s` 从开始连接网关到收到网关响应头，`connect_s` 是其中的连接时间。上传、网关读请求体和入口转发会有重叠，不能把三项直接相加。网关计时见[首字耗时说明](../../终端槽说明.md#怎样看首字耗时)。
+
 - 面板入口 `https://panel.example.org/orbit/cc#/vm?platform=claude`。静态资源、面板接口和终端 WebSocket 均使用 `/orbit` 前缀。
 - Anthropic 兼容客户端的 Base URL 为 `https://panel.example.org/orbit`，OpenAI 兼容客户端通常为 `https://panel.example.org/orbit/v1`。按客户端约定只拼接一次 `/v1`。各槽使用各自的 API Key。
 - 登录 Cookie 为 `orbit_panel_token`，仅限 `/orbit/`。存储键和 Cookie 按路径分开可防止日常串号。同源路径仍共享浏览器安全边界，站点下的其他应用也必须可信。
@@ -258,6 +260,18 @@ map $http_upgrade $connection_upgrade {
 3. 本机默认选 Docker。KVM 只在探测通过的节点上启用。本机要求 `GET /api/panel/vms/create-options` 返回 `kvm.ok=true` 和 `kvm.accel="kvm"`。登记机器需有可访问的 `/dev/kvm`，云主机还需支持嵌套虚拟化。来宾默认 3 GiB 内存、2 核、12 GiB 磁盘，另预留约 640 MiB 运行开销。KVM 使用独立 Linux 内核，Docker 共享宿主内核。
 4. 先用「离线演示」验证本机 Docker、登记机器的 Docker 和 KVM。新建提交到 `POST /api/panel/vms/create`，使用 `name`、`mode`、`runtime_type`，远端加已登记的 `node_id`。仅 KVM 可加 `machine`，如 `{"memory":"3g","vcpus":2,"disk_gb":12}`。首次传包和引导可能需要数分钟。确认列表中的节点、运行形态和槽位编号正确，KVM 在就绪时应报告 `kvm_enabled=true`。核对 API 流式响应、用量、会话恢复、终端断开和停止后重启。
 5. 原版模式 `native` 的「已就绪」只表示启动和完整性检查通过。请在槽位详情的「Claude Code 授权」中登录，或在该槽终端使用原版 Claude Code 登录。邮箱快捷登录要求新来宾镜像通过浏览器沙箱检查，详见 [槽内授权](../../terminal/kvm/README.md#槽内授权)。`deepseek` 模式还需提供 `upstream_key`，停止后重启须重新填写。只接入本人或已获明确授权的账户。
+
+### 可选的客户端首字实测
+
+在装有官方 Claude Code 的电脑上，从仓库根目录运行。使用自己的 HTTPS 地址，按提示在终端隐藏输入槽位 Key。每轮都会发送一条合成消息并消耗模型额度，测试不需要个人的历史对话。
+
+```bash
+python3 terminal/bench_claude.py --base-url https://panel.example.org/orbit --turns 3
+```
+
+默认在 CLI 启动时并行建连，超过 32 KiB 且压缩有效的请求用 gzip。加 `--plain` 可测关闭这两项优化后的结果。它们只影响这次测量，不修改客户端的日常配置。长测需显式使用 `--long --turns 2`，每轮上下文约 4.5 万 token，实际计量随模型和客户端版本变化。
+
+首轮从启动 CLI 前计时，后续从写入本轮消息计时。`wire_text_ms` 是本地收到第一段非空白正文的时间，`client_text_ms` 是 CLI 给出第一段正文的时间，两者相减得到 `cli_delivery_ms`。首轮预连接和 CLI 启动可以重叠。工具输出计时、传输大小和校验结果，不输出 Key 和对话内容。
 
 ### 异常与回退
 

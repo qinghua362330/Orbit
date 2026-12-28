@@ -940,14 +940,58 @@ pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
     provider_chain_item(r, names, false)
 }
 
+/// Selection notes are internal. Only expose observed, non-negative counters
+/// from the terminal gateway, without coercing missing values or strings to 0.
+fn orbit_timing(notes: Option<&Value>) -> Option<Value> {
+    let parsed;
+    let notes = match notes? {
+        Value::String(s) => {
+            parsed = serde_json::from_str::<Value>(s).ok()?;
+            &parsed
+        }
+        v => v,
+    };
+    let timing = notes.get("orbit_timing")?.as_object()?;
+    let mut fields = Map::new();
+    for (source, field) in [
+        ("body_ms", "bodyMs"),
+        ("admission_ms", "admissionMs"),
+        ("queue_ms", "queueMs"),
+        ("policy_ms", "policyMs"),
+        ("egress_ms", "egressMs"),
+        ("egress_binding_ms", "egressBindingMs"),
+        ("egress_proxy_ms", "egressProxyMs"),
+        ("egress_host_ms", "egressHostMs"),
+        ("egress_cached", "egressCached"),
+        ("reserve_ms", "reserveMs"),
+        ("worker_ms", "workerMs"),
+        ("headers_ms", "headersMs"),
+        ("first_event_ms", "firstEventMs"),
+        ("first_text_ms", "firstTextMs"),
+        ("complete_ms", "completeMs"),
+        ("slot_intake_ms", "slotIntakeMs"),
+        ("slot_dispatch_ms", "slotDispatchMs"),
+        ("slot_cli_init_ms", "slotCliInitMs"),
+        ("slot_start_ms", "slotStartMs"),
+        ("slot_block_ms", "slotBlockMs"),
+        ("slot_first_ms", "slotFirstMs"),
+        ("request_bytes", "requestBytes"),
+    ] {
+        if let Some(value) = timing.get(source)
+            && value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+            && (source != "request_bytes" || value.is_u64())
+            && (source != "egress_cached" || matches!(value.as_u64(), Some(0 | 1)))
+        {
+            fields.insert(field.into(), value.clone());
+        }
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
 fn provider_chain_item(r: &Value, names: &Names, terminal_request: bool) -> Value {
     let error_details = parse_error_details(r.get("error_details_json"));
-    let sv = scoped_slot_view(
-        terminal_request || is_terminal_log(r),
-        r.get("vm_id"),
-        r.get("account_id"),
-        names,
-    );
+    let terminal = terminal_request || is_terminal_log(r);
+    let sv = scoped_slot_view(terminal, r.get("vm_id"), r.get("account_id"), names);
     let upstream_type = match r.get("upstream_type") {
         Some(v) if !v.is_null() => v.clone(),
         _ => error_details
@@ -955,7 +999,7 @@ fn provider_chain_item(r: &Value, names: &Names, terminal_request: bool) -> Valu
             .cloned()
             .unwrap_or(Value::Null),
     };
-    json!({
+    let mut item = json!({
         "attemptNumber": number_value(num(r.get("attempt_no"))),
         "vmId": or_null(r, "vm_id"),
         "vmName": sv.vm_name,
@@ -986,7 +1030,11 @@ fn provider_chain_item(r: &Value, names: &Names, terminal_request: bool) -> Valu
         "latencyMs": nullable_num(r.get("latency_ms")),
         "startedAt": or_null(r, "started_at"),
         "completedAt": or_null(r, "completed_at"),
-    })
+    });
+    if terminal && let Some(timing) = orbit_timing(r.get("selection_notes_json")) {
+        item["orbitTiming"] = timing;
+    }
+    item
 }
 
 /// `toUsageLogRow(row, names, chain, toolContinuations, rawAttempts)`.
@@ -1278,6 +1326,83 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_timing_is_scoped_to_the_attempt_and_only_projects_numeric_fields() {
+        let mut row = json!({
+            "request_id":"req-timing", "created_at":"2026-12-20T00:00:09Z",
+            "duration_ms":9000, "via":"terminal",
+        });
+        let mut attempt = json!({
+            "request_id":"req-timing", "started_at":"2026-12-20T00:00:00Z",
+            "attempt_no":1, "selection_notes_json":json!({
+                "private_note":"internal",
+                "orbit_timing":{
+                    "queue_ms":0, "body_ms":11, "admission_ms":5, "policy_ms":8,
+                    "egress_ms":2, "reserve_ms":4, "worker_ms":6000, "headers_ms":6030,
+                    "egress_binding_ms":1, "egress_proxy_ms":14, "egress_host_ms":10,
+                    "egress_cached":0, "egress_overlap_ms":13,
+                    "first_event_ms":6036, "first_text_ms":8400, "complete_ms":9000,
+                    "slot_intake_ms":9, "slot_start_ms":5900, "slot_first_ms":8200,
+                    "slot_dispatch_ms":8, "slot_cli_init_ms":73, "slot_block_ms":5910,
+                    "request_bytes":4138, "other_counter":99, "secret":"internal"
+                }
+            }).to_string()
+        });
+        let hydrate = |row: &Value, attempt: &Value| {
+            hydrate_with_names(
+                std::slice::from_ref(row),
+                std::slice::from_ref(attempt),
+                &Names::default(),
+                &HashMap::new(),
+            )
+        };
+        let logs = hydrate(&row, &attempt);
+        assert_eq!(
+            logs[0]["providerChain"][0]["orbitTiming"],
+            json!({
+                "queueMs":0, "bodyMs":11, "admissionMs":5, "policyMs":8,
+                "egressMs":2, "reserveMs":4, "workerMs":6000, "headersMs":6030,
+                "egressBindingMs":1, "egressProxyMs":14, "egressHostMs":10,
+                "egressCached":0,
+                "firstEventMs":6036, "firstTextMs":8400, "completeMs":9000,
+                "slotIntakeMs":9, "slotStartMs":5900, "slotFirstMs":8200,
+                "slotDispatchMs":8, "slotCliInitMs":73, "slotBlockMs":5910,
+                "requestBytes":4138
+            })
+        );
+        assert!(!logs[0].to_string().contains("internal"));
+        row["via"] = json!("rust-kernel");
+        assert!(
+            hydrate(&row, &attempt)[0]["providerChain"][0]
+                .get("orbitTiming")
+                .is_none()
+        );
+        row["via"] = json!("terminal");
+        attempt["started_at"] = json!("2026-12-20T00:00:30Z");
+        assert_eq!(hydrate(&row, &attempt)[0]["providerChain"], json!([]));
+    }
+
+    #[test]
+    fn terminal_timing_never_turns_missing_or_invalid_measurements_into_zero() {
+        assert!(orbit_timing(None).is_none());
+        for value in [
+            json!("bad"),
+            json!(null),
+            json!({"orbit_timing":{"queue_ms":"0"}}),
+            json!({"orbit_timing":{"egress_cached":2,"slot_block_ms":"8"}}),
+        ] {
+            assert!(orbit_timing(Some(&value)).is_none());
+        }
+        let notes = json!({"orbit_timing":{
+            "queue_ms":0, "policy_ms":null, "egress_ms":false, "reserve_ms":-1,
+            "worker_ms":"3000", "slot_intake_ms":1.5, "request_bytes":0.5, "egress_cached":1
+        }});
+        assert_eq!(
+            orbit_timing(Some(&notes)),
+            Some(json!({"queueMs":0,"slotIntakeMs":1.5,"egressCached":1}))
+        );
+    }
 
     #[test]
     fn terminal_log_keeps_managed_identity_out_of_receipts_and_attempts() {
