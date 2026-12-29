@@ -6,11 +6,13 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { possibleTerminalId } from './slot-route'
 import {
   isTerminalPanel,
+  readTerminalTrash,
   terminalModes,
   terminalPath,
-  terminalRoot,
   terminalRuntimes,
   terminalTrashKey,
+  terminalTrashUnavailable,
+  trashUnavailableMessage,
 } from './terminal-slots'
 
 const reasons = {
@@ -118,6 +120,7 @@ export function parseTerminalTrash(value: unknown) {
 
 export function trashIssue(error: unknown, restore = false) {
   if (error instanceof TrashError) return error.message
+  if (terminalTrashUnavailable(error)) return trashUnavailableMessage
   if (isApiError(error)) {
     switch (error.status) {
       case 401:
@@ -128,8 +131,9 @@ export function trashIssue(error: unknown, restore = false) {
         return stale
       case 404:
       case 501:
-      case 503:
         return '运行组件版本过旧、服务不可达或记录已不存在，请核对后刷新。'
+      case 503:
+        return '终端槽回收站服务暂不可用，请检查服务状态后刷新。'
     }
   }
   return restore
@@ -161,11 +165,7 @@ export function terminalTrashOptions(epoch: number) {
     queryFn: async ({ client, signal }) => {
       ensureAdmin(client, epoch)
       try {
-        const data = await api(terminalRoot + '/trash', {
-          ...settings,
-          method: 'GET',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-        })
+        const data = await readTerminalTrash(signal)
         ensureAdmin(client, epoch)
         return parseTerminalTrash(data)
       } catch (error) {

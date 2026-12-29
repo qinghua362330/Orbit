@@ -10,7 +10,7 @@ Orbit 是 [vm2api](https://github.com/dofastted/vm2api) 的非商用 Fork。它�
 
 [Linux 部署](deploy/terminal-linux/README.md) · [接口能力](接口能力对照.md) · [与 vm2api 对照](能力核对.md) · [本机工具与 MCP](本机工具接入.md) · [Apple Silicon 本机版](终端槽说明.md) · [许可](LICENSE)
 
-当前实现对照 vm2api 的 `651274d`。详见[能力核对与验收边界](能力核对.md)和[离线复验步骤](tools/orbit-parity/README.md)。专用终端槽仍需原版 Claude Code，原项目的签名运行包需独立准备。
+Orbit 2.0.284 对照 [vm2api 2.0.284](https://github.com/dofastted/vm2api/tree/43042b952c6d3c5aa1388c7cbe241d3612f43c1b)，配套 Codex 内核 0.5.34。详见[能力核对与验收边界](能力核对.md)和[离线复验步骤](tools/orbit-parity/README.md)。专用终端槽仍需原版 Claude Code，原项目的签名运行包需独立准备。
 
 ## 从哪里开始
 

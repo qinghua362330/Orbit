@@ -221,6 +221,10 @@ class GuestPackagingTests(unittest.TestCase):
         )
         self.assertIn("python3-numpy", image)
         self.assertIn("tools/dubias", image)
+        major = re.search(r"image: postgres:(\d+)-", compose).group(1)
+        self.assertIn(f"FROM postgres:{major}-bookworm@sha256:", image)
+        self.assertIn("for tool in pg_dump pg_restore", image)
+        self.assertIn(f"PostgreSQL) {major}", image)
 
 
 if __name__ == "__main__":

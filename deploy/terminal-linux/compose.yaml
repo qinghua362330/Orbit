@@ -21,7 +21,7 @@ services:
         max-size: "5m"
         max-file: "2"
   gateway:
-    image: orbit-control:2.0.283
+    image: orbit-control:2.0.284
     pull_policy: never
     container_name: vm2api-orbit
     init: true

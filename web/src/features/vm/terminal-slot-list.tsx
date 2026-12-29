@@ -3,6 +3,7 @@ import {
   isCancelledError,
   useMutation,
   useQueries,
+  useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
@@ -42,11 +43,14 @@ import { TerminalSlotForm } from './terminal-slot-form'
 import {
   terminalListKey,
   terminalTrashKey,
+  terminalTrashUnavailable,
+  trashUnavailableMessage,
   type TerminalSlot,
 } from './terminal-slots'
 import { subscriptionKey } from './terminal-subscription'
 import { terminalSummaryOptions } from './terminal-summary'
 import { policyKey } from './terminal-telemetry'
+import { terminalTrashOptions, trashIssue } from './terminal-trash'
 import { terminalVm, terminalSelectionId } from './terminal-vm'
 import { checkTerminalWriter } from './terminal-write'
 import { batchConfirmPhrase, matchesBatchConfirmPhrase } from './vm-batch-model'
@@ -275,6 +279,22 @@ function ActionDialog({
     if (!open) close()
   })
   const client = useQueryClient()
+  // Desktop, mobile and batch actions share this dialog. Probe only here,
+  // never during list rendering or for unrelated lifecycle operations.
+  const needsTrash = linuxTerminals && action === 'delete'
+  const options = terminalTrashOptions(epoch)
+  const trash = useQuery({
+    ...options,
+    enabled: needsTrash,
+    refetchOnMount: 'always',
+  })
+  const blocked =
+    needsTrash &&
+    (!trash.isFetchedAfterMount ||
+      !trash.isSuccess ||
+      trash.fetchStatus !== 'idle')
+  const disabled =
+    blocked || !confirmed || slots.some((slot) => !canRun(slot, action))
   const write = useMutation({
     networkMode: 'always',
     meta: { vmWrite: true },
@@ -285,9 +305,18 @@ function ActionDialog({
       const failures: string[] = []
       for (const slot of slots) {
         try {
-          await runTerminalAction(slot, action, () =>
+          await runTerminalAction(slot, action, () => {
             checkTerminalWriter(epoch, client)
-          )
+            if (needsTrash) {
+              const state = client.getQueryState(options.queryKey)
+              if (
+                state?.status !== 'success' ||
+                state.fetchStatus !== 'idle' ||
+                state.isInvalidated
+              )
+                throw new Error('回收站状态已变化，请重新核对。')
+            }
+          })
           // Discard cached settings on restart and before a deleted ID is reused.
           if (slot.mode === 'native') {
             client.removeQueries({ queryKey: quotaKey(slot) })
@@ -296,6 +325,10 @@ function ActionDialog({
           }
           ok.push(slot.id)
         } catch (e) {
+          if (needsTrash && terminalTrashUnavailable(e)) {
+            failures.push(slot.name + '：' + trashUnavailableMessage)
+            break
+          }
           failures.push(
             slot.name + '：' + (e instanceof Error ? e.message : '操作失败')
           )
@@ -362,7 +395,21 @@ function ActionDialog({
       }
       desc={
         <>
-          {copy[action]}
+          {blocked ? (
+            trash.isError ? (
+              <span role='alert' className='text-destructive'>
+                {trashIssue(trash.error)}
+              </span>
+            ) : (
+              <span role='status'>
+                {trash.isPaused
+                  ? '当前离线，请联网后重新核对回收站。'
+                  : '正在核对终端槽回收站…'}
+              </span>
+            )
+          ) : (
+            copy[action]
+          )}
           <span className='mt-2 block max-h-40 overflow-auto text-xs'>
             {slots.map((s) => s.name + '（' + s.id + '）').join('、')}
           </span>
@@ -375,15 +422,13 @@ function ActionDialog({
       }
       destructive={action === 'delete'}
       isLoading={write.isPending}
-      disabled={
-        !confirmed || write.isPending || slots.some((s) => !canRun(s, action))
-      }
+      disabled={disabled || write.isPending}
       handleConfirm={() => {
-        if (confirmed && !write.isPending && !writing(lifecycle[action]))
+        if (!disabled && !write.isPending && !writing(lifecycle[action]))
           write.mutate()
       }}
     >
-      {phrase ? (
+      {phrase && !blocked ? (
         <label className='space-y-2 text-sm'>
           <span>
             请输入 <code>{phrase}</code> 确认

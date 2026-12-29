@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-COMMIT = "651274d221e6e48b2ad1d889f1985aaddc27dc3f"
+COMMIT = "43042b952c6d3c5aa1388c7cbe241d3612f43c1b"
 GATEWAY = Path("crates/gateway/gateway-bin/src")
 CODEC = GATEWAY / "proxy/ws_codec.rs"
 
@@ -229,7 +229,7 @@ fn decoder_parity() {
         }
     }
     assert_eq!(n, 5184);
-    println!("upstream(651274d) ordinary response.create exact matches: {n}");
+    println!("upstream(43042b9) ordinary response.create exact matches: {n}");
 }
 #[test]
 fn codex_parity() {
@@ -264,6 +264,6 @@ fn codex_parity() {
         }
     }
     assert_eq!(n, 108);
-    println!("upstream(651274d) Codex window exact matches: {n}");
+    println!("upstream(43042b9) Codex window exact matches: {n}");
 }
 """

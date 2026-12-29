@@ -176,7 +176,7 @@ class Registry(unittest.TestCase):
 
 class Container(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.container = linux_docker.Container(
             self.root, "slot", "a" * 64
         )

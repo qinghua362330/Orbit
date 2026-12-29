@@ -137,7 +137,11 @@ class ConfigTests(unittest.TestCase):
             prepare.side_effect = vm.Refused("stop before real disk access")
             with self.assertRaisesRegex(vm.Refused, "stop before real disk access"):
                 vm.boot(SETTINGS, "native", -1)
-            prepare.assert_called_once_with(SETTINGS, "native")
+            prepare.assert_called_once_with(SETTINGS, "native", existing=False)
+            prepare.reset_mock()
+            with self.assertRaisesRegex(vm.Refused, "stop before real disk access"):
+                vm.boot(SETTINGS, "native", -1, existing=True)
+            prepare.assert_called_once_with(SETTINGS, "native", existing=True)
 
     def test_guest_ssh_only_and_pinned(self):
         for action in (*vm.MODES, "attach", "verify"):
@@ -221,6 +225,15 @@ class DiskTests(unittest.TestCase):
                 disk.write(args[-1].encode())
         else:
             raise AssertionError("unexpected command")
+
+    def test_existing_only_never_seeds_a_missing_disk(self):
+        with patch.object(vm, "run_quiet") as command:
+            with self.assertRaisesRegex(vm.Refused, "Missing original KVM disk"):
+                vm.prepare(
+                    SETTINGS, "native", volume=self.disk, seed=self.seed, existing=True
+                )
+            command.assert_not_called()
+        self.assertEqual(list(self.disk.iterdir()), [])
 
     def test_durable_reuse_and_binding(self):
         (self.seed / "app.ext4").write_bytes(b"release-1")

@@ -243,6 +243,30 @@ export function recyclableTerminal(vm: TerminalSlot) {
   )
 }
 
+// Older workers may still report can_delete even without a recoverable trash
+// API. Only a positive, same-origin read may enable retirement on Linux.
+export async function readTerminalTrash(signal?: AbortSignal) {
+  if (!linuxTerminals || !isTerminalPanel())
+    throw new Error('请从终端槽面板核对回收站。')
+  const timeout = AbortSignal.timeout(15000)
+  return api(terminalRoot + '/trash', {
+    method: 'GET',
+    mode: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  })
+}
+
+export function terminalTrashUnavailable(error: unknown) {
+  return (
+    error instanceof ApiError && error.code === 'terminal_trash_unavailable'
+  )
+}
+
+export const trashUnavailableMessage =
+  '终端槽回收站暂不可用。为保护数据，已暂停移入和恢复。请检查控制器连接和版本后重试。'
+
 export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
   const client = useQueryClient()
   const [epoch] = useState(sessionEpoch)
@@ -253,6 +277,12 @@ export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
     retry: false,
     mutationFn: async () => {
       checkTerminalWriter(epoch, client)
+      if (linuxTerminals) {
+        const rows = await readTerminalTrash()
+        checkTerminalWriter(epoch, client)
+        if (!Array.isArray(rows))
+          throw new Error('无法核对回收站，未移入槽位。')
+      }
       const current = client
         .getQueryData<TerminalSlot[]>(terminalListKey)
         ?.filter((slot) => slot.id === vm.id)
@@ -305,7 +335,11 @@ export function useRecycleTerminal(vm: TerminalSlot, onDone: () => void) {
     onError: (error) => {
       if (epoch !== sessionEpoch()) return
       void client.invalidateQueries({ queryKey: terminalListKey })
-      toast.error(error.message)
+      toast.error(
+        terminalTrashUnavailable(error)
+          ? trashUnavailableMessage
+          : error.message
+      )
     },
   })
 }

@@ -1,6 +1,6 @@
 # 在本机复验 Orbit 与 vm2api 的差异
 
-这里用同一份合成输入分别执行上游公开代码和 Orbit 适配器。参照版本固定为 [vm2api 651274d](https://github.com/dofastted/vm2api/tree/651274d221e6e48b2ad1d889f1985aaddc27dc3f)。[能力核对](../../能力核对.md)列出验证范围。
+这里用同一份合成输入分别执行上游公开代码和 Orbit 适配器。参照版本固定为 [vm2api 43042b9](https://github.com/dofastted/vm2api/tree/43042b952c6d3c5aa1388c7cbe241d3612f43c1b)。[能力核对](../../能力核对.md)列出验证范围。
 
 ## 1. 核对接口清单
 

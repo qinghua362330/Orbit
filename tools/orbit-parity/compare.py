@@ -718,7 +718,7 @@ def run():
         for r in cases
         if "standalone_seed_errors" in r["orbit"]
     }
-    summary["upstream_fixture_revision"] = "651274d221e6e48b2ad1d889f1985aaddc27dc3f"
+    summary["upstream_fixture_revision"] = "43042b952c6d3c5aa1388c7cbe241d3612f43c1b"
     summary["baseline_sha256"] = hashlib.sha256(baseline.stdout).hexdigest()
     summary["slot_module_sha256"] = {
         f: hashlib.sha256((slot / f).read_bytes()).hexdigest()

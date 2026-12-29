@@ -642,6 +642,15 @@ class LoginFlowTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"login never reached {phase}: {login.state()}")
 
+    def assert_verified(self, login, raw):
+        # submit waits at most RESPONSE_WAIT for the background CLI verification.
+        reply = login.submit(raw, login.state().get("attempt"))
+        if reply["state"] == "verifying":
+            self.assertFalse(reply["loggedIn"])
+            reply = self.await_state("done", login)
+        self.assertEqual(reply["state"], "done")
+        self.assertTrue(reply["loggedIn"])
+
     def test_start_returns_the_authorize_url_without_a_browser(self):
         state = self.login.start(EMAIL)
         self.assertTrue(state["active"])
@@ -716,9 +725,7 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("state", str(caught.exception))
         # The login is still waiting: the right callback now completes it.
-        done = self.login.submit("oauth-code#state", self.login.state().get("attempt"))
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
+        self.assert_verified(self.login, "oauth-code#state")
 
     def test_a_pasted_code_or_callback_link_goes_straight_to_the_cli(self):
         for raw in ("oauth-code#state", f"{CALLBACK}?code=oauth-code&state=state"):
@@ -729,9 +736,7 @@ class LoginFlowTests(unittest.TestCase):
                 login = self.make(browser, name=f"claude-{len(raw)}")
                 login.start(EMAIL)
                 self.await_state("awaiting_code", login)
-                done = login.submit(raw, login.state().get("attempt"))
-                self.assertEqual(done["state"], "done")
-                self.assertTrue(done["loggedIn"])
+                self.assert_verified(login, raw)
                 self.assertEqual(browser.applied, [])
 
     def test_a_bound_exit_reaches_the_login_only_through_its_environment(self):
@@ -749,9 +754,7 @@ class LoginFlowTests(unittest.TestCase):
         self.await_state("awaiting_code")
         args = self.spawn_args()
         self.assertEqual(args["args"], ["auth", "login"])
-        done = self.login.submit("oauth-code#state", self.login.state().get("attempt"))
-        self.assertEqual(done["state"], "done")
-        self.assertTrue(done["loggedIn"])
+        self.assert_verified(self.login, "oauth-code#state")
 
     def test_a_malformed_email_starts_nothing(self):
         for raw in ("owner", "owner@example", "a@b.test\r\nX: y", "x" * 400):

@@ -57,11 +57,23 @@ COPY --from=payload /payload/share/wrap-cli/ /wrap/
 RUN ./upx -d /wrap/cli-node && node patch-wrap-reader.mjs /wrap/cli-node \
     && ./upx -5 /wrap/cli-node && ./upx -t /wrap/cli-node
 
+# Keep the backup client at the same major as the isolated PostgreSQL service.
+FROM postgres:18-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0 AS orbit-pg-client
+RUN mkdir -p /pg18/lib && cp -L /usr/lib/*-linux-gnu/libpq.so.5 /pg18/lib/ \
+  && cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore /pg18/
+
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 python3-numpy postgresql-client tzdata \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+# Scope libpq to the two backup tools. Leave the rest of the container unchanged.
+COPY --from=orbit-pg-client /pg18/ /opt/orbit-pg18/
+RUN set -eu; for tool in pg_dump pg_restore; do \
+      printf '#!/bin/sh\nexec env LD_LIBRARY_PATH=/opt/orbit-pg18/lib /opt/orbit-pg18/%s "$@"\n' "$tool" > "/usr/local/bin/$tool"; \
+      chmod 755 "/usr/local/bin/$tool"; \
+      "$tool" --version | grep -q 'PostgreSQL) 18\.'; \
+    done
 WORKDIR /opt/vm2api
 COPY package.json ./
 COPY crates/control-plane/vm2-slot/data/slotdrv/*-seccomp.json ./crates/control-plane/vm2-slot/data/slotdrv/

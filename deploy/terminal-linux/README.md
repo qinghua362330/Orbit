@@ -30,6 +30,12 @@ install -m 600 "$DEPLOY/compose.yaml" "$ROOT/compose.yaml"
 
 目录由 root 持有，权限 0700。仅新建的空 `state/pg` 按所选 PostgreSQL 镜像的 postgres UID 和 GID 设置属主。[compose.yaml](compose.yaml) 设置了 `pull_policy: never`。请事先在本机准备并核对 PostgreSQL 镜像，按下节在同一份源码构建 Orbit 控制镜像。部署数据、私有镜像、构建目录及密钥均须留在 Git 和公开发布包之外。
 
+### 仅更新网关和静态面板
+
+先备份数据库、配置和数据卷，使用独立空库验证迁移与回切。检查 `pg_dump --version` 和 `pg_restore --version`。本版控制镜像提供与 Compose 数据库相同主版本的 PostgreSQL 18 工具，两条命令各自加载配套的 libpq。保留旧镜像、挂载目录和 Compose 文件，确认没有进行中的请求、终端连接或未结算的用量后，只替换 `gateway` 服务。不要对整套服务执行 `down`。
+
+保留旧控制器时，既有来宾仍执行原来的工具匹配逻辑。客户端需保留工具 ID。混合版本的回收站、工具回填和 Responses 行为见[能力核对](../../能力核对.md)。不要在网关更新时用全新安装步骤覆盖已存在的工作目录、代理配置或磁盘。
+
 ## 2. 构建同一版本的网关、页面和终端
 
 使用本机 Linux x86_64 工具链编译。以下步骤假设 Cargo 使用各工作区默认的 `target` 目录。若在独立构建机运行，将产物按相同目录结构安装到部署机。
